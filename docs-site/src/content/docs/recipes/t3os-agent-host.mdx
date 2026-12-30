@@ -78,7 +78,7 @@ journalctl -fu t3os-bootstrap.service
 
 - **Networking & SSH stay owned by `headless-phone`:** Your cloud-init Netplan (Debian) or NetworkManager (Arch) Wi-Fi/Ethernet setup and per-device SSH host keys are untouched. Password auth stays enabled for first-boot fallback unless you pass `--key-only` (and already have SSH keys installed) or configure key-only SSH in the WebUSB installer.
 - **Kernel, charging & display stay owned by `headless-phone`:** Keeps `headless-phone-kernel-<device>`, `boot-ctl`, `charge-limit.service`, `display-off`, and resized ext4 `userdata`.
-- **Phone-safe memory & recovery:** Each `t3os-space-N.slice` cgroup automatically caps memory at half of device RAM (up to `6G`), and `/etc/t3os/firewall.nft` allows `usb0` so USB-C gadget recovery SSH always stays reachable.
+- **Phone-safe memory & recovery:** Each `t3os-space-N.slice` cgroup automatically caps memory at half of device RAM (up to `6G`). Stock USB-C CDC ACM serial recovery (`ttyGS0`) stays unaffected, and `/etc/t3os/firewall.nft` permits `usb0` if USB gadget networking is enabled.
 - **Native arm64 browser & agents:** Downloads official native arm64 Google Chrome `.deb` on Debian (with Debian `chromium` fallback), native `chromium` on Arch Linux ARM, and native arm64 T3 Code, Claude Code, and Codex directly from their upstream installers.
 - **Verified on hardware:** Tested end-to-end across cold reboots on Pixel 6 Pro (`raven`, Arch Linux ARM) and Pixel 4 (`flame`, Debian 13), including `t3os-space` isolated X11 displays, `desktop_mcp.py` browser launch + screenshot capture, `t3os-firewall`, native arm64 agent binaries, `--uninstall`, and intact `hw-status` hardware subsystems.
 

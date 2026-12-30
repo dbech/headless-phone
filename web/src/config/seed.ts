@@ -719,9 +719,22 @@ function buildKdeDesktopBootstrap(preset: HeadlessConfig["kdeDesktop"], user: st
     'curl -fsSL --retry 3 --connect-timeout 10 --max-time 120 "$ARCHIVE_URL" -o "$TMP_DIR/repo.tar.gz"',
     'echo "$EXPECTED_SHA256  $TMP_DIR/repo.tar.gz" | sha256sum -c -',
     'tar -xzf "$TMP_DIR/repo.tar.gz" -C "$TMP_DIR" --strip-components=1',
+    "# Serialize package-manager/systemd mutations across optional bootstrap jobs.",
+    "exec 9>/run/headless-phone-bootstrap.lock",
+    "if ! flock -w 600 9; then",
+    '  echo "[kde-desktop-bootstrap] ERROR: timed out waiting for bootstrap lock; will retry on next boot" >&2',
+    "  exit 1",
+    "fi",
+    'if [[ -e "$STAMP" ]]; then',
+    "  flock -u 9",
+    "  exec 9>&-",
+    "  exit 0",
+    "fi",
     `bash "\${TMP_DIR}/examples/kde-desktop/setup.sh" --user ${user} ${preset.autologin ? "--autologin" : "--no-autologin"}`,
     "install -d -m 0755 /var/lib/headless-phone",
     'touch "$STAMP"',
+    "flock -u 9",
+    "exec 9>&-",
   ];
   const unit = ["[Unit]", "Description=Install KDE Plasma desktop example", `ConditionPathExists=!${stamp}`];
   const service = [

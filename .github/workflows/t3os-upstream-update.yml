@@ -198,9 +198,9 @@ jobs:
             git fetch --no-tags origin master
             if git ls-remote --exit-code --heads origin "${BRANCH}" >/dev/null 2>&1; then
               git fetch --no-tags origin "${BRANCH}"
-              LAST_AUTHOR="$(git log -1 --format='%an <%ae>' "origin/${BRANCH}")"
-              if [[ "${LAST_AUTHOR}" != "github-actions[bot] <41898282+github-actions[bot]@users.noreply.github.com>" ]]; then
-                echo "Refusing to overwrite non-bot commit on ${BRANCH} (author: ${LAST_AUTHOR})." >&2
+              NON_BOT_AUTHORS="$(git log --format='%an <%ae>' "origin/master..origin/${BRANCH}" | grep -Fxv "github-actions[bot] <41898282+github-actions[bot]@users.noreply.github.com>" || true)"
+              if [[ -n "${NON_BOT_AUTHORS}" ]]; then
+                echo "Refusing to overwrite non-bot commits on ${BRANCH}: ${NON_BOT_AUTHORS}" >&2
                 exit 1
               fi
             fi
@@ -248,7 +248,7 @@ jobs:
             if [[ -z "${EXISTING_ISSUE}" ]]; then
               ISSUE_BODY="${RUNNER_TEMP}/issue-body.md"
               cat > "${ISSUE_BODY}" <<EOF
-          Upstream \`pingdotgg/t3os\` released \`${NEW_TAG}\` (${RELEASE_URL}), but automated patch/test verification failed (\`patch_ok=${PATCH_OK}\`, \`tests_ok=${TESTS_OK}\`).
+          Upstream \`pingdotgg/t3os\` released \`${NEW_TAG}\` (${RELEASE_URL}), but automated patch/test verification failed (\`patch_ok=${PATCH_OK:-false}\`, \`tests_ok=${TESTS_OK:-skipped}\`).
 
           Rebase \`examples/t3os/patches/*.patch\` against \`${NEW_TAG}\` and run:
 

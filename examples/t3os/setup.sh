@@ -306,15 +306,25 @@ stop_user_units_for_uninstall() {
     units+=(t3code.service)
   fi
   if [[ -S "${xdg_dir}/bus" ]]; then
-    env -i HOME="$(getent passwd "${user}" | cut -d: -f6)" USER="${user}" LOGNAME="${user}" \
+    local uhome_bus
+    uhome_bus="$(getent passwd "${user}" | cut -d: -f6)"
+    if ! env -i HOME="${uhome_bus}" USER="${user}" LOGNAME="${user}" \
+      PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
       XDG_RUNTIME_DIR="${xdg_dir}" DBUS_SESSION_BUS_ADDRESS="unix:path=${xdg_dir}/bus" \
       runuser -u "${user}" -- bash -c '
         for s in $(systemctl --user list-units --type=slice --plain --no-legend "t3os-space-*.slice" 2>/dev/null | awk "{print \$1}"); do
           systemctl --user stop "$s" 2>/dev/null || true
         done
-        systemctl --user disable --now "$@" 2>/dev/null || true
+        for u in "$@"; do
+          systemctl --user disable --now "$u" 2>/dev/null || true
+          if systemctl --user is-active --quiet "$u" 2>/dev/null; then
+            systemctl --user kill "$u" 2>/dev/null || true
+          fi
+        done
         systemctl --user daemon-reload 2>/dev/null || true
-      ' _ "${units[@]}" || true
+      ' _ "${units[@]}"; then
+      warn "failed to stop one or more user units for ${user} via systemd user bus"
+    fi
   fi
   # Clean any dangling per-user symlinks if user bus wasn't running
   local uhome
@@ -335,8 +345,26 @@ stop_user_units_for_uninstall() {
 uninstall_t3os() {
   log "Removing unofficial t3os recipe (leaving headless-phone core, packages, and home data intact)"
 
+  # Always disable and remove any pending WebUSB t3os-bootstrap timer/service/script first
+  # so a mid-way failed install cannot auto-reinstall on next boot.
+  local bootstrap_found=0
+  if [[ "${DRY_RUN}" == "1" ]] || [[ -e /etc/systemd/system/t3os-bootstrap.timer || -e /etc/systemd/system/t3os-bootstrap.service || -e /usr/local/sbin/t3os-bootstrap || -e /var/lib/headless-phone/t3os-bootstrap-done ]]; then
+    bootstrap_found=1
+    run systemctl disable --now t3os-bootstrap.timer t3os-bootstrap.service || true
+    run rm -f \
+      /etc/systemd/system/t3os-bootstrap.timer \
+      /etc/systemd/system/t3os-bootstrap.service \
+      /usr/local/sbin/t3os-bootstrap \
+      /var/lib/headless-phone/t3os-bootstrap-done
+  fi
+
   if [[ "${DRY_RUN}" == "0" && ! -f "${MANIFEST_FILE}" && ! -f /etc/t3os/settings ]]; then
-    echo "No headless-phone t3os installation manifest or /etc/t3os/settings found; nothing to uninstall."
+    if [[ "${bootstrap_found}" == "1" ]]; then
+      systemctl daemon-reload || true
+      echo "Removed pending t3os-bootstrap units; no installed t3os manifest was present."
+    else
+      echo "No headless-phone t3os installation manifest or /etc/t3os/settings found; nothing to uninstall."
+    fi
     return 0
   fi
 
@@ -411,7 +439,6 @@ uninstall_t3os() {
     /usr/local/bin/t3os-update-agents \
     /usr/local/bin/t3os-doctor \
     /usr/local/sbin/net-watchdog \
-    /usr/local/share/applications/com.google.Chrome.desktop \
     /usr/local/share/applications/t3os-chrome.desktop \
     /etc/security/limits.d/90-t3os.conf \
     /etc/systemd/user.conf.d/90-t3os.conf \
@@ -493,25 +520,27 @@ fi
 
 log "Installing unofficial t3os agent-host recipe (upstream ${T3OS_UPSTREAM_REPO} ${T3OS_UPSTREAM_TAG}, distro=${DISTRO}, user=${TARGET_USER}, space-mem=${SPACE_MEM_CAP})"
 
-# Verify GPG key fingerprint before trusting a signed APT repo keyring
+# Verify single primary GPG key fingerprint before trusting a signed APT repo keyring.
+# Returns non-zero on error instead of calling die so callers can decide whether to fall back or abort.
 install_verified_apt_keyring() {
   local key_url="$1" expected_fpr="$2" dest_gpg="$3" armored="$4"
   local tmp_key="${WORK_DIR}/$(basename "${dest_gpg}").dl"
   local tmp_gpg="${WORK_DIR}/$(basename "${dest_gpg}").gpg"
-  curl -fsSL --retry 3 --connect-timeout 10 --max-time 60 -o "${tmp_key}" "${key_url}"
+  curl -fsSL --retry 3 --connect-timeout 10 --max-time 60 -o "${tmp_key}" "${key_url}" || return 1
   if [[ "${armored}" == "1" ]]; then
-    gpg --batch --dearmor -o "${tmp_gpg}" "${tmp_key}"
+    gpg --batch --yes --dearmor -o "${tmp_gpg}" "${tmp_key}" || return 1
   else
-    cp "${tmp_key}" "${tmp_gpg}"
+    cp "${tmp_key}" "${tmp_gpg}" || return 1
   fi
-  local got_fpr
-  got_fpr="$(gpg --batch --show-keys --with-colons "${tmp_gpg}" 2>/dev/null | awk -F: '$1 == "fpr" {print toupper($10); exit}')"
-  if [[ "${got_fpr}" != "${expected_fpr}" ]]; then
-    die "APT keyring fingerprint mismatch for ${key_url}: got '${got_fpr}', expected '${expected_fpr}'"
+  local pub_count got_fpr
+  pub_count="$(gpg --batch --show-keys --with-colons "${tmp_gpg}" 2>/dev/null | awk -F: '$1 == "pub" {c++} END {print c+0}')"
+  got_fpr="$(gpg --batch --show-keys --with-colons "${tmp_gpg}" 2>/dev/null | awk -F: '$1 == "pub" {want=1; next} want && $1 == "fpr" {print toupper($10); exit}')"
+  if [[ "${pub_count}" != "1" || "${got_fpr}" != "${expected_fpr}" ]]; then
+    warn "APT keyring verification failed for ${key_url}: pub_count=${pub_count}, fpr='${got_fpr}', expected='${expected_fpr}'"
+    return 1
   fi
-  track_shared_path "${dest_gpg}"
-  install -d -m 0755 "$(dirname "${dest_gpg}")"
-  install -m 0644 "${tmp_gpg}" "${dest_gpg}"
+  install -d -m 0755 "$(dirname "${dest_gpg}")" || return 1
+  install -m 0644 "${tmp_gpg}" "${dest_gpg}" || return 1
 }
 
 apt_install_safe() {
@@ -555,13 +584,15 @@ install_system_packages() {
         "${GOOGLE_APT_FPR}" \
         "/usr/share/keyrings/google-chrome.gpg" \
         "1"; then
-        write_file /etc/apt/sources.list.d/google-chrome.list 0644 1 <<EOF
+        write_file /etc/apt/sources.list.d/google-chrome.list 0644 <<EOF
 deb [arch=${dpkg_arch} signed-by=/usr/share/keyrings/google-chrome.gpg] https://dl.google.com/linux/chrome/deb/ stable main
 EOF
         if apt-get -o Acquire::Retries=3 -o DPkg::Lock::Timeout=600 update && apt_install_safe google-chrome-stable; then
           true
         else
-          warn "Google Chrome signed APT install failed; falling back to Debian chromium"
+          warn "Google Chrome signed APT install failed; cleaning repo entry and falling back to Debian chromium"
+          rm -f /etc/apt/sources.list.d/google-chrome.list /usr/share/keyrings/google-chrome.gpg
+          apt-get -o Acquire::Retries=3 -o DPkg::Lock::Timeout=600 update || true
           apt_install_safe chromium || die "failed to install Google Chrome or Debian chromium"
         fi
       else
@@ -681,10 +712,12 @@ deploy_t3os_files() {
       cp -a "${root}/usr/local/share/t3os/." /usr/local/share/t3os/
       cp -a "${root}/usr/local/share/fonts/t3os/." /usr/local/share/fonts/t3os/
       cp -a "${root}/usr/local/share/themes/t3os/." /usr/local/share/themes/t3os/
-      install -m 0644 \
+      install_tracked_file 0644 \
         "${root}/usr/local/share/applications/com.google.Chrome.desktop" \
+        /usr/local/share/applications/com.google.Chrome.desktop
+      install -m 0644 \
         "${root}/usr/local/share/applications/t3os-chrome.desktop" \
-        /usr/local/share/applications/
+        /usr/local/share/applications/t3os-chrome.desktop
       if [[ -f "${root}/usr/local/share/dbus-1/services/org.freedesktop.portal.Desktop.service" ]]; then
         install_tracked_file 0644 \
           "${root}/usr/local/share/dbus-1/services/org.freedesktop.portal.Desktop.service" \
@@ -791,7 +824,7 @@ EOF
     os_label="Debian 13 (trixie, arm64)"
   fi
   if [[ "${SKIP_FIREWALL}" == "0" ]]; then
-    fw_note="A port that you open is reachable from the local network, USB gadget (\`usb0\`), and the tailnet, not from the internet. To open a port to the internet, ask your user first, add it to \`public_tcp\` in \`/etc/t3os/firewall.nft\`, and run \`sudo systemctl reload t3os-firewall\`."
+    fw_note="A port that you open is reachable from the local network, the tailnet, and \`usb0\` (if USB gadget networking is enabled), not from the internet. To open a port to the internet, ask your user first, add it to \`public_tcp\` in \`/etc/t3os/firewall.nft\`, and run \`sudo systemctl reload t3os-firewall\`."
   else
     fw_note="\`t3os-firewall.service\` was skipped during install (\`--skip-firewall\`). Bind local services to \`127.0.0.1\` or your Tailscale address unless your user explicitly asks to expose them."
   fi
@@ -966,8 +999,8 @@ configure_system_services() {
           "https://pkgs.tailscale.com/stable/debian/trixie.noarmor.gpg" \
           "${TAILSCALE_APT_FPR}" \
           "/usr/share/keyrings/tailscale-archive-keyring.gpg" \
-          "0"
-        write_file /etc/apt/sources.list.d/tailscale.list 0644 1 <<'EOF'
+          "0" || die "failed to verify Tailscale APT signing key"
+        write_file /etc/apt/sources.list.d/tailscale.list 0644 <<'EOF'
 deb [signed-by=/usr/share/keyrings/tailscale-archive-keyring.gpg] https://pkgs.tailscale.com/stable/debian trixie main
 EOF
         apt-get -o Acquire::Retries=3 -o DPkg::Lock::Timeout=600 update
@@ -1061,8 +1094,14 @@ configure_user_environment() {
     (( core_failed == 0 )) || die "one or more required coding agents failed to install"
 
     as_target_user 'mkdir -p ~/.t3/userdata && if [ ! -e ~/.t3/userdata/settings.json ]; then (umask 077 && echo "{\"keepAwakeWhileAgentsWork\":false}" > ~/.t3/userdata/settings.json); fi'
+    local t3code_preexisting=0
+    if as_target_user 'systemctl --user is-active --quiet t3code.service || systemctl --user is-enabled --quiet t3code.service' 2>/dev/null; then
+      t3code_preexisting=1
+    fi
     as_target_user 'command -v t3 >/dev/null && t3 up --lan --yes' || die "t3 up --lan --yes failed"
-    manifest_record "STARTED_T3CODE:1"
+    if [[ "${t3code_preexisting}" == "0" ]]; then
+      manifest_record "STARTED_T3CODE:1"
+    fi
     as_target_user 'systemctl --user daemon-reload && systemctl --user enable --now t3os-update-agents.timer' \
       || die "failed to enable t3os-update-agents.timer for ${TARGET_USER}"
   fi

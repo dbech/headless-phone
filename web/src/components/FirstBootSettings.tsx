@@ -830,7 +830,7 @@ export function FirstBootSettings({
                     <Check
                       checked={config.t3os.enableFirewall}
                       onChange={(enableFirewall) => setT3os({ enableFirewall })}
-                      description="Blocks unsolicited internet traffic while allowing LAN, tailnet, SSH, and USB recovery (usb0)."
+                      description="Blocks unsolicited internet traffic while allowing LAN, tailnet, and usb0 (when USB gadget networking is configured)."
                     >
                       Enable nftables firewall (<code>t3os-firewall</code>)
                     </Check>
