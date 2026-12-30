@@ -155,7 +155,7 @@ jobs:
           PATCH_OK: ${{ steps.update.outputs.patch_ok }}
           TESTS_OK: ${{ steps.tests.outputs.tests_ok }}
         run: |
-          echo "Dry-run verification failed (patch_ok=${PATCH_OK}, tests_ok=${TESTS_OK})." >&2
+          echo "Dry-run verification failed (patch_ok=${PATCH_OK:-false}, tests_ok=${TESTS_OK:-skipped})." >&2
           exit 1
 
   open-pr-or-issue:

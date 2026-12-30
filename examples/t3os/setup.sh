@@ -312,18 +312,32 @@ stop_user_units_for_uninstall() {
       PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
       XDG_RUNTIME_DIR="${xdg_dir}" DBUS_SESSION_BUS_ADDRESS="unix:path=${xdg_dir}/bus" \
       runuser -u "${user}" -- bash -c '
+        rc=0
+        if ! systemctl --user list-units --no-legend >/dev/null 2>&1; then
+          echo "ERROR: cannot talk to systemd --user bus" >&2
+          exit 1
+        fi
         for s in $(systemctl --user list-units --type=slice --plain --no-legend "t3os-space-*.slice" 2>/dev/null | awk "{print \$1}"); do
-          systemctl --user stop "$s" 2>/dev/null || true
+          systemctl --user stop "$s" || rc=1
         done
         for u in "$@"; do
           systemctl --user disable --now "$u" 2>/dev/null || true
           if systemctl --user is-active --quiet "$u" 2>/dev/null; then
             systemctl --user kill "$u" 2>/dev/null || true
+            for _ in 1 2 3 4 5 6 7 8 9 10; do
+              systemctl --user is-active --quiet "$u" 2>/dev/null || break
+              sleep 0.2
+            done
+          fi
+          if systemctl --user is-active --quiet "$u" 2>/dev/null; then
+            echo "ERROR: user unit $u is still active after stop/kill" >&2
+            rc=1
           fi
         done
-        systemctl --user daemon-reload 2>/dev/null || true
+        systemctl --user daemon-reload || rc=1
+        exit "$rc"
       ' _ "${units[@]}"; then
-      warn "failed to stop one or more user units for ${user} via systemd user bus"
+      die "failed to stop active recipe user units for ${user}; refusing to remove firewall while services may still be running"
     fi
   fi
   # Clean any dangling per-user symlinks if user bus wasn't running
@@ -340,6 +354,30 @@ stop_user_units_for_uninstall() {
       rm -f "${uhome}/.config/systemd/user/default.target.wants/t3code.service"
     fi
   fi
+}
+
+clear_t3os_tailscale_forwards() {
+  if [[ "${DRY_RUN}" == "1" ]]; then
+    printf '[dry-run] clear recipe-owned tailscale serve TCP forwards (ports 5999, 5911-5950)\n'
+    return 0
+  fi
+  command -v tailscale >/dev/null 2>&1 || return 0
+  python3 - <<'PY' || true
+import json, subprocess
+try:
+    out = subprocess.run(["tailscale", "serve", "status", "--json"], capture_output=True, text=True, timeout=5, check=False).stdout
+    doc = json.loads(out) if out.strip() else {}
+except Exception:
+    raise SystemExit(0)
+t3os_ports = {5999, *range(5911, 5951)}
+for port_str, spec in (doc.get("TCP") or {}).items():
+    try:
+        port = int(port_str)
+    except ValueError:
+        continue
+    if port in t3os_ports and isinstance(spec, dict) and spec.get("TCPForward") == f"localhost:{port}":
+        subprocess.run(["tailscale", "serve", f"--tcp={port}", "off"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5, check=False)
+PY
 }
 
 uninstall_t3os() {
@@ -381,8 +419,9 @@ uninstall_t3os() {
   fi
   recorded_user="${recorded_user:-${TARGET_USER}}"
 
-  # 1. Stop & disable user services and agent screens FIRST (while firewall is still up!)
+  # 1. Stop & disable user services, agent screens, and recipe Tailscale forwards FIRST (while firewall is still up!)
   stop_user_units_for_uninstall "${recorded_user}" "${stop_t3code}"
+  clear_t3os_tailscale_forwards
   # Clean any legacy global symlinks from earlier installs without erroring
   run systemctl --global disable \
     t3os-display.service t3os-wm.service t3os-panel.service t3os-spaced.service \
@@ -500,6 +539,19 @@ if [[ "${UNINSTALL}" == "1" ]]; then
   exit 0
 fi
 
+# Prevent operator-user mismatch across reinstalls so uninstall ownership tracking stays exact
+if [[ "${DRY_RUN}" == "0" ]]; then
+  prev_user=""
+  if [[ -f "${MANIFEST_FILE}" ]]; then
+    prev_user="$(awk -F: '/^T3OS_USER:/{print $2; exit}' "${MANIFEST_FILE}" || true)"
+  elif [[ -r /etc/t3os/settings ]]; then
+    prev_user="$(awk -F= '/^T3OS_USER=/{print $2; exit}' /etc/t3os/settings || true)"
+  fi
+  if [[ -n "${prev_user}" && "${prev_user}" != "${TARGET_USER}" ]]; then
+    die "t3os recipe is already installed for '${prev_user}'; run --uninstall before reinstalling for '${TARGET_USER}'"
+  fi
+fi
+
 TARGET_HOME="$(getent passwd "${TARGET_USER}" | cut -d: -f6 || true)"
 TARGET_HOME="${TARGET_HOME:-/home/${TARGET_USER}}"
 SPACE_MEM_CAP="$(compute_space_memory)"
@@ -579,24 +631,49 @@ install_system_packages() {
       printf '[dry-run] configure signed Google Chrome APT repo (arch=%s, fpr=%s) and install google-chrome-stable (chromium fallback)\n' \
         "${dpkg_arch}" "${GOOGLE_APT_FPR}"
     elif ! command -v google-chrome-stable >/dev/null 2>&1; then
+      local chrome_gpg="/usr/share/keyrings/google-chrome.gpg"
+      local chrome_list="/etc/apt/sources.list.d/google-chrome.list"
+      local had_chrome_gpg=0 had_chrome_list=0
+      mkdir -p "${WORK_DIR}/chrome-bak"
+      if [[ -e "${chrome_gpg}" || -L "${chrome_gpg}" ]]; then
+        had_chrome_gpg=1
+        cp -aP "${chrome_gpg}" "${WORK_DIR}/chrome-bak/google-chrome.gpg"
+      fi
+      if [[ -e "${chrome_list}" || -L "${chrome_list}" ]]; then
+        had_chrome_list=1
+        cp -aP "${chrome_list}" "${WORK_DIR}/chrome-bak/google-chrome.list"
+      fi
+      restore_chrome_apt_state() {
+        if [[ "${had_chrome_list}" == "1" ]]; then
+          cp -aP "${WORK_DIR}/chrome-bak/google-chrome.list" "${chrome_list}"
+        else
+          rm -f "${chrome_list}"
+        fi
+        if [[ "${had_chrome_gpg}" == "1" ]]; then
+          cp -aP "${WORK_DIR}/chrome-bak/google-chrome.gpg" "${chrome_gpg}"
+        else
+          rm -f "${chrome_gpg}"
+        fi
+      }
       if install_verified_apt_keyring \
         "https://dl.google.com/linux/linux_signing_key.pub" \
         "${GOOGLE_APT_FPR}" \
-        "/usr/share/keyrings/google-chrome.gpg" \
+        "${chrome_gpg}" \
         "1"; then
-        write_file /etc/apt/sources.list.d/google-chrome.list 0644 <<EOF
-deb [arch=${dpkg_arch} signed-by=/usr/share/keyrings/google-chrome.gpg] https://dl.google.com/linux/chrome/deb/ stable main
+        write_file "${chrome_list}" 0644 <<EOF
+deb [arch=${dpkg_arch} signed-by=${chrome_gpg}] https://dl.google.com/linux/chrome/deb/ stable main
 EOF
         if apt-get -o Acquire::Retries=3 -o DPkg::Lock::Timeout=600 update && apt_install_safe google-chrome-stable; then
           true
         else
-          warn "Google Chrome signed APT install failed; cleaning repo entry and falling back to Debian chromium"
-          rm -f /etc/apt/sources.list.d/google-chrome.list /usr/share/keyrings/google-chrome.gpg
+          warn "Google Chrome signed APT install failed; restoring prior APT state and falling back to Debian chromium"
+          restore_chrome_apt_state
           apt-get -o Acquire::Retries=3 -o DPkg::Lock::Timeout=600 update || true
           apt_install_safe chromium || die "failed to install Google Chrome or Debian chromium"
         fi
       else
-        warn "Could not verify Google Chrome APT keyring; falling back to Debian chromium"
+        warn "Could not verify Google Chrome APT keyring; restoring prior APT state and falling back to Debian chromium"
+        restore_chrome_apt_state
         apt_install_safe chromium || die "failed to install Debian chromium"
       fi
     fi
