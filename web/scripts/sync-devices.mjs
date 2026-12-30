@@ -26,10 +26,94 @@ const WEB_ROOT = path.resolve(__dirname, "..");
 const REPO_ROOT = path.resolve(WEB_ROOT, "..");
 
 const OUTPUT_PATH = path.join(WEB_ROOT, "src", "generated", "devices.json");
+const FUNCTIONS_DISTROS_OUTPUT_PATH = path.join(WEB_ROOT, "functions", "api", "releases", "_distros.generated.ts");
 
 const SUPPORTED_KERNEL_BACKENDS = new Set(["grapheneos-6.1", "grapheneos-6.18", "mainline"]);
 const SUPPORTED_VERIFICATION_STATUSES = new Set(["experimental", "verified"]);
 const SUPPORTED_BOOTCTRL_BACKENDS = new Set(["none", "devinfo", "gpt-ab", "bcb"]);
+const DISTRO_ID_RE = /^[a-z][a-z0-9-]{0,23}$/;
+const SUPPORTED_NETWORK_BACKENDS = new Set(["netplan", "networkmanager"]);
+const SUPPORTED_WORKLOADS = new Set(["frigate", "kismet", "kde-desktop"]);
+const SUPPORTED_SERIAL_WIFI_HINT_KINDS = new Set(["netplan", "nmcli"]);
+
+export function loadDistroRegistry(repoRoot = REPO_ROOT) {
+  const manifestPath = path.join(repoRoot, "rootfs", "distros.json");
+  let raw;
+  try {
+    raw = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+  } catch (err) {
+    throw new Error(`Failed to read ${manifestPath}: ${err instanceof Error ? err.message : String(err)}`);
+  }
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    throw new Error(`${manifestPath}: root value must be a JSON object`);
+  }
+  if (raw.schema_version !== 1 || !Number.isInteger(raw.schema_version)) {
+    throw new Error(`${manifestPath}: schema_version must be integer 1`);
+  }
+  const defaultDistro = raw.default_distro;
+  if (typeof defaultDistro !== "string" || !DISTRO_ID_RE.test(defaultDistro)) {
+    throw new Error(`${manifestPath}: invalid default_distro ${JSON.stringify(defaultDistro)}`);
+  }
+  const rawDistros = raw.distros;
+  if (!rawDistros || typeof rawDistros !== "object" || Array.isArray(rawDistros)) {
+    throw new Error(`${manifestPath}: distros must be a non-empty JSON object`);
+  }
+  const order = Object.keys(rawDistros);
+  if (order.length === 0 || order[0] !== defaultDistro) {
+    throw new Error(`${manifestPath}: default_distro '${defaultDistro}' must be listed first in distros`);
+  }
+  const distros = {};
+  for (const key of order) {
+    const entry = rawDistros[key];
+    if (!DISTRO_ID_RE.test(key) || !entry || typeof entry !== "object" || Array.isArray(entry)) {
+      throw new Error(`${manifestPath}: invalid distro entry '${key}'`);
+    }
+    if (entry.id !== key) {
+      throw new Error(`${manifestPath}: distros.${key}.id must match key '${key}'`);
+    }
+    const isDefault = key === defaultDistro;
+    const expectedSuffix = isDefault ? "" : `-${key}`;
+    if (entry.image_suffix !== expectedSuffix) {
+      throw new Error(`${manifestPath}: distros.${key}.image_suffix must be ${JSON.stringify(expectedSuffix)}`);
+    }
+    if (!SUPPORTED_NETWORK_BACKENDS.has(entry.network_backend)) {
+      throw new Error(`${manifestPath}: distros.${key}.network_backend is unsupported (${entry.network_backend})`);
+    }
+    if (!SUPPORTED_SERIAL_WIFI_HINT_KINDS.has(entry.serial_wifi_hint_kind)) {
+      throw new Error(`${manifestPath}: distros.${key}.serial_wifi_hint_kind is unsupported`);
+    }
+    if (!Array.isArray(entry.supported_workloads) || entry.supported_workloads.some((w) => !SUPPORTED_WORKLOADS.has(w))) {
+      throw new Error(`${manifestPath}: distros.${key}.supported_workloads contains unsupported workload`);
+    }
+    if (!Array.isArray(entry.user_groups) || entry.user_groups.length === 0) {
+      throw new Error(`${manifestPath}: distros.${key}.user_groups must be a non-empty array`);
+    }
+    if (!Array.isArray(entry.optional_groups)) {
+      throw new Error(`${manifestPath}: distros.${key}.optional_groups must be an array`);
+    }
+    distros[key] = {
+      id: entry.id,
+      label: entry.label,
+      shortLabel: entry.short_label,
+      rootfsSubdir: entry.rootfs_subdir,
+      imageSuffix: entry.image_suffix,
+      verificationEnvVar: entry.verification_env_var,
+      networkBackend: entry.network_backend,
+      sshService: entry.ssh_service,
+      userGroups: [...entry.user_groups],
+      optionalGroups: [...entry.optional_groups],
+      packageManager: entry.package_manager,
+      supportedWorkloads: [...entry.supported_workloads],
+      hasLegacyFactoryUser: Boolean(entry.has_legacy_factory_user),
+      apBandShowsChannel: Boolean(entry.ap_band_shows_channel),
+      serialWifiHintKind: entry.serial_wifi_hint_kind,
+    };
+  }
+  const nonDefaultDistros = order.filter((d) => d !== defaultDistro);
+  return { defaultDistro, order, nonDefaultDistros, knownDistros: new Set(order), distros };
+}
+
+const DEFAULT_DISTRO_REGISTRY = loadDistroRegistry(REPO_ROOT);
 
 const CORE_HARDWARE_CHECKS = [
   "bootloader_unlocked",
@@ -70,7 +154,7 @@ const LITERAL_FLAG_KEYS = new Set([
   "BOOTCTRL_ALLOW_SLOT_SWITCH",
   "DEVICE_VERIFICATION_STATUS",
   "SUPPORTED_DISTROS",
-  "ARCH_VERIFICATION_STATUS",
+  ...DEFAULT_DISTRO_REGISTRY.nonDefaultDistros.map((d) => DEFAULT_DISTRO_REGISTRY.distros[d].verificationEnvVar),
   "PANEL_DTBS",
   "EXTRA_DTB_FILES",
   "FASTBOOT_PRODUCTS",
@@ -783,18 +867,18 @@ function parsePanelVariants(parsed) {
   return variants;
 }
 
-export function validateArchVerificationRecord(record, profile) {
+export function validateDistroVerificationRecord(record, profile, distro = "arch") {
   const { codename, isAb, bootctrlBackend, bootctrlAllowSlotSwitch } = profile;
-  const arch = record?.distros?.arch;
-  if (isAb !== true) throw new Error("Arch WebUSB verification requires an A/B device");
+  const entry = record?.distros?.[distro];
+  if (isAb !== true) throw new Error(`${distro} WebUSB verification requires an A/B device`);
   if (record?.schema_version !== 1 || record.device !== codename) {
-    throw new Error("Arch hardware-verification.json must have schema_version 1 and match device " + codename);
+    throw new Error(`${distro} hardware-verification.json must have schema_version 1 and match device ${codename}`);
   }
-  if (!arch || typeof arch !== "object" || Array.isArray(arch)) {
-    throw new Error("hardware-verification.json requires a distros.arch object");
+  if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+    throw new Error(`hardware-verification.json requires a distros.${distro} object`);
   }
-  const errors = [...validateHardwareBindings(arch, profile), ...validateBootChainHashes(arch, profile)];
-  if (errors.length) throw new Error("distros.arch: " + errors.join("\n"));
+  const errors = [...validateHardwareBindings(entry, profile), ...validateBootChainHashes(entry, profile)];
+  if (errors.length) throw new Error(`distros.${distro}: ` + errors.join("\n"));
   const checks = {
     bootloader_unlocked: true,
     stage1_initramfs_boot: true,
@@ -808,17 +892,31 @@ export function validateArchVerificationRecord(record, profile) {
     cross_slot_ota_verified: bootctrlAllowSlotSwitch,
   };
   for (const [key, expected] of Object.entries(checks)) {
-    if (arch.required_checks?.[key] !== expected) {
-      throw new Error("distros.arch.required_checks." + key + " must be " + expected);
+    if (entry.required_checks?.[key] !== expected) {
+      throw new Error(`distros.${distro}.required_checks.${key} must be ${expected}`);
     }
   }
 }
 
+export function validateArchVerificationRecord(record, profile) {
+  return validateDistroVerificationRecord(record, profile, "arch");
+}
+
 export function buildDeviceProfile(dirName, parsed, options = {}) {
-  const { devDir = null, enforceGate = false, repoRoot = REPO_ROOT } = options || {};
+  const { devDir = null, enforceGate = false, repoRoot = REPO_ROOT, distroRegistry = null } = options || {};
+  const registry =
+    distroRegistry ??
+    (repoRoot !== REPO_ROOT && fs.existsSync(path.join(repoRoot, "rootfs", "distros.json"))
+      ? loadDistroRegistry(repoRoot)
+      : DEFAULT_DISTRO_REGISTRY);
   const codename = parsed.DEVICE_CODENAME || dirName;
-  if (codename.endsWith("-arch")) {
-    throw new Error(`DEVICE_CODENAME '${codename}' ends in -arch, reserved for Arch rootfs images`);
+  for (const d of registry.nonDefaultDistros) {
+    const suffix = registry.distros[d].imageSuffix;
+    if (suffix && codename.endsWith(suffix)) {
+      throw new Error(
+        `DEVICE_CODENAME '${codename}' ends in ${suffix}, reserved for ${registry.distros[d].label} rootfs images`
+      );
+    }
   }
   if (enforceGate && codename !== dirName) {
     throw new Error(`Device codename mismatch in devices/${dirName}/device.env: '${codename}' !== '${dirName}'`);
@@ -905,16 +1003,29 @@ export function buildDeviceProfile(dirName, parsed, options = {}) {
     );
   }
 
-  const supportedDistros = (parsed.SUPPORTED_DISTROS ?? "debian").split(/[ \t\n]+/).filter(Boolean);
-  if (!supportedDistros.length || supportedDistros[0] !== "debian" ||
-      supportedDistros.some((d) => d !== "debian" && d !== "arch") ||
-      new Set(supportedDistros).size !== supportedDistros.length) {
-    throw new Error("Invalid SUPPORTED_DISTROS for " + codename + " (debian must be listed first)");
+  const supportedDistros = (parsed.SUPPORTED_DISTROS ?? registry.defaultDistro).split(/[ \t\n]+/).filter(Boolean);
+  if (
+    !supportedDistros.length ||
+    supportedDistros[0] !== registry.defaultDistro ||
+    supportedDistros.some((d) => !registry.knownDistros.has(d)) ||
+    new Set(supportedDistros).size !== supportedDistros.length
+  ) {
+    throw new Error(
+      `Invalid SUPPORTED_DISTROS for ${codename} (${registry.defaultDistro} must be listed first; known: ${registry.order.join(", ")})`
+    );
   }
-  const archStatus = parsed.ARCH_VERIFICATION_STATUS ?? "experimental";
-  if (!SUPPORTED_VERIFICATION_STATUSES.has(archStatus) ||
-      (parsed.ARCH_VERIFICATION_STATUS !== undefined && !supportedDistros.includes("arch"))) {
-    throw new Error("Invalid ARCH_VERIFICATION_STATUS for " + codename + " (requires arch in SUPPORTED_DISTROS)");
+  const distroVerificationStatus = { [registry.defaultDistro]: rawVerStatus };
+  const verifiedNonDefaultDistros = [];
+  for (const d of registry.nonDefaultDistros) {
+    const envVar = registry.distros[d].verificationEnvVar;
+    const status = parsed[envVar] ?? "experimental";
+    if (!SUPPORTED_VERIFICATION_STATUSES.has(status) || (parsed[envVar] !== undefined && !supportedDistros.includes(d))) {
+      throw new Error(`Invalid ${envVar} for ${codename} (requires ${d} in SUPPORTED_DISTROS)`);
+    }
+    distroVerificationStatus[d] = status;
+    if (status === "verified") {
+      verifiedNonDefaultDistros.push(d);
+    }
   }
 
   if (enforceGate) {
@@ -930,17 +1041,27 @@ export function buildDeviceProfile(dirName, parsed, options = {}) {
       } catch (err) {
         throw new Error(`Invalid JSON in ${hwVerPath}: ${err instanceof Error ? err.message : String(err)}`);
       }
-    } else if (rawVerStatus === "verified" || archStatus === "verified") {
+    } else if (rawVerStatus === "verified" || verifiedNonDefaultDistros.length > 0) {
       const relPath = hwVerPath ? path.relative(repoRoot, hwVerPath) : `devices/${codename}/hardware-verification.json`;
-      const flag = rawVerStatus === "verified" ? "DEVICE_VERIFICATION_STATUS" : "ARCH_VERIFICATION_STATUS";
+      const flag =
+        rawVerStatus === "verified"
+          ? "DEVICE_VERIFICATION_STATUS"
+          : registry.distros[verifiedNonDefaultDistros[0]].verificationEnvVar;
       throw new Error(`Hardware-verification gate blocked '${codename}': ${flag}="verified" requires ${relPath}`);
     }
     if (record?.distros !== undefined) {
       const { distros } = record;
-      if (!distros || typeof distros !== "object" || Array.isArray(distros) ||
-          Object.keys(distros).some((name) => name !== "arch") ||
-          ("arch" in distros && (!distros.arch || typeof distros.arch !== "object" || Array.isArray(distros.arch)))) {
-        throw new Error("hardware-verification.json distros may only contain a distros.arch object");
+      const nonDefaultSet = new Set(registry.nonDefaultDistros);
+      if (
+        !distros ||
+        typeof distros !== "object" ||
+        Array.isArray(distros) ||
+        Object.keys(distros).some((name) => !nonDefaultSet.has(name)) ||
+        Object.entries(distros).some(([, val]) => !val || typeof val !== "object" || Array.isArray(val))
+      ) {
+        throw new Error(
+          `hardware-verification.json distros may only contain objects for: ${registry.nonDefaultDistros.join(", ")}`
+        );
       }
     }
     const profile = {
@@ -961,10 +1082,13 @@ export function buildDeviceProfile(dirName, parsed, options = {}) {
       allowedXblSha256,
       isAb,
     };
-    if (archStatus === "verified") {
-      validateArchVerificationRecord(record, profile);
-    } else if (record?.distros?.arch?.verified_on_real_hardware === true) {
-      throw new Error("distros.arch.verified_on_real_hardware conflicts with experimental ARCH_VERIFICATION_STATUS");
+    for (const d of registry.nonDefaultDistros) {
+      const envVar = registry.distros[d].verificationEnvVar;
+      if (distroVerificationStatus[d] === "verified") {
+        validateDistroVerificationRecord(record, profile, d);
+      } else if (record?.distros?.[d]?.verified_on_real_hardware === true) {
+        throw new Error(`distros.${d}.verified_on_real_hardware conflicts with experimental ${envVar}`);
+      }
     }
     if (rawVerStatus === "verified") {
       const gateErrors = validateHardwareVerificationRecord(record, profile);
@@ -1067,7 +1191,7 @@ export function buildDeviceProfile(dirName, parsed, options = {}) {
     allowedBootloaders,
     verificationStatus: rawVerStatus,
     supportedDistros,
-    distroVerificationStatus: { debian: rawVerStatus, arch: archStatus },
+    distroVerificationStatus,
     panelVariants: parsePanelVariants(parsed),
     statusLabel: extra.statusLabel,
     statusSummary: extra.statusSummary,
@@ -1088,6 +1212,7 @@ export function buildDeviceProfile(dirName, parsed, options = {}) {
 }
 
 export function buildDeviceCatalog(repoRoot = REPO_ROOT) {
+  const registry = repoRoot === REPO_ROOT ? DEFAULT_DISTRO_REGISTRY : loadDistroRegistry(repoRoot);
   const versionsEnvPath = path.join(repoRoot, "kernel", "VERSIONS.env");
   const devicesDir = path.join(repoRoot, "devices");
   const versionsText = fs.readFileSync(versionsEnvPath, "utf8");
@@ -1108,7 +1233,9 @@ export function buildDeviceCatalog(repoRoot = REPO_ROOT) {
       strict: true,
       sourceLabel: envPath,
     });
-    devices.push(buildDeviceProfile(dirName, parsed, { devDir, enforceGate: true, repoRoot }));
+    devices.push(
+      buildDeviceProfile(dirName, parsed, { devDir, enforceGate: true, repoRoot, distroRegistry: registry })
+    );
   }
 
   // Keep primary verified target raven first, then other verified devices, then experimental devices.
@@ -1121,10 +1248,33 @@ export function buildDeviceCatalog(repoRoot = REPO_ROOT) {
     return a.codename.localeCompare(b.codename);
   });
 
+  const serializedDistros = {};
+  for (const id of registry.order) {
+    const d = registry.distros[id];
+    serializedDistros[id] = {
+      id: d.id,
+      label: d.label,
+      shortLabel: d.shortLabel,
+      rootfsSubdir: d.rootfsSubdir,
+      imageSuffix: d.imageSuffix,
+      networkBackend: d.networkBackend,
+      sshService: d.sshService,
+      userGroups: d.userGroups,
+      optionalGroups: d.optionalGroups,
+      packageManager: d.packageManager,
+      supportedWorkloads: d.supportedWorkloads,
+      hasLegacyFactoryUser: d.hasLegacyFactoryUser,
+      apBandShowsChannel: d.apBandShowsChannel,
+      serialWifiHintKind: d.serialWifiHintKind,
+    };
+  }
+
   return {
     repository: "dbech/headless-phone",
     repoUrl: "https://github.com/dbech/headless-phone",
     debianSuite: baseVersions.DEBIAN_SUITE || "trixie",
+    defaultDistro: registry.defaultDistro,
+    distros: serializedDistros,
     ravenFactoryBuildId: baseVersions.RAVEN_FACTORY_BUILD_ID || "",
     ravenGrapheneOsRelease: baseVersions.RAVEN_GRAPHENEOS_STABLE_RELEASE || "",
     ravenBootloaderVersion: baseVersions.RAVEN_BOOTLOADER_VERSION || "",
@@ -1132,7 +1282,22 @@ export function buildDeviceCatalog(repoRoot = REPO_ROOT) {
   };
 }
 
+function renderFunctionsDistrosModule(registry) {
+  const suffixes = Object.fromEntries(registry.order.map((id) => [id, registry.distros[id].imageSuffix]));
+  return [
+    "// AUTO-GENERATED by web/scripts/sync-devices.mjs from rootfs/distros.json — DO NOT EDIT.",
+    "",
+    `export const DEFAULT_DISTRO = ${JSON.stringify(registry.defaultDistro)} as const;`,
+    `export const KNOWN_DISTROS = ${JSON.stringify(registry.order)} as const;`,
+    "export type DistroId = (typeof KNOWN_DISTROS)[number];",
+    `export const NON_DEFAULT_DISTROS: readonly DistroId[] = ${JSON.stringify(registry.nonDefaultDistros)};`,
+    `export const DISTRO_IMAGE_SUFFIXES: Readonly<Record<DistroId, string>> = ${JSON.stringify(suffixes, null, 2)};`,
+    "",
+  ].join("\n");
+}
+
 function main() {
+  const registry = loadDistroRegistry(REPO_ROOT);
   const catalog = buildDeviceCatalog(REPO_ROOT);
 
   fs.mkdirSync(path.dirname(OUTPUT_PATH), { recursive: true });
@@ -1144,6 +1309,15 @@ function main() {
     fs.writeFileSync(OUTPUT_PATH, serialized, "utf8");
   }
   console.log(`Synced ${catalog.devices.length} device profile(s) -> ${path.relative(WEB_ROOT, OUTPUT_PATH)}`);
+
+  fs.mkdirSync(path.dirname(FUNCTIONS_DISTROS_OUTPUT_PATH), { recursive: true });
+  const functionsDistrosText = renderFunctionsDistrosModule(registry);
+  const prevFunctionsDistros = fs.existsSync(FUNCTIONS_DISTROS_OUTPUT_PATH)
+    ? fs.readFileSync(FUNCTIONS_DISTROS_OUTPUT_PATH, "utf8")
+    : "";
+  if (prevFunctionsDistros !== functionsDistrosText) {
+    fs.writeFileSync(FUNCTIONS_DISTROS_OUTPUT_PATH, functionsDistrosText, "utf8");
+  }
 
   // Bundle WASM license notices + verified checksums directly into public/licenses/ so deployed dist/ is self-contained.
   const wasmNoticePath = path.join(WEB_ROOT, "wasm", "SOURCES-AND-LICENSES.txt");

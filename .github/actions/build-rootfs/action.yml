@@ -1,0 +1,36 @@
+name: Build and verify rootfs (distro dispatcher)
+description: Dispatch a rootfs build/verify job to the per-distro composite action registered in rootfs/distros.json.
+inputs:
+  distro:
+    description: Target rootfs distro ID (e.g. debian, arch)
+    required: true
+  apt_repo_url:
+    description: Optional APT_REPO_URL override (for Debian)
+    required: false
+    default: ''
+  pacman_repo_url:
+    description: Optional PACMAN_REPO_URL override (for Arch Linux ARM)
+    required: false
+    default: ''
+runs:
+  using: composite
+  steps:
+    - name: Validate distro selection
+      shell: bash
+      env:
+        TARGET_DISTRO: ${{ inputs.distro }}
+      run: |
+        set -euo pipefail
+        python3 tools/distros.py field "${TARGET_DISTRO}" builder >/dev/null
+
+    - name: Build and verify Debian arm64 rootfs
+      if: inputs.distro == 'debian'
+      uses: ./.github/actions/build-rootfs-debian
+      with:
+        apt_repo_url: ${{ inputs.apt_repo_url }}
+
+    - name: Build and verify Arch Linux ARM rootfs
+      if: inputs.distro == 'arch'
+      uses: ./.github/actions/build-rootfs-arch
+      with:
+        pacman_repo_url: ${{ inputs.pacman_repo_url }}

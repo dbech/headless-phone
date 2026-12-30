@@ -15,26 +15,27 @@ export interface DevicePartitionLimits {
   init_boot: number;
 }
 
-export type Distro = "debian" | "arch";
+export type Distro = keyof typeof rawCatalog.distros & string;
 export type VerificationStatus = "verified" | "experimental";
-export const DISTRO_LABELS = { debian: "Debian 13 (trixie)", arch: "Arch Linux ARM" };
+export type NetworkBackend = "netplan" | "networkmanager";
+export type WorkloadId = "frigate" | "kismet" | "kde-desktop";
+export type SerialWifiHintKind = "netplan" | "nmcli";
 
-export function getEffectiveVerificationStatus(device: DeviceProfile, distro: Distro): VerificationStatus {
-  return device.verificationStatus === "verified" && device.supportedDistros.includes(distro) &&
-    device.distroVerificationStatus[distro] === "verified" ? "verified" : "experimental";
-}
-
-/**
- * True when flashing a full rootfs image of an experimental Arch Linux ARM build
- * (where `rootfs/build.sh` forces `BOOTCTRL_BACKEND=none` until verified on hardware).
- * Boot-only installs keep the existing rootfs in place and do not write an Arch rootfs.
- */
-export function isExperimentalArchInstall(
-  device: DeviceProfile,
-  distro: Distro,
-  bootOnly: boolean
-): boolean {
-  return !bootOnly && distro === "arch" && getEffectiveVerificationStatus(device, distro) === "experimental";
+export interface DistroMetadata {
+  id: Distro;
+  label: string;
+  shortLabel: string;
+  rootfsSubdir: string;
+  imageSuffix: string;
+  networkBackend: NetworkBackend;
+  sshService: string;
+  userGroups: string[];
+  optionalGroups: string[];
+  packageManager: string;
+  supportedWorkloads: WorkloadId[];
+  hasLegacyFactoryUser: boolean;
+  apBandShowsChannel: boolean;
+  serialWifiHintKind: SerialWifiHintKind;
 }
 
 export interface DeviceProfile {
@@ -82,6 +83,8 @@ export interface DeviceCatalog {
   repository: string;
   repoUrl: string;
   debianSuite: string;
+  defaultDistro: Distro;
+  distros: Record<Distro, DistroMetadata>;
   ravenFactoryBuildId: string;
   ravenGrapheneOsRelease: string;
   ravenBootloaderVersion: string;
@@ -90,6 +93,53 @@ export interface DeviceCatalog {
 
 export const DEVICE_CATALOG: DeviceCatalog = rawCatalog as DeviceCatalog;
 export const DOCS_URL = "https://docs.headless-phone.funnyhat.club/";
+
+export const DEFAULT_DISTRO: Distro = DEVICE_CATALOG.defaultDistro;
+export const DISTRO_REGISTRY: Readonly<Record<Distro, DistroMetadata>> = DEVICE_CATALOG.distros;
+export const KNOWN_DISTROS: readonly Distro[] = Object.keys(DISTRO_REGISTRY) as Distro[];
+export const DISTRO_LABELS: Readonly<Record<Distro, string>> = Object.fromEntries(
+  KNOWN_DISTROS.map((d) => [d, DISTRO_REGISTRY[d].label])
+) as Record<Distro, string>;
+
+export function isKnownDistro(value: string): value is Distro {
+  return Object.prototype.hasOwnProperty.call(DISTRO_REGISTRY, value);
+}
+
+export function getDistroMetadata(distro: Distro): DistroMetadata {
+  return DISTRO_REGISTRY[distro] ?? DISTRO_REGISTRY[DEFAULT_DISTRO];
+}
+
+export function distroSupportsWorkload(distro: Distro, workload: WorkloadId): boolean {
+  return getDistroMetadata(distro).supportedWorkloads.includes(workload);
+}
+
+export function distroImageBasename(deviceCodename: string, distro: Distro): string {
+  return `${deviceCodename}${getDistroMetadata(distro).imageSuffix}`;
+}
+
+export function getEffectiveVerificationStatus(device: DeviceProfile, distro: Distro): VerificationStatus {
+  return device.verificationStatus === "verified" &&
+    device.supportedDistros.includes(distro) &&
+    device.distroVerificationStatus[distro] === "verified"
+    ? "verified"
+    : "experimental";
+}
+
+/**
+ * True when flashing a full rootfs image of an experimental non-default OS build
+ * (where `rootfs/build.sh` forces `BOOTCTRL_BACKEND=none` until verified on hardware).
+ * Boot-only installs keep the existing rootfs in place and do not write a new rootfs.
+ */
+export function isExperimentalDistroInstall(
+  device: DeviceProfile,
+  distro: Distro,
+  bootOnly: boolean
+): boolean {
+  return !bootOnly && distro !== DEFAULT_DISTRO && getEffectiveVerificationStatus(device, distro) === "experimental";
+}
+
+/** @deprecated Use `isExperimentalDistroInstall` for distro-agnostic checks. */
+export const isExperimentalArchInstall = isExperimentalDistroInstall;
 
 export function getDeviceProfile(codename: string): DeviceProfile | undefined {
   const normalized = codename.trim().toLowerCase();

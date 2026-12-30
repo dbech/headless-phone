@@ -1,6 +1,6 @@
 import { rootfsForDistro, type ReleaseSummary } from "../api/releases";
 import type { VbmetaInspection } from "../fastboot/vbmeta";
-import { DISTRO_LABELS, type Distro, type DeviceProfile } from "./devices";
+import { DEFAULT_DISTRO, DISTRO_LABELS, type Distro, type DeviceProfile } from "./devices";
 
 export type ImageSourceMode = "release" | "local";
 
@@ -53,7 +53,7 @@ export function createEmptyLocalSelection(): LocalImageSelection {
 export function createInitialImageSelection(): ImageSelectionState {
   return {
     mode: "release",
-    selectedDistro: "debian",
+    selectedDistro: DEFAULT_DISTRO,
     selectedReleaseTag: "",
     bootOnly: false,
     local: createEmptyLocalSelection(),
@@ -162,7 +162,7 @@ export function imageFlowReducer(state: ImageFlowState, action: ImageFlowAction)
         selection: {
           ...state.selection,
           selectedReleaseTag: action.releaseTag,
-          selectedDistro: action.distro ?? "debian",
+          selectedDistro: action.distro ?? DEFAULT_DISTRO,
           local: createEmptyLocalSelection(),
           vbmeta: createEmptyVbmetaSelection(state.selection.vbmeta.mode),
         },

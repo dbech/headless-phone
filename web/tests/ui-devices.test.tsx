@@ -281,8 +281,10 @@ describe("UI multi-partition & non-GS101 device rendering", () => {
         oriole: {
           codename: "oriole",
           bootBundle: makeAsset(2, tag, "headless-phone-boot-oriole.tar.zst", 1024),
-          rootfs: makeAsset(3, tag, "userdata-oriole.simg.zst", 2048),
-          archRootfs: null,
+          rootfsByDistro: {
+            debian: makeAsset(3, tag, "userdata-oriole.simg.zst", 2048),
+            arch: null,
+          },
           licenseDocs: [],
           sourceArchives: [],
         },

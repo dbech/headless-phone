@@ -7,6 +7,13 @@
 import { sha256 } from "@noble/hashes/sha2.js";
 import { bytesToHex } from "@noble/hashes/utils.js";
 import {
+  DEFAULT_DISTRO,
+  DISTRO_IMAGE_SUFFIXES,
+  KNOWN_DISTROS,
+  NON_DEFAULT_DISTROS,
+  type DistroId,
+} from "./_distros.generated";
+import {
   ALLOWED_ARCHIVE_REDIRECT_HOSTS,
   ARCHIVE_REF_RE,
   ASSET_RE,
@@ -56,8 +63,7 @@ export interface NormalizedAsset {
 export interface NormalizedDeviceRelease {
   codename: string;
   bootBundle: NormalizedAsset | null;
-  rootfs: NormalizedAsset | null;
-  archRootfs: NormalizedAsset | null;
+  rootfsByDistro: Record<DistroId, NormalizedAsset | null>;
   licenseDocs: NormalizedAsset[];
   sourceArchives: Array<{ name: string; size: number; githubUrl: string }>;
 }
@@ -74,12 +80,31 @@ export interface NormalizedRelease {
 }
 
 const BOOT_RE = /^headless-phone-boot-([a-z0-9_-]+)\.tar\.zst$/;
-const ROOTFS_RE = /^userdata-([a-z0-9_-]+?)(-arch)?\.simg\.zst$/;
-const LICENSE_RE = /^SOURCES-AND-LICENSES-(?:boot|rootfs)-([a-z0-9_-]+?)(?:-arch)?\.txt$/;
-const DEBIAN_ROOTFS_LICENSE_RE = /^SOURCES-AND-LICENSES-rootfs-[a-z0-9_-]+\.txt$/;
-const SHARED_DEBIAN_SOURCE_RE = /^rootfs-debian-source(?:-part\d+)?\.tar$/;
-const SOURCE_RE =
-  /^(?:kernel-source|busybox-source|e2fsprogs-source|rootfs-debian-source|rootfs-arch-source)-([a-z0-9_-]+?)(?:-part\d+)?\.tar(?:\.zst)?$/;
+const ROOTFS_STEM_RE = /^userdata-([a-z0-9_-]+)\.simg\.zst$/;
+const LICENSE_STEM_RE = /^SOURCES-AND-LICENSES-(?:boot|rootfs)-([a-z0-9_-]+)\.txt$/;
+const ROOTFS_LICENSE_STEM_RE = /^SOURCES-AND-LICENSES-rootfs-([a-z0-9_-]+)\.txt$/;
+const NON_DEFAULT_SUFFIX_ENTRIES: ReadonlyArray<{ distro: DistroId; suffix: string }> = [...NON_DEFAULT_DISTROS]
+  .map((distro) => ({ distro, suffix: DISTRO_IMAGE_SUFFIXES[distro] }))
+  .filter((entry) => entry.suffix.length > 0)
+  .sort((a, b) => b.suffix.length - a.suffix.length);
+const KNOWN_DISTRO_ALT = KNOWN_DISTROS.map((d) => d.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|");
+const SHARED_DISTRO_SOURCE_RE = new RegExp(`^rootfs-(${KNOWN_DISTRO_ALT})-source(?:-part\\d+)?\\.tar$`);
+const SOURCE_RE = new RegExp(
+  `^(?:kernel-source|busybox-source|e2fsprogs-source|rootfs-(?:${KNOWN_DISTRO_ALT})-source)-([a-z0-9_-]+?)(?:-part\\d+)?\\.tar(?:\\.zst)?$`
+);
+
+function splitDeviceAndDistro(stem: string): { codename: string; distro: DistroId } {
+  for (const { distro, suffix } of NON_DEFAULT_SUFFIX_ENTRIES) {
+    if (stem.endsWith(suffix) && stem.length > suffix.length) {
+      return { codename: stem.slice(0, -suffix.length), distro };
+    }
+  }
+  return { codename: stem, distro: DEFAULT_DISTRO };
+}
+
+function createEmptyRootfsByDistro(): Record<DistroId, NormalizedAsset | null> {
+  return Object.fromEntries(KNOWN_DISTROS.map((d) => [d, null])) as Record<DistroId, NormalizedAsset | null>;
+}
 
 function toProxyAsset(tag: string, a: GitHubReleaseAsset): NormalizedAsset {
   const updatedMs = Date.parse(a.updated_at);
@@ -103,7 +128,8 @@ export function normalizeGitHubReleases(raw: GitHubRelease[]): NormalizedRelease
 
     let checksums: NormalizedAsset | null = null;
     const devices: Record<string, NormalizedDeviceRelease> = {};
-    const sharedDebianSources: Array<{ name: string; size: number; githubUrl: string }> = [];
+    const sharedDistroSources: Partial<Record<DistroId, Array<{ name: string; size: number; githubUrl: string }>>> =
+      {};
 
     const ensureDev = (codename: string): NormalizedDeviceRelease => {
       let entry = devices[codename];
@@ -111,8 +137,7 @@ export function normalizeGitHubReleases(raw: GitHubRelease[]): NormalizedRelease
         entry = {
           codename,
           bootBundle: null,
-          rootfs: null,
-          archRootfs: null,
+          rootfsByDistro: createEmptyRootfsByDistro(),
           licenseDocs: [],
           sourceArchives: [],
         };
@@ -131,18 +156,23 @@ export function normalizeGitHubReleases(raw: GitHubRelease[]): NormalizedRelease
         ensureDev(mBoot[1]!).bootBundle = toProxyAsset(rel.tag_name, asset);
         continue;
       }
-      const mRoot = ROOTFS_RE.exec(asset.name);
+      const mRoot = ROOTFS_STEM_RE.exec(asset.name);
       if (mRoot && ASSET_RE.test(asset.name)) {
-        ensureDev(mRoot[1]!)[mRoot[2] ? "archRootfs" : "rootfs"] = toProxyAsset(rel.tag_name, asset);
+        const { codename, distro } = splitDeviceAndDistro(mRoot[1]!);
+        ensureDev(codename).rootfsByDistro[distro] = toProxyAsset(rel.tag_name, asset);
         continue;
       }
-      const mLic = LICENSE_RE.exec(asset.name);
+      const mLic = LICENSE_STEM_RE.exec(asset.name);
       if (mLic && ASSET_RE.test(asset.name)) {
-        ensureDev(mLic[1]!).licenseDocs.push(toProxyAsset(rel.tag_name, asset));
+        const { codename } = splitDeviceAndDistro(mLic[1]!);
+        ensureDev(codename).licenseDocs.push(toProxyAsset(rel.tag_name, asset));
         continue;
       }
-      if (SHARED_DEBIAN_SOURCE_RE.test(asset.name)) {
-        sharedDebianSources.push({
+      const mSharedSrc = SHARED_DISTRO_SOURCE_RE.exec(asset.name);
+      if (mSharedSrc) {
+        const distro = mSharedSrc[1] as DistroId;
+        const list = (sharedDistroSources[distro] ??= []);
+        list.push({
           name: asset.name,
           size: asset.size,
           githubUrl: asset.browser_download_url,
@@ -159,15 +189,19 @@ export function normalizeGitHubReleases(raw: GitHubRelease[]): NormalizedRelease
       }
     }
 
-    if (sharedDebianSources.length > 0) {
+    for (const [distroKey, sources] of Object.entries(sharedDistroSources) as Array<
+      [DistroId, Array<{ name: string; size: number; githubUrl: string }>]
+    >) {
+      if (!sources || sources.length === 0) continue;
       for (const dev of Object.values(devices)) {
-        const hasDebian =
-          dev.rootfs !== null ||
-          dev.licenseDocs.some(
-            (doc) => DEBIAN_ROOTFS_LICENSE_RE.test(doc.name) && !doc.name.endsWith("-arch.txt")
-          );
-        if (hasDebian) {
-          dev.sourceArchives.push(...sharedDebianSources);
+        const hasDistro =
+          dev.rootfsByDistro[distroKey] !== null ||
+          dev.licenseDocs.some((doc) => {
+            const m = ROOTFS_LICENSE_STEM_RE.exec(doc.name);
+            return m !== null && splitDeviceAndDistro(m[1]!).distro === distroKey;
+          });
+        if (hasDistro) {
+          dev.sourceArchives.push(...sources);
         }
       }
     }
@@ -210,7 +244,7 @@ export async function handleReleasesIndex(
       : typeof caches !== "undefined"
         ? ((caches as unknown as { default?: Cache }).default ?? null)
         : null;
-  const canonicalCacheKey = new Request("https://headless-phone-cache.internal/api/releases/v1", {
+  const canonicalCacheKey = new Request("https://headless-phone-cache.internal/api/releases/v2", {
     method: "GET",
   });
 

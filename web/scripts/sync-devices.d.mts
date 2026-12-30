@@ -26,14 +26,26 @@ export function validateHardwareVerificationRecord(
   record: unknown,
   context: HardwareVerificationContext
 ): string[];
+export function validateDistroVerificationRecord(
+  record: unknown,
+  context: HardwareVerificationContext,
+  distro?: string
+): void;
 export function validateArchVerificationRecord(
   record: unknown,
   context: HardwareVerificationContext
 ): void;
+export function loadDistroRegistry(repoRoot?: string): {
+  defaultDistro: string;
+  order: string[];
+  nonDefaultDistros: string[];
+  knownDistros: Set<string>;
+  distros: Record<string, import("../src/types/devices").DistroMetadata & { verificationEnvVar: string }>;
+};
 export function buildDeviceProfile(
   dirName: string,
   parsed: Record<string, string>,
-  options?: { devDir?: string | null; enforceGate?: boolean; repoRoot?: string }
+  options?: { devDir?: string | null; enforceGate?: boolean; repoRoot?: string; distroRegistry?: unknown }
 ): import("../src/types/devices").DeviceProfile;
 export function buildDeviceCatalog(repoRoot?: string): import("../src/types/devices").DeviceCatalog;
 export const DEVICE_METADATA: Record<string, Record<string, unknown>>;

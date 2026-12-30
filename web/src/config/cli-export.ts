@@ -5,6 +5,9 @@
  */
 
 import {
+  DEFAULT_DISTRO,
+  distroImageBasename,
+  getDistroMetadata,
   supportsFrigateInternalCamera,
   supportsFrigatePreset,
   type DeviceProfile,
@@ -93,7 +96,9 @@ export function getNodeYamlUnsupportedSettings(
   if (cfg.staticIpTarget === "wifi") {
     gaps.push("Static IPv4 on Wi-Fi wlan0 (tools/mkconfig.py applies static_ip to wired Ethernet only)");
   }
-  if (options?.distro !== "arch" && cfg.staticIpTarget === "wired" && cfg.wiredMatchGlob === "eth*") {
+  const effectiveDistro: Distro = options?.distro ?? DEFAULT_DISTRO;
+  const distroMeta = getDistroMetadata(effectiveDistro);
+  if (distroMeta.networkBackend === "netplan" && cfg.staticIpTarget === "wired" && cfg.wiredMatchGlob === "eth*") {
     gaps.push("eth*-only static IP scoping (tools/mkconfig.py applies static_ip to both en* and eth*)");
   }
   const knownFactoryUser = options?.selectedReleaseTag
@@ -190,7 +195,8 @@ export function buildFlashPyNodeYaml(
     lines.push("# For full fidelity, flash via Chromium WebUSB or use the exported meta-data/user-data/network-config files.");
   }
 
-  lines.push(`distro: ${options?.distro ?? "debian"}`);
+  const effectiveDistro: Distro = options?.distro ?? DEFAULT_DISTRO;
+  lines.push(`distro: ${effectiveDistro}`);
   if (cfg.hostname.trim()) {
     lines.push(`hostname: ${yamlScalar(cfg.hostname.trim())}`);
   }
@@ -303,6 +309,8 @@ export function buildFlashPyCliCommands(params: {
   kismetPostBootCommand?: string | null;
 }): string {
   const { device, slot, customize, includeUserdata, kismetPostBootCommand } = params;
+  const effectiveDistro: Distro = params.distro ?? DEFAULT_DISTRO;
+  const distroMeta = getDistroMetadata(effectiveDistro);
   const isLocal = params.sourceMode === "local";
   const local = params.local;
   const effectiveVbmetaMode: VbmetaMode =
@@ -311,11 +319,11 @@ export function buildFlashPyCliCommands(params: {
     (params.customVbmetaFileName ?? params.vbmetaFileName ?? local?.vbmetaFileName ?? "").trim() || null;
 
   const cmds: string[] = ["set -euo pipefail", ""];
-  if (params.experimentalDistro && params.distro === "arch") {
+  if (params.experimentalDistro && effectiveDistro !== DEFAULT_DISTRO) {
     cmds.push(
       includeUserdata
-        ? `# WARNING: Arch Linux ARM on ${device} is experimental (not yet verified on hardware; ships BOOTCTRL_BACKEND=none).`
-        : `# WARNING: Arch Linux ARM on ${device} is experimental; boot-only keeps the existing rootfs in place.`,
+        ? `# WARNING: ${distroMeta.label} on ${device} is experimental (not yet verified on hardware; ships BOOTCTRL_BACKEND=none).`
+        : `# WARNING: ${distroMeta.label} on ${device} is experimental; boot-only keeps the existing rootfs in place.`,
       ""
     );
   }
@@ -330,8 +338,8 @@ export function buildFlashPyCliCommands(params: {
   let stepNum = 1;
   let bootDirArg = '"$BOOT_DIR"';
 
-  const imageName = params.distro === "arch" ? `${device}-arch` : device;
-  const rootfsSubdir = params.distro === "arch" ? "rootfs-arch" : "rootfs";
+  const imageName = distroImageBasename(device, effectiveDistro);
+  const rootfsSubdir = distroMeta.rootfsSubdir;
   if (!isLocal) {
     const requiredFiles = [
       `headless-phone-boot-${device}.tar.zst`,
@@ -484,7 +492,7 @@ export function buildFlashPyCliCommands(params: {
     `  --boot-dir ${bootDirArg} \\`,
     `  --device ${device} \\`,
     ...keepStockArgs,
-    ...(includeUserdata ? [`  --distro ${params.distro ?? "debian"} \\`] : []),
+    ...(includeUserdata ? [`  --distro ${effectiveDistro} \\`] : []),
     `  --slot ${slot ?? '"$TEST_SLOT"'}${vbmetaArg}${userdataArg} \\`,
     "  --reboot \\",
     "  --dry-run"

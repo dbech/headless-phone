@@ -483,7 +483,7 @@ class TestSourcesBuildAndOtaBundle(unittest.TestCase):
         self.assertIn("if (!copy) return NULL;", binder_c)
 
     def test_rootfs_build_and_ota_bundle_wiring(self) -> None:
-        rootfs_sh = (REPO_ROOT / "rootfs" / "build.sh").read_text(encoding="utf-8")
+        rootfs_sh = (REPO_ROOT / "rootfs" / "debian" / "build.sh").read_text(encoding="utf-8")
         device_deb_sh = (REPO_ROOT / "packages" / "device" / "build-deb.sh").read_text(encoding="utf-8")
         self.assertIn("packages/device/build-deb.sh", rootfs_sh)
         self.assertIn('"lm:${lga}"', device_deb_sh)

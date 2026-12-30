@@ -81,7 +81,13 @@ describe("Cloudflare Pages Functions: /api/releases & /api/releases/:tag/:asset"
     expect(resp.headers.get("Content-Security-Policy")).toContain("default-src 'none'");
 
     const body = (await resp.json()) as {
-      releases: Array<{ tag: string; devices: Record<string, { bootBundle: { proxyUrl: string }; rootfs: { proxyUrl: string } }> }>;
+      releases: Array<{
+        tag: string;
+        devices: Record<
+          string,
+          { bootBundle: { proxyUrl: string }; rootfsByDistro: Record<string, { proxyUrl: string } | null> }
+        >;
+      }>;
     };
     expect(body.releases).toHaveLength(1);
     expect(body.releases[0]!.devices.raven!.bootBundle.proxyUrl).toMatch(
@@ -90,9 +96,10 @@ describe("Cloudflare Pages Functions: /api/releases & /api/releases/:tag/:asset"
     expect(body.releases[0]!.devices.pdx223!.bootBundle.proxyUrl).toMatch(
       /^\/api\/releases\/v0\.1\.0\/headless-phone-boot-pdx223\.tar\.zst\?v=104-\d+$/
     );
-    expect(body.releases[0]!.devices.pdx223!.rootfs.proxyUrl).toMatch(
+    expect(body.releases[0]!.devices.pdx223!.rootfsByDistro.debian!.proxyUrl).toMatch(
       /^\/api\/releases\/v0\.1\.0\/userdata-pdx223\.simg\.zst\?v=105-\d+$/
     );
+    expect(body.releases[0]!.devices.pdx223!.rootfsByDistro.arch).toBeNull();
   });
 
   it("groups Arch and Debian images with the same boot bundle, source archives, and license documents", async () => {
@@ -118,15 +125,15 @@ describe("Cloudflare Pages Functions: /api/releases & /api/releases/:tag/:asset"
     expect(Object.keys(devices)).toEqual(["xun"]);
     const bundle = devices.xun!;
     expect(bundle.bootBundle?.name).toBe(names[0]);
-    expect(bundle.archRootfs?.name).toBe(names[1]);
-    expect(bundle.rootfs?.name).toBe(names[2]);
+    expect(bundle.rootfsByDistro.arch?.name).toBe(names[1]);
+    expect(bundle.rootfsByDistro.debian?.name).toBe(names[2]);
     expect(bundle.licenseDocs.map((a) => a.name)).toEqual([names[3]]);
     expect(bundle.sourceArchives.map((a) => a.name)).toEqual(names.slice(4));
     const device = buildDeviceProfile("xun", { SUPPORTED_DISTROS: "debian arch" });
     const selection = createInitialImageSelection();
     selection.selectedDistro = "arch";
     expect(imageSelectionProblem(selection, device, releases, false)).toBeNull();
-    bundle.archRootfs = null;
+    bundle.rootfsByDistro.arch = null;
     expect(imageSelectionProblem(selection, device, releases, false)).toMatch(/Arch Linux ARM/);
     selection.bootOnly = true;
     expect(imageSelectionProblem(selection, device, releases, false)).toBeNull();

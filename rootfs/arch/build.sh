@@ -111,15 +111,7 @@ fi
 "${ns[@]}" unshare --mount --pid --fork true || die "cannot create build namespace (check subuid/subgid and mount permissions)"
 
 # Resolve a deterministic, Arch-valid package version for headless-phone-{system,device,kernel}.
-if [[ -n "${HEADLESS_PKG_VERSION:-}" ]]; then
-  RAW_PKG_VERSION="${HEADLESS_PKG_VERSION}"
-elif [[ "${HEADLESS_VERSION:-}" =~ ^v([0-9][A-Za-z0-9.+~:-]*)$ ]]; then
-  RAW_PKG_VERSION="${BASH_REMATCH[1]}"
-else
-  COMMIT_STAMP="$(TZ=UTC git -C "${REPO_ROOT}" show -s --format=%cd --date=format:%Y%m%d%H%M HEAD 2>/dev/null || date -u +%Y%m%d%H%M)"
-  SHORT_SHA="$(git -C "${REPO_ROOT}" rev-parse --short=7 HEAD 2>/dev/null || echo 'local')"
-  RAW_PKG_VERSION="${HEADLESS_NEXT_RELEASE:-0.8.0}~git${COMMIT_STAMP}.${SHORT_SHA}"
-fi
+RAW_PKG_VERSION="$(resolve_headless_pkg_version)"
 read -r ARCH_PKGVER ARCH_PKGREL < <(python3 "${REPO_ROOT}/packages/_arch_pkg.py" sanitize-version "${RAW_PKG_VERSION}")
 
 mkdir -p "${BUILD_WORKDIR:-/tmp}" "$ROOTFS_OUT"

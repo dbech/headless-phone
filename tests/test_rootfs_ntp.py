@@ -18,7 +18,8 @@ except ImportError:  # pragma: no cover - optional on bare Windows Python
     yaml = None  # type: ignore[assignment]
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
-ROOTFS_BUILD_PATH = REPO_ROOT / "rootfs" / "build.sh"
+ROOTFS_BUILD_PATH = REPO_ROOT / "rootfs" / "debian" / "build.sh"
+ROOTFS_DISPATCH_PATH = REPO_ROOT / "rootfs" / "build.sh"
 CI_WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "ci.yml"
 DEBIAN_ROOTFS_ACTION_PATH = REPO_ROOT / ".github" / "actions" / "build-rootfs-debian" / "action.yml"
 ARCHITECTURE_DOC_PATH = REPO_ROOT / "docs" / "architecture.md"
@@ -148,6 +149,7 @@ def _build_synthetic_ext4(
 class TestRootfsTimesyncdWiring(unittest.TestCase):
     def test_unix_lf_line_endings(self) -> None:
         for path in (
+            ROOTFS_DISPATCH_PATH,
             ROOTFS_BUILD_PATH,
             CI_WORKFLOW_PATH,
             DEBIAN_ROOTFS_ACTION_PATH,

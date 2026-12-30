@@ -7,7 +7,7 @@
  *   2. Inject & byte-for-byte verify cloud-init NoCloud seed files (headless_inject_nocloud_seed)
  */
 
-import type { Distro } from "../types/devices";
+import { DEFAULT_DISTRO, isKnownDistro, type Distro } from "../types/devices";
 import type { NoCloudSeedFiles } from "../config/seed";
 import type { SparseBlockStore } from "../storage/sparse-store";
 import { createMinimalWasiImports } from "./wasi-stubs";
@@ -485,9 +485,9 @@ export class Ext4SeedWasm {
       if (factoryUser !== null && (!/^[a-z_][a-z0-9_-]{0,31}$/.test(factoryUser) || factoryUser === "root")) {
         throw new Error("Rootfs image has an invalid /etc/headless-phone/factory-user value. Refusing to flash.");
       }
-      // Only a genuinely absent marker indicates a legacy Debian image.
-      const distro = readMarker(store, "distro") ?? "debian";
-      if (distro !== "debian" && distro !== "arch") {
+      // Only a genuinely absent marker indicates a legacy default-OS (Debian) image.
+      const distro = readMarker(store, "distro") ?? DEFAULT_DISTRO;
+      if (!isKnownDistro(distro)) {
         throw new Error("Rootfs image has an invalid /etc/headless-phone/distro value. Refusing to flash.");
       }
       const hasDockerStack = hasDocker && hasDockerCompose;

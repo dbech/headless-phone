@@ -2576,8 +2576,12 @@ class PosixMultiDeviceTests(unittest.TestCase):
                 self.assertEqual(img.read_bytes(), bytes(bogus_lba))
 
     def test_rootfs_device_conf_staging_handles_apostrophes_safely(self) -> None:
-        # Verify rootfs/build.sh stages device.conf via files (never interpolating DEVICE_NAME into quotes) (P1-4).
-        rootfs_txt = (REPO_ROOT / "rootfs" / "build.sh").read_text(encoding="utf-8")
+        # Verify rootfs/build.sh + rootfs/debian/build.sh stage device.conf via files (never interpolating DEVICE_NAME into quotes) (P1-4).
+        rootfs_txt = (
+            (REPO_ROOT / "rootfs" / "build.sh").read_text(encoding="utf-8")
+            + "\n"
+            + (REPO_ROOT / "rootfs" / "debian" / "build.sh").read_text(encoding="utf-8")
+        )
         self.assertIn("CONF_STAGE=", rootfs_txt)
         self.assertNotIn("'${DEVICE_NAME", rootfs_txt)
         self.assertNotIn("'${MODPROBE_CONTENT", rootfs_txt)

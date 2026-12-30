@@ -6,16 +6,20 @@ on:
       - master
     paths:
       - 'web/**'
+      - 'rootfs/distros.json'
       - 'devices/*/device.env'
       - 'devices/*/hardware-verification.json'
+      - 'tools/distros.py'
       - 'tools/verify_device_profiles.py'
       - 'kernel/VERSIONS.env'
       - '.github/workflows/web.yml'
   pull_request:
     paths:
       - 'web/**'
+      - 'rootfs/distros.json'
       - 'devices/*/device.env'
       - 'devices/*/hardware-verification.json'
+      - 'tools/distros.py'
       - 'tools/verify_device_profiles.py'
       - 'kernel/VERSIONS.env'
       - '.github/workflows/web.yml'

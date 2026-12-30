@@ -1,4 +1,4 @@
-import { isTensorFrigateSoc, type Distro } from "../types/devices";
+import { DEFAULT_DISTRO, distroSupportsWorkload, isTensorFrigateSoc, type Distro } from "../types/devices";
 import { parseSshKeysBlock, type ValidatedSshKey } from "./ssh-key";
 
 export const FACTORY_USER = "admin";
@@ -333,10 +333,10 @@ export function supportsAutoBootctrlForSelection(
   mode: "release" | "local",
   selectedReleaseTag: string | null,
   bootOnly: boolean,
-  distro: Distro = "debian"
+  distro: Distro = DEFAULT_DISTRO
 ): boolean | null {
   if (device.bootctrlBackend === "none") return false;
-  if (!bootOnly && distro === "arch" && device.distroVerificationStatus?.arch !== "verified") {
+  if (!bootOnly && distro !== DEFAULT_DISTRO && device.distroVerificationStatus?.[distro] !== "verified") {
     return false;
   }
   const floor = AUTO_BOOTCTRL_MIN_RELEASE[device.codename];
@@ -572,12 +572,13 @@ export function validateHeadlessConfig(
     errors.push(`Battery charge thresholds must satisfy 20 <= start < stop <= 100 (got ${start}%–${stop}%).`);
   }
 
+  const effectiveDistro: Distro = options?.distro ?? DEFAULT_DISTRO;
   if (cfg.frigate.enabled) {
     const socLower = options?.deviceSoc?.toLowerCase() ?? "";
     const isTensor = !socLower || isTensorFrigateSoc(socLower);
     const isLga = socLower === "lga";
     const isFlame = socLower === "sm8150";
-    if (options?.distro === "arch") {
+    if (!distroSupportsWorkload(effectiveDistro, "frigate")) {
       errors.push(
         "The Frigate NVR example preset currently supports Debian only (examples/frigate/setup.sh uses APT)."
       );
@@ -712,7 +713,7 @@ export function validateHeadlessConfig(
     if (!cfg.kdeDesktop.autologin && !cfg.password.trim() && !keepsFactoryPassword) {
       errors.push("Set a local password or enable automatic sign-in for KDE Plasma. SSH keys cannot unlock the login screen.");
     }
-    if (options?.distro !== "arch" || options.kdeDesktopSupported !== true) {
+    if (!distroSupportsWorkload(effectiveDistro, "kde-desktop") || options?.kdeDesktopSupported !== true) {
       errors.push("KDE Plasma requires Arch Linux ARM on a device with desktop support.");
     }
     if (!PINNED_REF_RE.test(cfg.kdeDesktop.pinnedRef.trim())) {
@@ -724,7 +725,7 @@ export function validateHeadlessConfig(
   }
 
   if (cfg.kismet.enabled) {
-    if (options?.distro === "arch") {
+    if (!distroSupportsWorkload(effectiveDistro, "kismet")) {
       errors.push(
         "The Kismet RF Observer & WIDS example preset currently supports Debian only (examples/kismet/setup.sh uses APT)."
       );

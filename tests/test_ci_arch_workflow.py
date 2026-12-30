@@ -22,6 +22,7 @@ WORKFLOW = yaml.safe_load(CI)
 JOBS = WORKFLOW["jobs"]
 DEBIAN_ROOTFS_ACTION = yaml.safe_load((ACTIONS / "build-rootfs-debian/action.yml").read_text(encoding="utf-8"))
 ARCH_ROOTFS_ACTION = yaml.safe_load((ACTIONS / "build-rootfs-arch/action.yml").read_text(encoding="utf-8"))
+DISPATCH_ROOTFS_ACTION = yaml.safe_load((ACTIONS / "build-rootfs/action.yml").read_text(encoding="utf-8"))
 PLAN = next(step["run"] for step in JOBS["checks"]["steps"] if step.get("id") == "plan")
 
 
@@ -48,7 +49,7 @@ class ArchWorkflowTests(unittest.TestCase):
         self.assertEqual(inputs["panel"]["default"], "")
         self.assertEqual(JOBS["kernel"]["env"]["INPUT_PANEL"], "${{ inputs.panel }}")
         scripts = [step["run"] for job in JOBS.values() for step in job["steps"] if "run" in step]
-        for action in (DEBIAN_ROOTFS_ACTION, ARCH_ROOTFS_ACTION):
+        for action in (DISPATCH_ROOTFS_ACTION, DEBIAN_ROOTFS_ACTION, ARCH_ROOTFS_ACTION):
             scripts.extend(step["run"] for step in action["runs"]["steps"] if "run" in step)
         self.assertIn('PANEL="${INPUT_PANEL:-}"', "\n".join(scripts))
         result = bash("\n".join(scripts), "-n")
@@ -167,43 +168,36 @@ class ArchWorkflowTests(unittest.TestCase):
         self.assertEqual(plan_step["env"]["INPUT_PANEL"], "${{ inputs.panel }}")
 
     def test_rootfs_jobs_and_release(self):
-        arch = JOBS["rootfs-arch"]
-        arch_verify = JOBS["rootfs-arch-verify"]
-        self.assertEqual(arch["runs-on"], "ubuntu-24.04-arm")
-        self.assertEqual(arch["needs"], ["checks", "kernel"])
-        arch_if = arch["if"]
-        self.assertIn("!cancelled()", arch_if)
-        self.assertIn("needs.checks.result == 'success'", arch_if)
-        self.assertIn("needs.checks.outputs.run_arch_build == 'true'", arch_if)
-        self.assertIn("needs.checks.outputs.package_sources == 'true'", arch_if)
-        self.assertIn("needs.kernel.result == 'success'", arch_if)
-        self.assertIn("outputs.arch_devices", arch["strategy"]["matrix"]["device"])
-        self.assertEqual(arch["steps"][-1]["if"], "needs.checks.outputs.package_sources == 'true'")
-        self.assertEqual(arch_verify["runs-on"], "ubuntu-24.04-arm")
-        self.assertEqual(arch_verify["needs"], ["checks"])
-        self.assertIn("!cancelled()", arch_verify["if"])
-        self.assertIn("needs.checks.outputs.run_arch_build == 'true'", arch_verify["if"])
-        self.assertIn("needs.checks.outputs.package_sources != 'true'", arch_verify["if"])
-        self.assertIn("outputs.arch_devices", arch_verify["strategy"]["matrix"]["device"])
-        rootfs_if = JOBS["rootfs"]["if"]
+        rootfs = JOBS["rootfs"]
+        rootfs_verify = JOBS["rootfs-verify"]
+        self.assertNotIn("rootfs-arch", JOBS)
+        self.assertNotIn("rootfs-arch-verify", JOBS)
+        self.assertEqual(rootfs["runs-on"], "ubuntu-24.04-arm")
+        self.assertEqual(rootfs["needs"], ["checks", "kernel"])
+        rootfs_if = rootfs["if"]
         self.assertIn("!cancelled()", rootfs_if)
         self.assertIn("needs.checks.result == 'success'", rootfs_if)
-        self.assertIn("needs.checks.outputs.run_debian_build == 'true'", rootfs_if)
+        self.assertIn("needs.checks.outputs.run_rootfs_build == 'true'", rootfs_if)
         self.assertIn("needs.checks.outputs.package_sources == 'true'", rootfs_if)
         self.assertIn("needs.kernel.result == 'success'", rootfs_if)
-        self.assertIn("outputs.rootfs_devices", JOBS["rootfs"]["strategy"]["matrix"]["device"])
-        rootfs_verify = JOBS["rootfs-verify"]
+        self.assertIn("outputs.rootfs_matrix", rootfs["strategy"]["matrix"]["include"])
+        self.assertEqual(rootfs["steps"][-1]["if"], "needs.checks.outputs.package_sources == 'true'")
+        self.assertEqual(rootfs["steps"][-1]["with"]["name"], "${{ matrix.rootfs_subdir }}-${{ matrix.device }}")
+        self.assertEqual(rootfs_verify["runs-on"], "ubuntu-24.04-arm")
         self.assertEqual(rootfs_verify["needs"], ["checks"])
-        self.assertIn("needs.checks.outputs.run_debian_build == 'true'", rootfs_verify["if"])
+        self.assertIn("!cancelled()", rootfs_verify["if"])
+        self.assertIn("needs.checks.outputs.run_rootfs_build == 'true'", rootfs_verify["if"])
         self.assertIn("needs.checks.outputs.package_sources != 'true'", rootfs_verify["if"])
-        self.assertIn("outputs.rootfs_devices", rootfs_verify["strategy"]["matrix"]["device"])
+        self.assertIn("outputs.rootfs_matrix", rootfs_verify["strategy"]["matrix"]["include"])
         self.assertEqual(JOBS["kernel"]["if"], "needs.checks.outputs.run_build == 'true'")
-        self.assertEqual(arch["steps"][-1]["with"]["name"], "rootfs-arch-${{ matrix.device }}")
-        self.assertIn("rootfs-arch", JOBS["release"]["needs"])
+        self.assertIn("rootfs", JOBS["release"]["needs"])
         self.assertIn("github.event_name == 'push'", JOBS["release"]["if"])
         self.assertIn("refs/tags/v", JOBS["release"]["if"])
         self.assertEqual(JOBS["publish-release-pacman-r2"]["needs"], ["checks", "release", "publish-release-apt-r2"])
         self.assertIn("needs.checks.outputs.run_arch_build == 'true'", JOBS["publish-release-pacman-r2"]["if"])
+        # Verify dispatcher composite action wires both Debian and Arch actions cleanly.
+        dispatch_uses = {s.get("uses") for s in DISPATCH_ROOTFS_ACTION["runs"]["steps"] if s.get("uses")}
+        self.assertEqual(dispatch_uses, {"./.github/actions/build-rootfs-debian", "./.github/actions/build-rootfs-arch"})
         apt_repo_jobs = yaml.safe_load((ROOT / ".github/workflows/apt-repo.yml").read_text(encoding="utf-8"))["jobs"]
         for job_obj in (
             JOBS["publish-release-apt-r2"],

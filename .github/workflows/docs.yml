@@ -7,16 +7,20 @@ on:
     paths:
       - 'docs-site/**'
       - 'README.md'
+      - 'rootfs/distros.json'
       - 'devices/*/device.env'
       - 'devices/*/hardware-verification.json'
+      - 'tools/distros.py'
       - 'tools/verify_device_profiles.py'
       - '.github/workflows/docs.yml'
   pull_request:
     paths:
       - 'docs-site/**'
       - 'README.md'
+      - 'rootfs/distros.json'
       - 'devices/*/device.env'
       - 'devices/*/hardware-verification.json'
+      - 'tools/distros.py'
       - 'tools/verify_device_profiles.py'
       - '.github/workflows/docs.yml'
   workflow_dispatch:

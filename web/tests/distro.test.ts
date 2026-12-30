@@ -2,7 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
-import { buildDeviceProfile, DEVICE_METADATA, parseEnvFile } from "../scripts/sync-devices.mjs";
+import { buildDeviceProfile, DEVICE_METADATA, loadDistroRegistry, parseEnvFile } from "../scripts/sync-devices.mjs";
 import { createDefaultConfig, supportsAutoBootctrlForSelection, validateHeadlessConfig } from "../src/config/schema";
 import { evaluatePreflight } from "../src/fastboot/preflight";
 import { getDeviceProfile, getEffectiveVerificationStatus } from "../src/types/devices";
@@ -285,5 +285,115 @@ describe("per-OS device verification", () => {
     );
     expect(kismetOnArch.valid).toBe(false);
     expect(kismetOnArch.errors.join(" ")).toMatch(/Kismet.*Debian only/);
+  });
+
+  it("supports a table-driven 3rd distro (e.g. alpine) with full attestation gating", () => {
+    const base = loadDistroRegistry();
+    const alpineMeta = {
+      id: "alpine",
+      label: "Alpine Linux",
+      shortLabel: "Alpine",
+      imageSuffix: "-alpine",
+      verificationEnvVar: "ALPINE_VERIFICATION_STATUS",
+      networkBackend: "networkmanager" as const,
+      sshService: "sshd",
+      userGroups: ["wheel"],
+      optionalGroups: ["docker", "video", "audio"],
+      packageManager: "apk",
+      supportedWorkloads: ["kdeDesktop"],
+      hasLegacyFactoryUser: false,
+      apBandShowsChannel: true,
+      serialWifiHintKind: "nmcli" as const,
+    };
+    const threeDistroRegistry = {
+      defaultDistro: base.defaultDistro,
+      order: [...base.order, "alpine"],
+      nonDefaultDistros: [...base.nonDefaultDistros, "alpine"],
+      knownDistros: new Set([...base.knownDistros, "alpine"]),
+      distros: { ...base.distros, alpine: alpineMeta },
+    };
+
+    expect(() =>
+      buildDeviceProfile(
+        "fake-alpine",
+        { DEVICE_CODENAME: "fake-alpine" },
+        { distroRegistry: threeDistroRegistry }
+      )
+    ).toThrow(/-alpine.*reserved/);
+
+    const alpineProfile = buildDeviceProfile(
+      "fixture",
+      { KERNEL_BACKEND: "mainline", SUPPORTED_DISTROS: "debian arch alpine" },
+      { enforceGate: true, distroRegistry: threeDistroRegistry }
+    );
+    expect(alpineProfile.supportedDistros).toEqual(["debian", "arch", "alpine"]);
+    expect(alpineProfile.distroVerificationStatus).toEqual({
+      debian: "experimental",
+      arch: "experimental",
+      alpine: "experimental",
+    });
+
+    const devDir = fs.mkdtempSync(path.join(os.tmpdir(), "alpine-gate-"));
+    const alpineEnv = {
+      KERNEL_BACKEND: "mainline",
+      SUPPORTED_DISTROS: "debian alpine",
+      ALPINE_VERIFICATION_STATUS: "verified",
+      DEVICE_KERNEL_COMMIT: "a".repeat(40),
+    };
+    const evidence = {
+      verified_on_real_hardware: true,
+      verified_date: "2026-12-01",
+      verified_by: "fixture",
+      hardware_units: "synthetic",
+      kernel_release: "7.2",
+      notes: "Simulated alpine checks",
+      required_checks: {
+        bootloader_unlocked: true,
+        stage1_initramfs_boot: true,
+        os_cold_boot_ssh: true,
+        networking_verified: true,
+        usb_recovery_console: true,
+        docker_verified: true,
+        same_slot_ota_verified: true,
+        webusb_install_verified: true,
+        ab_bootctrl_verified: false,
+        cross_slot_ota_verified: false,
+      },
+      kernel_backend: "mainline",
+      kernel_commit: alpineEnv.DEVICE_KERNEL_COMMIT,
+      is_ab_device: true,
+      boot_header_version: 4,
+      has_init_boot: false,
+      has_vendor_boot: true,
+      has_vendor_kernel_boot: false,
+      has_dtbo: true,
+      avb_hash_footer: false,
+      bootctrl_backend: "none",
+      bootctrl_allow_slot_switch: false,
+      fastboot_product: "fixture",
+      bootloader_versions: ["bl-1"],
+    };
+    try {
+      expect(() =>
+        buildDeviceProfile("fixture", alpineEnv, { devDir, enforceGate: true, distroRegistry: threeDistroRegistry })
+      ).toThrow(/hardware-verification.json/);
+
+      fs.writeFileSync(
+        path.join(devDir, "hardware-verification.json"),
+        JSON.stringify({ schema_version: 1, device: "fixture", bootloader_versions: ["bl-1"], distros: { alpine: evidence } })
+      );
+      const verifiedAlpine = buildDeviceProfile("fixture", alpineEnv, {
+        devDir,
+        enforceGate: true,
+        distroRegistry: threeDistroRegistry,
+      });
+      expect(verifiedAlpine.distroVerificationStatus).toEqual({
+        debian: "experimental",
+        arch: "experimental",
+        alpine: "verified",
+      });
+    } finally {
+      fs.rmSync(devDir, { recursive: true, force: true });
+    }
   });
 });

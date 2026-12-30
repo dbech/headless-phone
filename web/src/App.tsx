@@ -24,6 +24,7 @@ import { evaluatePreflight, getPreflightBlockingErrorsForSlot, type PreflightRep
 import {
   DEVICE_CATALOG,
   DOCS_URL,
+  distroSupportsWorkload,
   getEffectiveVerificationStatus,
   matchesDeviceProduct,
   supportsFrigateInternalCamera,
@@ -142,9 +143,9 @@ export function App() {
       : null;
   const deviceSupportsFrigate = supportsFrigatePreset(selectedDevice);
   const deviceSupportsInternalCameras = supportsFrigateInternalCamera(selectedDevice);
-  const frigateSupported = distro === "debian" && deviceSupportsFrigate && !frigateBlockedTag;
-  const kismetSupported = distro === "debian" && selectedDevice.supportsKismet;
-  const kdeDesktopSupported = distro === "arch" && selectedDevice.supportsKdeDesktop;
+  const frigateSupported = distroSupportsWorkload(distro, "frigate") && deviceSupportsFrigate && !frigateBlockedTag;
+  const kismetSupported = distroSupportsWorkload(distro, "kismet") && selectedDevice.supportsKismet;
+  const kdeDesktopSupported = distroSupportsWorkload(distro, "kde-desktop") && selectedDevice.supportsKdeDesktop;
 
   const validation = useMemo(
     () =>

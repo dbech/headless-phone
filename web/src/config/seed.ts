@@ -4,7 +4,7 @@
  * capability-gated Frigate, Kismet and KDE Plasma first-boot bootstraps.
  */
 
-import { isTensorFrigateSoc, type Distro } from "../types/devices";
+import { DEFAULT_DISTRO, getDistroMetadata, isTensorFrigateSoc, type Distro } from "../types/devices";
 import { sha256 } from "@noble/hashes/sha2.js";
 import { bytesToHex } from "@noble/hashes/utils.js";
 import {
@@ -811,11 +811,11 @@ export function buildNoCloudSeed(
   ud.push(`ssh_pwauth: ${cfg.disablePasswordAuth ? "false" : "true"}`);
   ud.push("users:");
   ud.push(`  - name: ${yamlScalar(username)}`);
-  const arch = options?.distro === "arch";
-  // Docker is optional on custom Arch builds. Add its group below only when installed, like mkconfig.py.
-  ud.push(arch
-    ? "    groups: [wheel, dialout, plugdev, kvm, audio, video, render, input]"
-    : "    groups: [sudo, dialout, plugdev]");
+  const effectiveDistro: Distro = options?.distro ?? DEFAULT_DISTRO;
+  const distroMeta = getDistroMetadata(effectiveDistro);
+  const usesNetworkManager = distroMeta.networkBackend === "networkmanager";
+  // Docker is optional on custom builds. Add its group below only when installed, like mkconfig.py.
+  ud.push(`    groups: [${distroMeta.userGroups.join(", ")}]`);
   ud.push("    shell: /bin/bash");
   ud.push("    sudo: ALL=(ALL) NOPASSWD:ALL");
   ud.push(`    lock_passwd: ${lockFactory ? "true" : "false"}`);
@@ -867,7 +867,7 @@ export function buildNoCloudSeed(
 
   const nmProfiles: string[] = [];
   const country = hasWifi ? cfg.wifiCountry.trim().toUpperCase() : "";
-  if (arch) {
+  if (usesNetworkManager) {
     if (cfg.staticIpTarget === "wired") {
       writeFiles.push(buildNetworkManagerProfile(cfg, false, validation.parsedDns, mask));
       nmProfiles.push("headless-wired");
@@ -961,23 +961,26 @@ export function buildNoCloudSeed(
     }
   }
 
-  const groups = arch ? "wheel dialout plugdev docker kvm audio video render input" : "docker kvm audio video render";
-  const runcmd: string[] = [
-    `for g in ${groups}; do if getent group "$g" >/dev/null; then usermod -aG "$g" ${username}; fi; done`,
-  ];
-  if (arch) {
+  const groups = distroMeta.optionalGroups.join(" ");
+  const runcmd: string[] = [];
+  if (groups) {
+    runcmd.push(`for g in ${groups}; do if getent group "$g" >/dev/null; then usermod -aG "$g" ${username}; fi; done`);
+  }
+  if (usesNetworkManager) {
     if (hasWifi) runcmd.push("rfkill unblock wifi 2>/dev/null || true");
     if (country) runcmd.push(`iw reg set ${country} 2>/dev/null || true`);
     if (nmProfiles.length) {
       runcmd.push("nmcli connection reload 2>/dev/null || true");
       for (const name of nmProfiles) runcmd.push(`nmcli --wait 0 connection up id ${name} 2>/dev/null || true`);
     }
-    runcmd.push(
-      "systemctl try-reload-or-restart sshd.service 2>/dev/null || systemctl try-reload-or-restart ssh.service 2>/dev/null || true"
-    );
   } else if (hasWifiAp) {
     runcmd.push(
       "systemctl daemon-reload && (networkctl reload 2>/dev/null || true) && (networkctl reconfigure wlan0 2>/dev/null || true) && systemctl enable --now --no-block headless-wifi-ap.service"
+    );
+  }
+  if (distroMeta.sshService !== "ssh.service") {
+    runcmd.push(
+      `systemctl try-reload-or-restart ${distroMeta.sshService} 2>/dev/null || systemctl try-reload-or-restart ssh.service 2>/dev/null || true`
     );
   }
   const enabledTimers: string[] = [];
@@ -1003,7 +1006,7 @@ export function buildNoCloudSeed(
   // so cloud-init never falls back to generating an auto-DHCP profile on wlan0/dummy0.
   const hasStatic = cfg.staticIpTarget !== "none" && Boolean(cfg.staticIpCidr.trim());
 
-  if (arch) {
+  if (usesNetworkManager) {
     // Stop cloud-init from creating a competing auto-DHCP connection.
     if (nmProfiles.length) files["network-config"] = "config: disabled\n";
   } else if (hasWifiClient || hasWifiAp || hasStatic) {

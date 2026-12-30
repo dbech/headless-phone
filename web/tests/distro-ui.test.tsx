@@ -70,12 +70,17 @@ it("selects Arch separately from verified Debian, resets KDE and requires consen
     tag, checksums: {}, devices: {
       fixture: {
         bootBundle: { name: "headless-phone-boot-fixture.tar.zst", size: 128 },
-        rootfs: { name: "userdata-fixture.simg.zst", size: 256 },
-        archRootfs: { name: "userdata-fixture-arch.simg.zst", size: 256 },
+        rootfsByDistro: {
+          debian: { name: "userdata-fixture.simg.zst", size: 256 },
+          arch: { name: "userdata-fixture-arch.simg.zst", size: 256 },
+        },
       },
       raven: {
         bootBundle: { name: "headless-phone-boot-raven.tar.zst", size: 128 },
-        rootfs: { name: "userdata-raven.simg.zst", size: 256 },
+        rootfsByDistro: {
+          debian: { name: "userdata-raven.simg.zst", size: 256 },
+          arch: null,
+        },
       },
     },
   };

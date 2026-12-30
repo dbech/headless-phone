@@ -21,10 +21,13 @@ CI_TEXT = CI_PATH.read_text(encoding="utf-8")
 WORKFLOW = yaml.safe_load(CI_TEXT)
 DEBIAN_ROOTFS_ACTION_PATH = REPO_ROOT / ".github" / "actions" / "build-rootfs-debian" / "action.yml"
 ARCH_ROOTFS_ACTION_PATH = REPO_ROOT / ".github" / "actions" / "build-rootfs-arch" / "action.yml"
+DISPATCH_ROOTFS_ACTION_PATH = REPO_ROOT / ".github" / "actions" / "build-rootfs" / "action.yml"
 DEBIAN_ROOTFS_ACTION_TEXT = DEBIAN_ROOTFS_ACTION_PATH.read_text(encoding="utf-8")
 ARCH_ROOTFS_ACTION_TEXT = ARCH_ROOTFS_ACTION_PATH.read_text(encoding="utf-8")
+DISPATCH_ROOTFS_ACTION_TEXT = DISPATCH_ROOTFS_ACTION_PATH.read_text(encoding="utf-8")
 DEBIAN_ROOTFS_ACTION = yaml.safe_load(DEBIAN_ROOTFS_ACTION_TEXT)
 ARCH_ROOTFS_ACTION = yaml.safe_load(ARCH_ROOTFS_ACTION_TEXT)
+DISPATCH_ROOTFS_ACTION = yaml.safe_load(DISPATCH_ROOTFS_ACTION_TEXT)
 VERIFIED = ["raven", "oriole", "pdx223", "rango", "flame"]
 PR_REP = ["raven", "pdx223", "flame"]
 
@@ -319,6 +322,11 @@ class TestCiPlanScoping(unittest.TestCase):
             (".github/actions/build-rootfs-debian/action.yml", [], VERIFIED, []),
             ("packages/btop/build-arch-pkg.sh", [], [], arch_verified),
             (".github/actions/build-rootfs-arch/action.yml", [], [], arch_verified),
+            (".github/actions/build-rootfs/action.yml", [], VERIFIED, arch_verified),
+            ("rootfs/debian/build.sh", [], VERIFIED, []),
+            ("rootfs/arch/build.sh", [], [], arch_verified),
+            ("rootfs/distros.json", [], VERIFIED, arch_verified),
+            ("tools/distros.py", [], VERIFIED, arch_verified),
             ("packages/btop/update_upstream.py", [], [], []),
             ("packages/VERSIONS.env", [], VERIFIED, arch_verified),
             (".github/actions/other-action/action.yml", PR_REP, VERIFIED, arch_verified),
@@ -373,23 +381,15 @@ class TestCiPlanScoping(unittest.TestCase):
                 self.assertEqual(p["rootfs_devices"], [])
                 self.assertEqual(p["arch_devices"], [])
 
-        # Debian rootfs job edits scope strictly to Debian rootfs (0 kernels, 0 Arch).
-        for needle in ("name: Rootfs (${{ matrix.device }}, arm64)", "name: Rootfs Verify (${{ matrix.device }}, arm64)"):
-            with self.subTest(debian_only=needle):
+        # Unified N-distro rootfs job edits scope to all verified rootfs distros (0 kernels).
+        for needle in (
+            "name: Rootfs (${{ matrix.distro }}, ${{ matrix.device }}, arm64)",
+            "name: Rootfs Verify (${{ matrix.distro }}, ${{ matrix.device }}, arm64)",
+        ):
+            with self.subTest(unified_rootfs=needle):
                 p = _plan_ci_hunk(_line_for(needle))
                 self.assertEqual(p["kernel_devices"], [])
                 self.assertEqual(p["rootfs_devices"], VERIFIED)
-                self.assertEqual(p["arch_devices"], [])
-
-        # Arch rootfs job edits scope strictly to Arch rootfs (0 kernels, 0 Debian).
-        for needle in (
-            "name: Rootfs Arch (${{ matrix.device }}, arm64)",
-            "name: Rootfs Arch Verify (${{ matrix.device }}, arm64)",
-        ):
-            with self.subTest(arch_only=needle):
-                p = _plan_ci_hunk(_line_for(needle))
-                self.assertEqual(p["kernel_devices"], [])
-                self.assertEqual(p["rootfs_devices"], [])
                 self.assertEqual(p["arch_devices"], arch_verified)
 
         # Kernel job, checks outputs, pre-plan checkout, checks planner, and top-level config fail closed.
@@ -544,21 +544,18 @@ class TestCiWorkflowWiring(unittest.TestCase):
         rootfs_upload = next(
             s for s in WORKFLOW["jobs"]["rootfs"]["steps"] if s.get("name") == "Upload rootfs artifact"
         )
-        arch_upload = next(
-            s for s in WORKFLOW["jobs"]["rootfs-arch"]["steps"] if s.get("name") == "Upload Arch rootfs artifact"
-        )
         self.assertEqual(kernel_upload["if"], "needs.checks.outputs.package_sources == 'true'")
         self.assertEqual(rootfs_upload["if"], "needs.checks.outputs.package_sources == 'true'")
-        self.assertEqual(arch_upload["if"], "needs.checks.outputs.package_sources == 'true'")
         self.assertNotIn("actions/cache", CI_TEXT)
         self.assertNotIn("actions/cache", DEBIAN_ROOTFS_ACTION_TEXT)
         self.assertNotIn("actions/cache", ARCH_ROOTFS_ACTION_TEXT)
+        self.assertNotIn("actions/cache", DISPATCH_ROOTFS_ACTION_TEXT)
 
-        # Verification-only rootfs jobs and their shared composite actions must never upload
+        # Verification-only rootfs job and shared composite actions must never upload
         # downloadable binary artifacts (matrix/needs/if wiring is checked in test_ci_arch_workflow.py).
         for label, steps in (
             ("rootfs-verify", WORKFLOW["jobs"]["rootfs-verify"]["steps"]),
-            ("rootfs-arch-verify", WORKFLOW["jobs"]["rootfs-arch-verify"]["steps"]),
+            ("build-rootfs action", DISPATCH_ROOTFS_ACTION["runs"]["steps"]),
             ("build-rootfs-debian action", DEBIAN_ROOTFS_ACTION["runs"]["steps"]),
             ("build-rootfs-arch action", ARCH_ROOTFS_ACTION["runs"]["steps"]),
         ):

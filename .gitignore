@@ -24,6 +24,7 @@ web/node_modules/
 web/dist/
 web/.wrangler/
 web/src/generated/
+web/functions/api/releases/_distros.generated.ts
 web/public/licenses/
 web/wasm/build/
 web/playwright-report/

@@ -40,15 +40,17 @@ test("renders the 3-step installer, gates experimental devices and Frigate, expo
                     "https://github.com/dbech/headless-phone/releases/download/v0.1.0/headless-phone-boot-raven.tar.zst",
                   digest: null,
                 },
-                rootfs: {
-                  id: 3,
-                  name: "userdata-raven.simg.zst",
-                  size: 232103288,
-                  updatedAt: "2026-12-03T18:12:27Z",
-                  proxyUrl: "/api/releases/v0.1.0/userdata-raven.simg.zst?v=3-1",
-                  githubUrl:
-                    "https://github.com/dbech/headless-phone/releases/download/v0.1.0/userdata-raven.simg.zst",
-                  digest: null,
+                rootfsByDistro: {
+                  debian: {
+                    id: 3,
+                    name: "userdata-raven.simg.zst",
+                    size: 232103288,
+                    updatedAt: "2026-12-03T18:12:27Z",
+                    proxyUrl: "/api/releases/v0.1.0/userdata-raven.simg.zst?v=3-1",
+                    githubUrl:
+                      "https://github.com/dbech/headless-phone/releases/download/v0.1.0/userdata-raven.simg.zst",
+                    digest: null,
+                  },
                 },
                 licenseDocs: [],
                 sourceArchives: [],

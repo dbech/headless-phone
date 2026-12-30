@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type ReactNode, type SetStateAction } from "react";
-import { fetchArchiveSha256, isKnownFrigateIncompatibleTag, type ReleaseSummary } from "../api/releases";
+import { fetchArchiveSha256, isKnownFrigateIncompatibleTag, rootfsForDistro, type ReleaseSummary } from "../api/releases";
 import { parseSshKeysBlock } from "../config/ssh-key";
 import {
   CHARGE_PRESET_VALUES,
@@ -25,6 +25,10 @@ import {
   type WifiMode,
 } from "../config/schema";
 import {
+  DEFAULT_DISTRO,
+  DISTRO_LABELS,
+  distroSupportsWorkload,
+  getDistroMetadata,
   supportsFrigateInternalCamera,
   supportsFrigatePreset,
   type DeviceProfile,
@@ -80,7 +84,7 @@ function isCompatibleFrigateTag(tag: string, deviceSoc: string): boolean {
 
 export function FirstBootSettings({
   device,
-  distro = "debian",
+  distro = DEFAULT_DISTRO,
   config,
   onChange,
   validation,
@@ -90,6 +94,7 @@ export function FirstBootSettings({
 }: Props) {
   const onChangeRef = useRef(onChange);
   onChangeRef.current = onChange;
+  const distroMeta = getDistroMetadata(distro);
 
   const set = <K extends keyof HeadlessConfig>(key: K, value: HeadlessConfig[K]) =>
     onChange((cur) => ({ ...cur, [key]: value }));
@@ -101,7 +106,7 @@ export function FirstBootSettings({
     onChangeRef.current((cur) => ({ ...cur, kdeDesktop: { ...cur.kdeDesktop, ...patch } }));
   const [kdeResolving, setKdeResolving] = useState(false);
   const defaultKdeRef = selectedReleaseTag ??
-    releases.find((r) => r.devices[device.codename]?.archRootfs && PINNED_REF_RE.test(r.tag))?.tag ?? "";
+    releases.find((r) => rootfsForDistro(r.devices[device.codename] ?? null, distro) && PINNED_REF_RE.test(r.tag))?.tag ?? "";
   const kismetRefPlaceholder =
     selectedReleaseTag && !isKnownKismetIncompatibleRef(selectedReleaseTag) ? selectedReleaseTag : "v0.5.0";
 
@@ -154,9 +159,11 @@ export function FirstBootSettings({
   const isLga = socLower === "lga";
   const deviceSupportsFrigate = supportsFrigatePreset(device);
   const deviceSupportsInternalCameras = supportsFrigateInternalCamera(device);
-  const frigateArchUnsupported = distro === "arch";
-  const frigateUnavailable = frigateArchUnsupported || Boolean(frigateBlockedTag) || !deviceSupportsFrigate;
-  const kismetAvailable = distro === "debian" && device.supportsKismet;
+  const frigateDistroUnsupported = !distroSupportsWorkload(distro, "frigate");
+  const frigateUnavailable = frigateDistroUnsupported || Boolean(frigateBlockedTag) || !deviceSupportsFrigate;
+  const kismetDistroUnsupported = !distroSupportsWorkload(distro, "kismet");
+  const kismetAvailable = !kismetDistroUnsupported && device.supportsKismet;
+  const kdeDesktopAvailable = distroSupportsWorkload(distro, "kde-desktop") && device.supportsKdeDesktop;
   const knownFactoryUser = selectedReleaseTag ? expectedFactoryUserForRelease(selectedReleaseTag) : null;
   const targetUser = resolveTargetUsername(config.username, knownFactoryUser);
 
@@ -360,7 +367,7 @@ export function FirstBootSettings({
                     >
                       {(Object.keys(WIFI_AP_BAND_CONFIG) as WifiApBand[]).map((b) => (
                         <option key={b} value={b}>
-                          {distro === "arch" ? (b === "5ghz" ? "5 GHz" : "2.4 GHz") : WIFI_AP_BAND_CONFIG[b].label}
+                          {distroMeta.apBandShowsChannel ? WIFI_AP_BAND_CONFIG[b].label : (b === "5ghz" ? "5 GHz" : "2.4 GHz")}
                         </option>
                       ))}
                     </select>
@@ -452,7 +459,7 @@ export function FirstBootSettings({
                     </option>
                   </select>
                 </Field>
-                {distro === "debian" && config.staticIpTarget === "wired" && (
+                {distroMeta.networkBackend === "netplan" && config.staticIpTarget === "wired" && (
                   <Field id="cfg-wired-glob" label="Interface">
                     <select
                       id="cfg-wired-glob"
@@ -556,12 +563,12 @@ export function FirstBootSettings({
 
             <Group title="Workloads">
               <p className="text-sm text-muted">Docker is preinstalled.</p>
-              {distro === "arch" && device.supportsKdeDesktop && (
+              {kdeDesktopAvailable && (
                 <>
                   <Switch
                     checked={config.kdeDesktop.enabled}
                     onChange={(enabled) => setKde({ enabled })}
-                    description="Optional tablet or desktop setup for Arch Linux ARM. Installs Plasma in the background on first boot and requires internet access."
+                    description={`Optional tablet or desktop setup for ${DISTRO_LABELS[distro]}. Installs Plasma in the background on first boot and requires internet access.`}
                   >
                     KDE Plasma desktop (example)
                   </Switch>
@@ -600,10 +607,10 @@ export function FirstBootSettings({
                   })
                 }
                 description={
-                  frigateArchUnsupported ? (
+                  frigateDistroUnsupported ? (
                     <>
-                      Currently Debian-only (<code>examples/frigate/setup.sh</code> uses APT). Docker is preinstalled on
-                      Arch Linux ARM if you want to run Frigate manually.
+                      Currently Debian-only (<code>examples/frigate/setup.sh</code> uses APT). Docker is preinstalled on{" "}
+                      {DISTRO_LABELS[distro]} if you want to run Frigate manually.
                     </>
                   ) : !deviceSupportsFrigate ? (
                     <>
@@ -716,7 +723,7 @@ export function FirstBootSettings({
                   disabled={!kismetAvailable}
                   onChange={(enabled) => setKismet({ enabled })}
                   description={
-                    distro === "arch" ? (
+                    kismetDistroUnsupported ? (
                       <>
                         Currently Debian-only (<code>examples/kismet/setup.sh</code> installs from the Debian Kismet APT
                         repository).
