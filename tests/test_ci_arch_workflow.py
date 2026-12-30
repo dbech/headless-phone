@@ -221,34 +221,96 @@ class ArchWorkflowTests(unittest.TestCase):
         self.assertIn('PACKAGE_SOURCES:-false', arch_deps_step)
         self.assertNotIn("git mercurial python3", arch_deps_step)
 
-        # Exercise the release staging script against realistic Debian + Arch artifacts!
+        # Exercise the release staging script against realistic multi-device Debian + Arch artifacts!
         release_scripts = {s["name"]: s["run"] for s in JOBS["release"]["steps"] if "run" in s}
         stage_script = release_scripts["Verify artifact checksums and stage release assets"]
         fixture = textwrap.dedent(r"""
             set -euo pipefail
+            repo="$PWD"
             tmp="$(mktemp -d)"
             trap 'rm -rf -- "$tmp"' EXIT
             cd "$tmp"
-            mkdir -p release-artifacts/{boot-bundle-flame,rootfs-flame,rootfs-arch-flame}
-            echo boot > release-artifacts/boot-bundle-flame/headless-phone-boot-flame.tar.zst
-            echo ksrc > release-artifacts/boot-bundle-flame/kernel-source-flame.tar.zst
-            echo bbsrc > release-artifacts/boot-bundle-flame/busybox-source-flame.tar.zst
-            echo e2src > release-artifacts/boot-bundle-flame/e2fsprogs-source-flame.tar.zst
-            echo blic > release-artifacts/boot-bundle-flame/SOURCES-AND-LICENSES-boot-flame.txt
-            (cd release-artifacts/boot-bundle-flame && LC_ALL=C sha256sum * > SHA256SUMS.txt)
+            ln -s "$repo/tools" tools
+            mkdir -p release-artifacts/{boot-bundle-flame,boot-bundle-raven,rootfs-flame,rootfs-raven,rootfs-arch-flame}
+            for dev in flame raven; do
+              echo "boot-$dev" > "release-artifacts/boot-bundle-$dev/headless-phone-boot-$dev.tar.zst"
+              echo "ksrc-$dev" > "release-artifacts/boot-bundle-$dev/kernel-source-$dev.tar.zst"
+              echo "bbsrc-$dev" > "release-artifacts/boot-bundle-$dev/busybox-source-$dev.tar.zst"
+              echo "e2src-$dev" > "release-artifacts/boot-bundle-$dev/e2fsprogs-source-$dev.tar.zst"
+              echo "blic-$dev" > "release-artifacts/boot-bundle-$dev/SOURCES-AND-LICENSES-boot-$dev.txt"
+              (cd "release-artifacts/boot-bundle-$dev" && LC_ALL=C sha256sum * > SHA256SUMS.txt)
 
-            echo deb > release-artifacts/rootfs-flame/userdata-flame.simg.zst
-            mkdir -p release-artifacts/rootfs-flame/debs
-            echo debpkg > release-artifacts/rootfs-flame/debs/headless-phone-system_0.7.0_all.deb
-            (cd release-artifacts/rootfs-flame/debs && LC_ALL=C sha256sum *.deb > SHA256SUMS.txt)
-            echo dsrc > release-artifacts/rootfs-flame/rootfs-debian-source-flame.tar
-            echo dlic > release-artifacts/rootfs-flame/SOURCES-AND-LICENSES-rootfs-flame.txt
-            echo btop > release-artifacts/rootfs-flame/btop-deb.sha256
-            (cd release-artifacts/rootfs-flame && find . -maxdepth 1 -type f ! -name SHA256SUMS.txt -printf '%f\n' | LC_ALL=C sort | xargs sha256sum > SHA256SUMS.txt)
+              echo "deb-$dev" > "release-artifacts/rootfs-$dev/userdata-$dev.simg.zst"
+              mkdir -p "release-artifacts/rootfs-$dev/debs"
+              echo debpkg > "release-artifacts/rootfs-$dev/debs/headless-phone-system_0.8.0_all.deb"
+              (cd "release-artifacts/rootfs-$dev/debs" && LC_ALL=C sha256sum *.deb > SHA256SUMS.txt)
+              echo btop > "release-artifacts/rootfs-$dev/btop-deb.sha256"
+            done
+
+            python3 - <<'PY'
+import hashlib, io, pathlib, tarfile
+
+def make_pkg(src_pkg: str, upstream: str, deb_rev: str, payload: bytes) -> dict[str, bytes]:
+    orig_name = f"{src_pkg}_{upstream}.orig.tar.xz"
+    deb_name = f"{src_pkg}_{upstream}-{deb_rev}.debian.tar.xz"
+    dsc_name = f"{src_pkg}_{upstream}-{deb_rev}.dsc"
+    deb_bytes = f"debian-{src_pkg}-{deb_rev}\n".encode()
+    dsc_text = (
+        f"Format: 3.0 (quilt)\n"
+        f"Source: {src_pkg}\n"
+        f"Version: {upstream}-{deb_rev}\n"
+        f"Checksums-Sha256:\n"
+        f" {hashlib.sha256(payload).hexdigest()} {len(payload)} {orig_name}\n"
+        f" {hashlib.sha256(deb_bytes).hexdigest()} {len(deb_bytes)} {deb_name}\n"
+    ).encode()
+    return {orig_name: payload, deb_name: deb_bytes, dsc_name: dsc_text}
+
+shared_pkg = make_pkg("bash", "5.2.37", "2", b"B" * 4096)
+flame_extra = make_pkg("qrtr", "1.1", "1", b"Q" * 1024)
+
+for dev, pkgs, specs in (
+    ("raven", [shared_pkg], [("bash", "5.2.37-2")]),
+    ("flame", [shared_pkg, flame_extra], [("bash", "5.2.37-2"), ("qrtr", "1.1-1")]),
+):
+    art = pathlib.Path("release-artifacts") / f"rootfs-{dev}"
+    tar_path = art / f"rootfs-debian-source-{dev}.tar"
+    with tarfile.open(tar_path, "w") as tf:
+        merged = {}
+        for p in pkgs:
+            merged.update(p)
+        for name in sorted(merged):
+            data = merged[name]
+            ti = tarfile.TarInfo(name)
+            ti.size = len(data)
+            tf.addfile(ti, io.BytesIO(data))
+    tar_sha = hashlib.sha256(tar_path.read_bytes()).hexdigest()
+    (art / f"debian-source-specs-{dev}.tsv").write_text(
+        "".join(f"{p}\t{v}\n" for p, v in specs), encoding="utf-8"
+    )
+    (art / f"SOURCES-AND-LICENSES-rootfs-{dev}.txt").write_text(
+        f"headless-phone Debian Rootfs — Corresponding Source & License Notice\n"
+        f"  every Built-Using static dependency is provided alongside in\n"
+        f"  rootfs-debian-source-{dev}.tar.\n\n"
+        f"1. Debian trixie Corresponding Source Archive (GPLv2 §3(a) / GPLv3 §6(d))\n"
+        f"----------------------------------------------------------------------------------\n"
+        f"Source archive   : rootfs-debian-source-{dev}.tar (uploaded alongside userdata-{dev}.simg.zst in CI artifacts and attached to GitHub Releases)\n"
+        f"Archive SHA-256  : {tar_sha}\n"
+        f"Source packages  : {len(specs)} unique Debian main (+ Built-Using) source packages (all .dsc and Checksums-Sha256 entries verified)\n\n"
+        f"Upstream Debian deb-src repositories used to assemble rootfs-debian-source-{dev}.tar:\n"
+        f"  deb-src https://deb.debian.org/debian trixie main\n\n"
+        f"3. Complete Installed Package Manifest (from /var/lib/dpkg/status)\n"
+        f"------------------------------------------------------------------\n"
+        f"bash\tarm64\t5.2.37-2\tshells\tbash\t5.2.37-2\t\n",
+        encoding="utf-8",
+    )
+PY
+            for dev in flame raven; do
+              (cd "release-artifacts/rootfs-$dev" && find . -maxdepth 1 -type f ! -name SHA256SUMS.txt -printf '%f\n' | LC_ALL=C sort | xargs sha256sum > SHA256SUMS.txt)
+            done
 
             echo arch > release-artifacts/rootfs-arch-flame/userdata-flame-arch.simg.zst
             mkdir -p release-artifacts/rootfs-arch-flame/pkgs
-            echo syspkg > release-artifacts/rootfs-arch-flame/pkgs/headless-phone-system-0.7.0-1-any.pkg.tar.zst
+            echo syspkg > release-artifacts/rootfs-arch-flame/pkgs/headless-phone-system-0.8.0-1-any.pkg.tar.zst
             (cd release-artifacts/rootfs-arch-flame/pkgs && LC_ALL=C sha256sum *.pkg.tar.zst > SHA256SUMS.txt)
             echo '{"schema_version":1}' > MANIFEST.json
             tar -cf release-artifacts/rootfs-arch-flame/rootfs-arch-source-flame.tar MANIFEST.json
@@ -263,6 +325,16 @@ class ArchWorkflowTests(unittest.TestCase):
         check = textwrap.dedent(r"""
             cd release-dist
             sha256sum -c SHA256SUMS.txt
+            test -f rootfs-debian-source.tar
+            test ! -e rootfs-debian-source-flame.tar
+            test ! -e rootfs-debian-source-raven.tar
+            test ! -e debian-source-specs-flame.tsv
+            test ! -e debian-source-specs-raven.tsv
+            test -f SOURCES-AND-LICENSES-rootfs-flame.txt
+            test -f SOURCES-AND-LICENSES-rootfs-raven.txt
+            dsrc_sha="$(sha256sum rootfs-debian-source.tar | awk '{print $1}')"
+            grep -Fq "  ${dsrc_sha}  rootfs-debian-source.tar" SOURCES-AND-LICENSES-rootfs-flame.txt
+            grep -Fq "  ${dsrc_sha}  rootfs-debian-source.tar" SOURCES-AND-LICENSES-rootfs-raven.txt
             test -f userdata-flame-arch.simg.zst
             test ! -e headless-phone-system-flame-arch.tar.zst
             test -f rootfs-arch-source-flame.tar
@@ -287,6 +359,16 @@ class ArchWorkflowTests(unittest.TestCase):
             + "(\n" + stage_script + ")\n"
         )
         self.assertNotEqual(bad_missing.returncode, 0)
+        # Corrupted Debian notice SHA-256 must fail closed in release staging.
+        bad_deb_notice = bash(
+            fixture.replace(
+                "@BREAK@",
+                "sed -i 's/Archive SHA-256  : .*/Archive SHA-256  : omitted/' release-artifacts/rootfs-raven/SOURCES-AND-LICENSES-rootfs-raven.txt && "
+                "(cd release-artifacts/rootfs-raven && find . -maxdepth 1 -type f ! -name SHA256SUMS.txt -printf '%f\\n' | LC_ALL=C sort | xargs sha256sum > SHA256SUMS.txt)",
+            ) + "(\n" + stage_script + ")\n"
+        )
+        self.assertNotEqual(bad_deb_notice.returncode, 0)
+        self.assertIn("Archive SHA-256", bad_deb_notice.stderr.decode())
 
     def test_arch_image_checks_and_packaging(self):
         scripts = {s["name"]: s["run"] for s in ARCH_ROOTFS_ACTION["runs"]["steps"] if "run" in s}

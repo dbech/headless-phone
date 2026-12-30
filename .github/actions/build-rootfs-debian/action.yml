@@ -833,7 +833,8 @@ runs:
           ZST_DESC="${ZST_SZ} bytes"
           mkdir -p "${STAGE}/debs"
           cp -a "${DEBS_DIR}/"*.deb "${DEBS_DIR}/SHA256SUMS.txt" "${STAGE}/debs/"
-          STAGE_SUM_FILES+=("userdata-${DEVICE}.simg.zst" "${ROOTFS_SRC_ARCHIVE}")
+          cp -a "${TMP_DPKG}/debian-source-specs.tsv" "${STAGE}/debian-source-specs-${DEVICE}.tsv"
+          STAGE_SUM_FILES+=("userdata-${DEVICE}.simg.zst" "${ROOTFS_SRC_ARCHIVE}" "debian-source-specs-${DEVICE}.tsv")
         else
           ZST_DESC="skipped (verification-only CI run; downloadable artifacts uploaded with GPL sources on v* tags & workflow_dispatch)"
         fi

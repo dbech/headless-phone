@@ -1756,6 +1756,7 @@ jobs:
           set -euo pipefail
 
           shopt -s nullglob
+          rm -rf release-dist
           mkdir -p release-dist
 
           for dir in release-artifacts/boot-bundle-* release-artifacts/rootfs-*; do
@@ -1763,6 +1764,48 @@ jobs:
             echo "Verifying ${dir}/SHA256SUMS.txt"
             (cd "${dir}" && sha256sum -c SHA256SUMS.txt)
           done
+
+          # Deduplicate per-device Debian deb-src archives into shared release-dist/rootfs-debian-source*.tar
+          # (< 2 GiB each) and emit updated per-device SOURCES-AND-LICENSES-rootfs-<dev>.txt notices.
+          python3 tools/dedupe_debian_sources.py \
+            --artifacts-dir release-artifacts \
+            --output-dir release-dist
+
+          debian_src_tars=(release-dist/rootfs-debian-source*.tar)
+          test "${#debian_src_tars[@]}" -gt 0
+          debian_src_sums=()
+          for idx in "${!debian_src_tars[@]}"; do
+            src_tar="${debian_src_tars[$idx]}"
+            test -s "${src_tar}"
+            src_sz="$(stat -c%s "${src_tar}")"
+            if (( src_sz >= 2000000000 )); then
+              echo "ERROR: ${src_tar} (${src_sz} bytes) exceeds GitHub 2 GiB release asset limit" >&2
+              exit 1
+            fi
+            tar -tf "${src_tar}" >/dev/null
+            if (( idx == 0 )); then
+              tar -tf "${src_tar}" MANIFEST.json >/dev/null
+            fi
+            src_sha="$(sha256sum "${src_tar}" | awk '{print $1}')"
+            debian_src_sums+=("${src_sha}  $(basename "${src_tar}")")
+          done
+          checked_debian_notices=0
+          for dir in release-artifacts/rootfs-*; do
+            [[ -d "${dir}" ]] || continue
+            [[ "$(basename "${dir}")" == rootfs-arch-* ]] && continue
+            dev="${dir##*/rootfs-}"
+            notice="release-dist/SOURCES-AND-LICENSES-rootfs-${dev}.txt"
+            test -s "${notice}"
+            if grep -Fq "rootfs-debian-source-${dev}.tar" "${notice}"; then
+              echo "ERROR: ${notice} still references per-device rootfs-debian-source-${dev}.tar" >&2
+              exit 1
+            fi
+            for sum_entry in "${debian_src_sums[@]}"; do
+              grep -Fq "${sum_entry}" "${notice}"
+            done
+            checked_debian_notices=$((checked_debian_notices + 1))
+          done
+          test "${checked_debian_notices}" -gt 0
 
           # Verify every Arch Linux ARM artifact carries full corresponding source archives (< 2 GiB each).
           arch_dirs=(release-artifacts/rootfs-arch-*)
@@ -1800,18 +1843,16 @@ jobs:
           e2fsck_src_tars=(release-artifacts/boot-bundle-*/e2fsprogs-source-*.tar.zst)
           boot_license_docs=(release-artifacts/boot-bundle-*/SOURCES-AND-LICENSES*.txt)
           rootfs_imgs=(release-artifacts/rootfs-*/userdata-*.simg.zst)
-          rootfs_src_tars=(release-artifacts/rootfs-*/rootfs-debian-source-*.tar)
           arch_rootfs_src_tars=(release-artifacts/rootfs-arch-*/rootfs-arch-source-*.tar)
-          rootfs_license_docs=(release-artifacts/rootfs-*/SOURCES-AND-LICENSES*.txt)
+          arch_rootfs_license_docs=(release-artifacts/rootfs-arch-*/SOURCES-AND-LICENSES*.txt)
           test "${#boot_tars[@]}" -gt 0
           test "${#kernel_src_tars[@]}" -gt 0
           test "${#bb_src_tars[@]}" -gt 0
           test "${#e2fsck_src_tars[@]}" -gt 0
           test "${#boot_license_docs[@]}" -gt 0
           test "${#rootfs_imgs[@]}" -gt 0
-          test "${#rootfs_src_tars[@]}" -gt 0
           test "${#arch_rootfs_src_tars[@]}" -gt 0
-          test "${#rootfs_license_docs[@]}" -gt 0
+          test "${#arch_rootfs_license_docs[@]}" -gt 0
 
           cp \
             "${boot_tars[@]}" \
@@ -1820,9 +1861,8 @@ jobs:
             "${e2fsck_src_tars[@]}" \
             "${boot_license_docs[@]}" \
             "${rootfs_imgs[@]}" \
-            "${rootfs_src_tars[@]}" \
             "${arch_rootfs_src_tars[@]}" \
-            "${rootfs_license_docs[@]}" \
+            "${arch_rootfs_license_docs[@]}" \
             release-dist/
           (
             cd release-dist
@@ -1832,10 +1872,11 @@ jobs:
               busybox-source-*.tar.zst \
               e2fsprogs-source-*.tar.zst \
               userdata-*.simg.zst \
-              rootfs-debian-source-*.tar \
+              rootfs-debian-source*.tar \
               rootfs-arch-source-*.tar \
               SOURCES-AND-LICENSES*.txt \
               > SHA256SUMS.txt
+            sha256sum -c SHA256SUMS.txt >/dev/null
           )
 
           ls -lh release-dist
@@ -1854,7 +1895,39 @@ jobs:
           fi
 
           if gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            # Inspect existing remote assets BEFORE uploading with --clobber so we never
+            # overwrite or remove shared/legacy Debian sources for a retained Debian device.
+            remote_assets="$(gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" --json assets --jq '.assets[].name')"
+            while IFS= read -r remote_asset; do
+              [[ -n "${remote_asset}" ]] || continue
+              if [[ "${remote_asset}" =~ ^userdata-([a-z0-9_-]+)\.simg\.zst$ && "${remote_asset}" != *-arch.simg.zst ]]; then
+                retained_dev="${BASH_REMATCH[1]}"
+                if [[ ! -f "release-dist/userdata-${retained_dev}.simg.zst" || ! -f "release-dist/SOURCES-AND-LICENSES-rootfs-${retained_dev}.txt" ]]; then
+                  echo "ERROR: remote release ${TAG} retains Debian image ${remote_asset} for device '${retained_dev}' not staged in release-dist/; refusing to overwrite shared Debian source archive." >&2
+                  exit 1
+                fi
+              elif [[ ! "${remote_asset}" =~ ^rootfs-debian-source-part[0-9]+\.tar$ && "${remote_asset}" =~ ^rootfs-debian-source-([a-z0-9_-]+)\.tar$ ]]; then
+                legacy_dev="${BASH_REMATCH[1]}"
+                if [[ ! -f "release-dist/userdata-${legacy_dev}.simg.zst" || ! -f "release-dist/SOURCES-AND-LICENSES-rootfs-${legacy_dev}.txt" ]]; then
+                  echo "ERROR: remote release ${TAG} retains legacy ${remote_asset} for device '${legacy_dev}' not staged in release-dist/; refusing to drop corresponding source or leave mixed layouts." >&2
+                  exit 1
+                fi
+              fi
+            done <<< "${remote_assets}"
+
             gh release upload "${TAG}" release-dist/* --clobber --repo "${GITHUB_REPOSITORY}"
+
+            # Reconcile stale Debian source archives after upload succeeds if an existing
+            # release transitioned between legacy per-device, unsplit, and multi-part layouts.
+            while IFS= read -r remote_asset; do
+              [[ -n "${remote_asset}" ]] || continue
+              if [[ "${remote_asset}" =~ ^rootfs-debian-source(-part[0-9]+)?\.tar$ || "${remote_asset}" =~ ^rootfs-debian-source-([a-z0-9_-]+)\.tar$ ]]; then
+                if [[ ! -f "release-dist/${remote_asset}" ]]; then
+                  echo "Removing stale Debian source asset ${remote_asset} from ${TAG}..."
+                  gh release delete-asset "${TAG}" "${remote_asset}" --yes --repo "${GITHUB_REPOSITORY}" </dev/null
+                fi
+              fi
+            done <<< "${remote_assets}"
           else
             gh release create "${TAG}" release-dist/* \
               --repo "${GITHUB_REPOSITORY}" \
