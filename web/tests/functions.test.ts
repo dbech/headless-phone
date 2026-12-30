@@ -132,6 +132,79 @@ describe("Cloudflare Pages Functions: /api/releases & /api/releases/:tag/:asset"
     expect(imageSelectionProblem(selection, device, releases, false)).toBeNull();
   });
 
+  it("attaches shared deduplicated rootfs-debian-source archives to Debian devices without creating phantom devices", async () => {
+    const names = [
+      "SHA256SUMS.txt",
+      "headless-phone-boot-raven.tar.zst",
+      "userdata-raven.simg.zst",
+      "SOURCES-AND-LICENSES-rootfs-raven.txt",
+      "kernel-source-raven.tar.zst",
+      "headless-phone-boot-flame.tar.zst",
+      "userdata-flame.simg.zst",
+      "userdata-flame-arch.simg.zst",
+      "SOURCES-AND-LICENSES-rootfs-flame.txt",
+      "SOURCES-AND-LICENSES-rootfs-flame-arch.txt",
+      "kernel-source-flame.tar.zst",
+      "rootfs-arch-source-flame.tar",
+      "headless-phone-boot-archonly.tar.zst",
+      "userdata-archonly-arch.simg.zst",
+      "SOURCES-AND-LICENSES-rootfs-archonly-arch.txt",
+      "rootfs-arch-source-archonly.tar",
+      "rootfs-debian-source.tar",
+    ];
+    const assets = names.map((name, id) => ({
+      name,
+      id: id + 1,
+      size: 1024,
+      updated_at: "2026-12-30T00:00:00Z",
+      browser_download_url: "https://example.org/" + name,
+    }));
+    const response = await handleReleasesIndex(new Request("https://installer.example/api/releases"), {}, {
+      cache: null,
+      fetchImpl: async () => Response.json([{ tag_name: "v0.8.1", assets }]),
+    });
+    const { releases } = (await response.json()) as ReleasesResponse;
+    const devices = releases[0]!.devices;
+    expect(Object.keys(devices).sort()).toEqual(["archonly", "flame", "raven"]);
+    expect(devices.raven!.sourceArchives.map((a) => a.name)).toEqual([
+      "kernel-source-raven.tar.zst",
+      "rootfs-debian-source.tar",
+    ]);
+    expect(devices.flame!.sourceArchives.map((a) => a.name)).toEqual([
+      "kernel-source-flame.tar.zst",
+      "rootfs-arch-source-flame.tar",
+      "rootfs-debian-source.tar",
+    ]);
+    expect(devices.archonly!.sourceArchives.map((a) => a.name)).toEqual([
+      "rootfs-arch-source-archonly.tar",
+    ]);
+
+    // Multi-part shared Debian source archives must attach to Debian devices and never create a "part01" device.
+    const splitNames = [
+      "headless-phone-boot-raven.tar.zst",
+      "userdata-raven.simg.zst",
+      "rootfs-debian-source-part01.tar",
+      "rootfs-debian-source-part02.tar",
+    ];
+    const splitAssets = splitNames.map((name, id) => ({
+      name,
+      id: id + 100,
+      size: 2048,
+      updated_at: "2026-12-30T00:00:00Z",
+      browser_download_url: "https://example.org/" + name,
+    }));
+    const splitResp = await handleReleasesIndex(new Request("https://installer.example/api/releases"), {}, {
+      cache: null,
+      fetchImpl: async () => Response.json([{ tag_name: "v0.9.0", assets: splitAssets }]),
+    });
+    const { releases: splitReleases } = (await splitResp.json()) as ReleasesResponse;
+    expect(Object.keys(splitReleases[0]!.devices)).toEqual(["raven"]);
+    expect(splitReleases[0]!.devices.raven!.sourceArchives.map((a) => a.name)).toEqual([
+      "rootfs-debian-source-part01.tar",
+      "rootfs-debian-source-part02.tar",
+    ]);
+  });
+
   it("rejects non-allowlisted assets, invalid tags, path traversal, and non-GET/HEAD methods", async () => {
     const rPost = await handleReleaseAsset(
       new Request("https://installer.example/api/releases/v0.1.0/SHA256SUMS.txt", { method: "POST" }),

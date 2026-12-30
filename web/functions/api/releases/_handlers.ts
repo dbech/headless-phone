@@ -76,6 +76,8 @@ export interface NormalizedRelease {
 const BOOT_RE = /^headless-phone-boot-([a-z0-9_-]+)\.tar\.zst$/;
 const ROOTFS_RE = /^userdata-([a-z0-9_-]+?)(-arch)?\.simg\.zst$/;
 const LICENSE_RE = /^SOURCES-AND-LICENSES-(?:boot|rootfs)-([a-z0-9_-]+?)(?:-arch)?\.txt$/;
+const DEBIAN_ROOTFS_LICENSE_RE = /^SOURCES-AND-LICENSES-rootfs-[a-z0-9_-]+\.txt$/;
+const SHARED_DEBIAN_SOURCE_RE = /^rootfs-debian-source(?:-part\d+)?\.tar$/;
 const SOURCE_RE =
   /^(?:kernel-source|busybox-source|e2fsprogs-source|rootfs-debian-source|rootfs-arch-source)-([a-z0-9_-]+?)(?:-part\d+)?\.tar(?:\.zst)?$/;
 
@@ -101,6 +103,7 @@ export function normalizeGitHubReleases(raw: GitHubRelease[]): NormalizedRelease
 
     let checksums: NormalizedAsset | null = null;
     const devices: Record<string, NormalizedDeviceRelease> = {};
+    const sharedDebianSources: Array<{ name: string; size: number; githubUrl: string }> = [];
 
     const ensureDev = (codename: string): NormalizedDeviceRelease => {
       let entry = devices[codename];
@@ -138,6 +141,14 @@ export function normalizeGitHubReleases(raw: GitHubRelease[]): NormalizedRelease
         ensureDev(mLic[1]!).licenseDocs.push(toProxyAsset(rel.tag_name, asset));
         continue;
       }
+      if (SHARED_DEBIAN_SOURCE_RE.test(asset.name)) {
+        sharedDebianSources.push({
+          name: asset.name,
+          size: asset.size,
+          githubUrl: asset.browser_download_url,
+        });
+        continue;
+      }
       const mSrc = SOURCE_RE.exec(asset.name);
       if (mSrc) {
         ensureDev(mSrc[1]!).sourceArchives.push({
@@ -145,6 +156,19 @@ export function normalizeGitHubReleases(raw: GitHubRelease[]): NormalizedRelease
           size: asset.size,
           githubUrl: asset.browser_download_url,
         });
+      }
+    }
+
+    if (sharedDebianSources.length > 0) {
+      for (const dev of Object.values(devices)) {
+        const hasDebian =
+          dev.rootfs !== null ||
+          dev.licenseDocs.some(
+            (doc) => DEBIAN_ROOTFS_LICENSE_RE.test(doc.name) && !doc.name.endsWith("-arch.txt")
+          );
+        if (hasDebian) {
+          dev.sourceArchives.push(...sharedDebianSources);
+        }
       }
     }
 
