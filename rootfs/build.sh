@@ -50,18 +50,16 @@ distro_registry_field() {
 }
 
 distro_verification_var_name() {
-  local distro="$1" default_distro var_name
-  default_distro="$(distro_registry_default)"
-  if [[ "${distro}" == "${default_distro}" ]]; then
-    printf '%s\n' "DEVICE_VERIFICATION_STATUS"
-    return 0
+  local distro="$1" var_name
+  if ! var_name="$(distro_registry_field "${distro}" verification_env_var 2>/dev/null)"; then
+    echo "ERROR: distro '${distro}' is not registered in rootfs/distros.json" >&2
+    return 1
   fi
-  if var_name="$(distro_registry_field "${distro}" verification_env_var 2>/dev/null)"; then
-    printf '%s\n' "${var_name}"
-    return 0
+  if [[ ! "${var_name}" =~ ^[A-Z][A-Z0-9_]*$ ]]; then
+    echo "ERROR: invalid verification_env_var '${var_name}' for distro '${distro}'" >&2
+    return 1
   fi
-  var_name="${distro^^}"
-  printf '%s_VERIFICATION_STATUS\n' "${var_name//-/_}"
+  printf '%s\n' "${var_name}"
 }
 
 # Shared across all rootfs/<distro>/build.sh builders. Keep boot layout and firmware policy identical.
@@ -82,7 +80,11 @@ stage_device_config() {
   # distro gets no bootloader writes until its own <DISTRO>_VERIFICATION_STATUS="verified".
   if [[ "${DISTRO}" != "${default_distro}" ]]; then
     ver_var="$(distro_verification_var_name "${DISTRO}")"
-    ver_val="${!ver_var:-experimental}"
+    if [[ "${ver_var}" =~ ^[A-Z][A-Z0-9_]*$ ]]; then
+      ver_val="${!ver_var:-experimental}"
+    else
+      ver_val="experimental"
+    fi
     if [[ "${ver_val}" != "verified" ]]; then
       bootctrl_backend="none"
       bootctrl_bootloaders="" bootctrl_abl="" bootctrl_xbl=""

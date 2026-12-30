@@ -36,6 +36,7 @@ import {
   findDeviceByFastbootProduct,
   getAcceptedFastbootProducts,
   getDeviceProfile,
+  KNOWN_DISTROS,
   matchesDeviceProduct,
   type DeviceProfile,
 } from "../src/types/devices";
@@ -2555,7 +2556,7 @@ describe("5-partition Header v4 (rango) & dynamic partition support", () => {
     allowedBootloaders: [],
     verificationStatus: "experimental",
     supportedDistros: ["debian"],
-    distroVerificationStatus: { debian: "experimental", arch: "experimental" },
+    distroVerificationStatus: Object.fromEntries(KNOWN_DISTROS.map((d) => [d, "experimental"])) as DeviceProfile["distroVerificationStatus"],
     panelVariants: {},
     supportsKdeDesktop: false,
     statusLabel: "Experimental (verified live boot)",

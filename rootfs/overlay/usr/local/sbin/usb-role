@@ -90,9 +90,14 @@ bind_gadget() {
   echo 0x00 > "${G}/bDeviceSubClass"
   echo 0x00 > "${G}/bDeviceProtocol"
   echo "headless-phone" > "${G}/strings/0x409/manufacturer"
-  local DISTRO=debian
-  if [[ -r /etc/headless-phone/distro && $(< /etc/headless-phone/distro) == arch ]]; then
-    DISTRO=arch
+  local DISTRO=debian raw_distro
+  if [[ -r /etc/headless-phone/distro ]]; then
+    raw_distro="$(< /etc/headless-phone/distro)"
+    raw_distro="${raw_distro//$'\r'/}"
+    raw_distro="${raw_distro//$'\n'/}"
+    if [[ "${raw_distro}" =~ ^[a-z][a-z0-9-]{0,23}$ ]]; then
+      DISTRO="${raw_distro}"
+    fi
   fi
   echo "headless-${DISTRO}" > "${G}/strings/0x409/product"
   hostname > "${G}/strings/0x409/serialnumber"

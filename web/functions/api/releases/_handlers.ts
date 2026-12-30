@@ -64,6 +64,10 @@ export interface NormalizedDeviceRelease {
   codename: string;
   bootBundle: NormalizedAsset | null;
   rootfsByDistro: Record<DistroId, NormalizedAsset | null>;
+  /** @deprecated Rolling-deploy compatibility alias for rootfsByDistro.debian. */
+  rootfs?: NormalizedAsset | null;
+  /** @deprecated Rolling-deploy compatibility alias for rootfsByDistro.arch. */
+  archRootfs?: NormalizedAsset | null;
   licenseDocs: NormalizedAsset[];
   sourceArchives: Array<{ name: string; size: number; githubUrl: string }>;
 }
@@ -138,6 +142,8 @@ export function normalizeGitHubReleases(raw: GitHubRelease[]): NormalizedRelease
           codename,
           bootBundle: null,
           rootfsByDistro: createEmptyRootfsByDistro(),
+          rootfs: null,
+          archRootfs: null,
           licenseDocs: [],
           sourceArchives: [],
         };
@@ -159,7 +165,11 @@ export function normalizeGitHubReleases(raw: GitHubRelease[]): NormalizedRelease
       const mRoot = ROOTFS_STEM_RE.exec(asset.name);
       if (mRoot && ASSET_RE.test(asset.name)) {
         const { codename, distro } = splitDeviceAndDistro(mRoot[1]!);
-        ensureDev(codename).rootfsByDistro[distro] = toProxyAsset(rel.tag_name, asset);
+        const dev = ensureDev(codename);
+        const proxy = toProxyAsset(rel.tag_name, asset);
+        dev.rootfsByDistro[distro] = proxy;
+        if (distro === DEFAULT_DISTRO) dev.rootfs = proxy;
+        else if (distro === "arch") dev.archRootfs = proxy;
         continue;
       }
       const mLic = LICENSE_STEM_RE.exec(asset.name);

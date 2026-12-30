@@ -138,7 +138,13 @@ jobs:
               --ref "${GITHUB_REF:-}")"
           else
             # Assemble verified per-distro matrices from static literal assignments above.
-            export DEVICES_JSON ARCH_DEVICES_JSON
+            while IFS= read -r d; do
+              [[ -n "${d}" ]] || continue
+              var="$(python3 tools/distros.py field "${d}" ci_matrix_var)"
+              if [[ -v "${var}" ]]; then
+                export "${var}"
+              fi
+            done < <(python3 tools/distros.py list)
             VERIFIED_DISTRO_JSON="$(python3 - <<'PY'
           import json, os
           from tools import distros
@@ -1543,11 +1549,24 @@ jobs:
           LIVE_SHA="$(sha256sum "${LIVE_DEB}" | awk '{print $1}')"
 
           shopt -s nullglob
+          non_default_rootfs_subdirs=()
+          while IFS= read -r d; do
+            [[ -n "${d}" && "${d}" != "debian" ]] || continue
+            non_default_rootfs_subdirs+=("$(python3 tools/distros.py field "${d}" rootfs_subdir)")
+          done < <(python3 tools/distros.py list)
           rootfs_dirs=(release-artifacts/rootfs-*)
           checked_debian_rootfs=0
           for dir in "${rootfs_dirs[@]}"; do
             [[ -d "${dir}" ]] || continue
-            [[ "$(basename "${dir}")" == rootfs-arch-* ]] && continue
+            base_dir="$(basename "${dir}")"
+            is_non_default=0
+            for nd_subdir in "${non_default_rootfs_subdirs[@]}"; do
+              if [[ "${base_dir}" == "${nd_subdir}-"* ]]; then
+                is_non_default=1
+                break
+              fi
+            done
+            (( is_non_default )) && continue
             (cd "${dir}" && sha256sum -c SHA256SUMS.txt)
             DIGEST_FILE="${dir}/btop-deb.sha256"
             if [[ ! -s "${DIGEST_FILE}" ]]; then
@@ -1728,35 +1747,49 @@ jobs:
           done
           test "${checked_debian_notices}" -gt 0
 
-          # Verify every Arch Linux ARM artifact carries full corresponding source archives (< 2 GiB each).
-          arch_dirs=(release-artifacts/rootfs-arch-*)
-          test "${#arch_dirs[@]}" -gt 0
-          for dir in "${arch_dirs[@]}"; do
-            [[ -d "${dir}" ]] || continue
-            dev="${dir##*/rootfs-arch-}"
-            test -s "${dir}/userdata-${dev}-arch.simg.zst"
-            test ! -e "${dir}/headless-phone-system-${dev}-arch.tar.zst"
-            test -d "${dir}/pkgs"
-            (cd "${dir}/pkgs" && sha256sum -c SHA256SUMS.txt)
-            notice="${dir}/SOURCES-AND-LICENSES-rootfs-${dev}-arch.txt"
-            test -s "${notice}"
-            if grep -Fq 'LOCAL DEVELOPMENT ONLY' "${notice}"; then
-              echo "ERROR: ${notice} is a local-only build without upstream corresponding sources" >&2
-              exit 1
+          # Verify every non-default distro artifact (e.g. Arch Linux ARM) carries full
+          # corresponding source archives (< 2 GiB each) and matching license notices.
+          non_default_rootfs_src_tars=()
+          non_default_rootfs_license_docs=()
+          while IFS= read -r d; do
+            [[ -n "${d}" && "${d}" != "debian" ]] || continue
+            nd_subdir="$(python3 tools/distros.py field "${d}" rootfs_subdir)"
+            nd_suffix="$(python3 tools/distros.py field "${d}" image_suffix)"
+            nd_dirs=(release-artifacts/"${nd_subdir}"-*)
+            if [[ "${d}" == "arch" ]]; then
+              test "${#nd_dirs[@]}" -gt 0
             fi
-            dev_src_tars=("${dir}"/rootfs-arch-source-"${dev}"*.tar)
-            test "${#dev_src_tars[@]}" -gt 0
-            for src_tar in "${dev_src_tars[@]}"; do
-              test -s "${src_tar}"
-              src_sz="$(stat -c%s "${src_tar}")"
-              if (( src_sz >= 2000000000 )); then
-                echo "ERROR: ${src_tar} (${src_sz} bytes) exceeds GitHub 2 GiB release asset limit" >&2
+            for dir in "${nd_dirs[@]}"; do
+              [[ -d "${dir}" ]] || continue
+              dev="${dir##*/${nd_subdir}-}"
+              test -s "${dir}/userdata-${dev}${nd_suffix}.simg.zst"
+              test ! -e "${dir}/headless-phone-system-${dev}${nd_suffix}.tar.zst"
+              if [[ "${d}" == "arch" ]]; then
+                test -d "${dir}/pkgs"
+                (cd "${dir}/pkgs" && sha256sum -c SHA256SUMS.txt)
+              fi
+              notice="${dir}/SOURCES-AND-LICENSES-rootfs-${dev}${nd_suffix}.txt"
+              test -s "${notice}"
+              if grep -Fq 'LOCAL DEVELOPMENT ONLY' "${notice}"; then
+                echo "ERROR: ${notice} is a local-only build without upstream corresponding sources" >&2
                 exit 1
               fi
-              src_sha="$(sha256sum "${src_tar}" | awk '{print $1}')"
-              grep -Fq "${src_sha}  $(basename "${src_tar}")" "${notice}"
+              dev_src_tars=("${dir}"/rootfs-"${d}"-source-"${dev}"*.tar)
+              test "${#dev_src_tars[@]}" -gt 0
+              for src_tar in "${dev_src_tars[@]}"; do
+                test -s "${src_tar}"
+                src_sz="$(stat -c%s "${src_tar}")"
+                if (( src_sz >= 2000000000 )); then
+                  echo "ERROR: ${src_tar} (${src_sz} bytes) exceeds GitHub 2 GiB release asset limit" >&2
+                  exit 1
+                fi
+                src_sha="$(sha256sum "${src_tar}" | awk '{print $1}')"
+                grep -Fq "${src_sha}  $(basename "${src_tar}")" "${notice}"
+              done
+              non_default_rootfs_src_tars+=("${dev_src_tars[@]}")
+              non_default_rootfs_license_docs+=("${notice}")
             done
-          done
+          done < <(python3 tools/distros.py list)
 
           boot_tars=(release-artifacts/boot-bundle-*/headless-phone-boot-*.tar.zst)
           kernel_src_tars=(release-artifacts/boot-bundle-*/kernel-source-*.tar.zst)
@@ -1764,12 +1797,6 @@ jobs:
           e2fsck_src_tars=(release-artifacts/boot-bundle-*/e2fsprogs-source-*.tar.zst)
           boot_license_docs=(release-artifacts/boot-bundle-*/SOURCES-AND-LICENSES*.txt)
           rootfs_imgs=(release-artifacts/rootfs-*/userdata-*.simg.zst)
-          non_default_rootfs_src_tars=()
-          non_default_rootfs_license_docs=()
-          for nd_subdir in "${non_default_rootfs_subdirs[@]}"; do
-            non_default_rootfs_src_tars+=(release-artifacts/"${nd_subdir}"-*/rootfs-*-source-*.tar)
-            non_default_rootfs_license_docs+=(release-artifacts/"${nd_subdir}"-*/SOURCES-AND-LICENSES*.txt)
-          done
           test "${#boot_tars[@]}" -gt 0
           test "${#kernel_src_tars[@]}" -gt 0
           test "${#bb_src_tars[@]}" -gt 0
@@ -1934,10 +1961,24 @@ jobs:
           trap 'rm -rf "${DEB_STAGE}" "${LIVE_SNAP}" "${GPG_WORK_DIR}"' EXIT
           chmod 0700 "${GPG_WORK_DIR}"
 
-          # Collect unique .deb packages across per-device rootfs artifacts (verifying SHA-256
+          # Collect unique .deb packages across per-device Debian rootfs artifacts (verifying SHA-256
           # identity whenever the same package like headless-phone-system or btop appears twice).
+          non_default_rootfs_subdirs=()
+          while IFS= read -r d; do
+            [[ -n "${d}" && "${d}" != "debian" ]] || continue
+            non_default_rootfs_subdirs+=("$(python3 tools/distros.py field "${d}" rootfs_subdir)")
+          done < <(python3 tools/distros.py list)
           for dir in release-artifacts/rootfs-*; do
             [[ -d "${dir}/debs" ]] || continue
+            base_dir="$(basename "${dir}")"
+            is_non_default=0
+            for nd_subdir in "${non_default_rootfs_subdirs[@]}"; do
+              if [[ "${base_dir}" == "${nd_subdir}-"* ]]; then
+                is_non_default=1
+                break
+              fi
+            done
+            (( is_non_default )) && continue
             (cd "${dir}/debs" && sha256sum -c SHA256SUMS.txt)
             for deb in "${dir}/debs/"*.deb; do
               [[ -f "${deb}" ]] || continue

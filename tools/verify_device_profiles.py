@@ -165,12 +165,30 @@ def _expand_vars(text: str, scope: dict[str, str]) -> str:
     return VAR_EXPAND_RE.sub(_repl, text)
 
 
+def _literal_flag_keys(registry: distro_registry.DistroRegistry | None = None) -> frozenset[str]:
+    if registry is None:
+        return LITERAL_FLAG_KEYS
+    return LITERAL_FLAG_KEYS | frozenset(registry.verification_env_var(d) for d in registry.non_default_distros)
+
+
+def _bash_crosscheck_keys(registry: distro_registry.DistroRegistry | None = None) -> tuple[str, ...]:
+    if registry is None:
+        return BASH_CROSSCHECK_KEYS
+    extra = tuple(
+        v
+        for v in (registry.verification_env_var(d) for d in registry.non_default_distros)
+        if v not in BASH_CROSSCHECK_KEYS
+    )
+    return BASH_CROSSCHECK_KEYS + extra
+
+
 def parse_env_file(
     text: str,
     base_scope: dict[str, str] | None = None,
     *,
     source_label: str = "<env>",
     strict: bool = True,
+    registry: distro_registry.DistroRegistry | None = None,
 ) -> dict[str, str]:
     """Parse strict declarative shell KEY="VALUE" files (matching web/scripts/sync-devices.mjs).
 
@@ -178,6 +196,7 @@ def parse_env_file(
     unclosed quotes, trailing non-comment syntax, and non-assignment executable lines so
     validators and Bash sourcing always agree on every resolved value.
     """
+    literal_keys = _literal_flag_keys(registry)
     vars_map: dict[str, str] = dict(base_scope or {})
     seen_keys: set[str] = set()
     lines = text.replace("\r\n", "\n").split("\n")
@@ -242,7 +261,7 @@ def parse_env_file(
                     f"{source_label}:{line_no}: disallowed shell expansion/escape in {key!r}; "
                     "use only ${VAR} or ${VAR:-default}"
                 )
-            if strict and key in LITERAL_FLAG_KEYS and "${" in val:
+            if strict and key in literal_keys and "${" in val:
                 raise ValueError(
                     f"{source_label}:{line_no}: {key} must be a literal value (no ${{VAR}} expansion; tools/flash.py reads it literally)"
                 )
@@ -289,7 +308,7 @@ def parse_env_file(
                         f"{source_label}:{line_no}: disallowed unquoted syntax in {key!r}: {val_raw!r} "
                         "(quote values containing spaces or special characters)"
                     )
-                if key in LITERAL_FLAG_KEYS and "${" in val_raw:
+                if key in literal_keys and "${" in val_raw:
                     raise ValueError(
                         f"{source_label}:{line_no}: {key} must be a literal value (no ${{VAR}} expansion; tools/flash.py reads it literally)"
                     )
@@ -374,6 +393,8 @@ def _crosscheck_with_bash(
     env_path: pathlib.Path,
     versions_path: pathlib.Path | None,
     parsed: dict[str, str],
+    *,
+    registry: distro_registry.DistroRegistry | None = None,
 ) -> list[str]:
     """Verify that Bash sourcing resolves safety-critical keys identically to parse_env_file()."""
     if os.name != "posix":
@@ -384,7 +405,7 @@ def _crosscheck_with_bash(
     if not bash_bin:
         return [f"{env_path}: bash executable not found for crosscheck"]
 
-    keys_arg = " ".join(BASH_CROSSCHECK_KEYS)
+    keys_arg = " ".join(_bash_crosscheck_keys(registry))
     script = (
         "set -euo pipefail\n"
         'if [[ -n "$1" ]]; then source "$1"; fi\n'
@@ -987,12 +1008,13 @@ def validate_device_profile_dir(
             base_versions,
             source_label=str(env_path),
             strict=True,
+            registry=reg,
         )
     except ValueError as exc:
         return [str(exc)]
 
     if crosscheck_bash:
-        errors.extend(_crosscheck_with_bash(env_path, versions_path, parsed))
+        errors.extend(_crosscheck_with_bash(env_path, versions_path, parsed, registry=reg))
 
     codename = parsed.get("DEVICE_CODENAME", "")
     if codename != dir_name:
@@ -1576,6 +1598,30 @@ def validate_ci_default_matrices(
     if arch_statuses is not None:
         distro_statuses["arch"] = arch_statuses
     errors.extend(_validate_ci_distro_matrices(lines, distro_statuses, ci_path, registry=reg))
+    # Verify composite rootfs dispatcher wires every registered distro's ci_action when present.
+    dispatcher_path = repo_root / ".github" / "actions" / "build-rootfs" / "action.yml"
+    if dispatcher_path.is_file():
+        dispatcher_text = dispatcher_path.read_text(encoding="utf-8")
+        for d in reg.order:
+            action_ref = f"./{reg.get(d).ci_action}"
+            if action_ref not in dispatcher_text:
+                errors.append(
+                    f"{dispatcher_path}: distro {d!r} is registered in rootfs/distros.json "
+                    f"but its ci_action ({action_ref!r}) is not wired in build-rootfs/action.yml"
+                )
+    # Verify workflow_dispatch.inputs.distro.options includes every registered distro when present.
+    for idx, line in enumerate(lines):
+        if re.fullmatch(r"\s+distro:\s*", line):
+            block = "\n".join(lines[idx : idx + 15])
+            m_opt = re.search(r"options:\s*\[([^\]]+)\]", block)
+            if m_opt:
+                opts = {tok.strip().strip("'\"") for tok in m_opt.group(1).split(",") if tok.strip()}
+                for d in reg.order:
+                    if d not in opts:
+                        errors.append(
+                            f"{ci_path}:{idx + 1}: workflow_dispatch.inputs.distro.options is missing registered distro {d!r}"
+                        )
+            break
     return errors
 
 
@@ -1633,6 +1679,7 @@ def validate_repo_devices(
                     base_versions,
                     source_label=str(env_path),
                     strict=True,
+                    registry=reg,
                 )
                 summary.append((ddir.name, parsed.get("DEVICE_VERIFICATION_STATUS", "experimental")))
             except ValueError:
@@ -1661,8 +1708,9 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--check-ci-devices",
-        default=None,
-        help="Optional resolved JSON array of CI target devices to validate as verified-only",
+        action="append",
+        default=[],
+        help="Optional resolved JSON array of CI target devices to validate as verified-only (repeatable)",
     )
     parser.add_argument(
         "--check-ci-arch-devices",
@@ -1679,15 +1727,18 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
     errors, summary = validate_repo_devices(args.repo_root)
-    if args.check_ci_devices is not None:
-        errors.extend(validate_ci_devices_json(args.check_ci_devices, dict(summary)))
-    reg = (
-        distro_registry.load_distro_registry(args.repo_root)
-        if (args.repo_root / "rootfs" / "distros.json").is_file()
-        else distro_registry.REGISTRY
-    )
-    all_distro_statuses = collect_all_distro_statuses(args.repo_root, registry=reg)
-    if args.check_ci_arch_devices is not None:
+    for ci_devices_json in args.check_ci_devices:
+        errors.extend(validate_ci_devices_json(ci_devices_json, dict(summary)))
+    try:
+        reg = (
+            distro_registry.load_distro_registry(args.repo_root)
+            if (args.repo_root / "rootfs" / "distros.json").is_file()
+            else distro_registry.REGISTRY
+        )
+    except ValueError:
+        reg = None
+    all_distro_statuses = collect_all_distro_statuses(args.repo_root, registry=reg) if reg is not None else {}
+    if reg is not None and args.check_ci_arch_devices is not None:
         errors.extend(
             validate_ci_distro_devices_json(
                 args.check_ci_arch_devices,
@@ -1697,7 +1748,7 @@ def main(argv: list[str] | None = None) -> int:
                 registry=reg,
             )
         )
-    for spec in args.check_ci_distro_devices:
+    for spec in args.check_ci_distro_devices if reg is not None else []:
         if "=" not in spec:
             errors.append(f"--check-ci-distro-devices: expected DISTRO=JSON (got {spec!r})")
             continue

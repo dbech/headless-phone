@@ -32,6 +32,10 @@ const SUPPORTED_KERNEL_BACKENDS = new Set(["grapheneos-6.1", "grapheneos-6.18", 
 const SUPPORTED_VERIFICATION_STATUSES = new Set(["experimental", "verified"]);
 const SUPPORTED_BOOTCTRL_BACKENDS = new Set(["none", "devinfo", "gpt-ab", "bcb"]);
 const DISTRO_ID_RE = /^[a-z][a-z0-9-]{0,23}$/;
+const RESERVED_DISTRO_IDS = new Set(["auto", "all"]);
+const GROUP_NAME_RE = /^[a-z_][a-z0-9_-]{0,31}$/;
+const SSH_SERVICE_RE = /^[A-Za-z0-9@_.-]{1,64}$/;
+const PKG_MANAGER_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
 const SUPPORTED_NETWORK_BACKENDS = new Set(["netplan", "networkmanager"]);
 const SUPPORTED_WORKLOADS = new Set(["frigate", "kismet", "kde-desktop"]);
 const SUPPORTED_SERIAL_WIFI_HINT_KINDS = new Set(["netplan", "nmcli"]);
@@ -51,7 +55,7 @@ export function loadDistroRegistry(repoRoot = REPO_ROOT) {
     throw new Error(`${manifestPath}: schema_version must be integer 1`);
   }
   const defaultDistro = raw.default_distro;
-  if (typeof defaultDistro !== "string" || !DISTRO_ID_RE.test(defaultDistro)) {
+  if (typeof defaultDistro !== "string" || !DISTRO_ID_RE.test(defaultDistro) || RESERVED_DISTRO_IDS.has(defaultDistro)) {
     throw new Error(`${manifestPath}: invalid default_distro ${JSON.stringify(defaultDistro)}`);
   }
   const rawDistros = raw.distros;
@@ -65,8 +69,8 @@ export function loadDistroRegistry(repoRoot = REPO_ROOT) {
   const distros = {};
   for (const key of order) {
     const entry = rawDistros[key];
-    if (!DISTRO_ID_RE.test(key) || !entry || typeof entry !== "object" || Array.isArray(entry)) {
-      throw new Error(`${manifestPath}: invalid distro entry '${key}'`);
+    if (!DISTRO_ID_RE.test(key) || RESERVED_DISTRO_IDS.has(key) || !entry || typeof entry !== "object" || Array.isArray(entry)) {
+      throw new Error(`${manifestPath}: invalid or reserved distro entry '${key}'`);
     }
     if (entry.id !== key) {
       throw new Error(`${manifestPath}: distros.${key}.id must match key '${key}'`);
@@ -76,8 +80,29 @@ export function loadDistroRegistry(repoRoot = REPO_ROOT) {
     if (entry.image_suffix !== expectedSuffix) {
       throw new Error(`${manifestPath}: distros.${key}.image_suffix must be ${JSON.stringify(expectedSuffix)}`);
     }
+    const expectedSubdir = isDefault ? "rootfs" : `rootfs-${key}`;
+    if (entry.rootfs_subdir !== expectedSubdir) {
+      throw new Error(`${manifestPath}: distros.${key}.rootfs_subdir must be ${JSON.stringify(expectedSubdir)}`);
+    }
+    const expectedVerVar = isDefault
+      ? "DEVICE_VERIFICATION_STATUS"
+      : `${key.toUpperCase().replace(/-/g, "_")}_VERIFICATION_STATUS`;
+    if (entry.verification_env_var !== expectedVerVar) {
+      throw new Error(
+        `${manifestPath}: distros.${key}.verification_env_var must be canonical ${JSON.stringify(expectedVerVar)}`
+      );
+    }
+    if (typeof entry.label !== "string" || !entry.label.trim() || typeof entry.short_label !== "string" || !entry.short_label.trim()) {
+      throw new Error(`${manifestPath}: distros.${key} must provide non-empty label and short_label`);
+    }
     if (!SUPPORTED_NETWORK_BACKENDS.has(entry.network_backend)) {
       throw new Error(`${manifestPath}: distros.${key}.network_backend is unsupported (${entry.network_backend})`);
+    }
+    if (typeof entry.ssh_service !== "string" || !SSH_SERVICE_RE.test(entry.ssh_service)) {
+      throw new Error(`${manifestPath}: distros.${key}.ssh_service is invalid (${JSON.stringify(entry.ssh_service)})`);
+    }
+    if (typeof entry.package_manager !== "string" || !PKG_MANAGER_RE.test(entry.package_manager)) {
+      throw new Error(`${manifestPath}: distros.${key}.package_manager is invalid (${JSON.stringify(entry.package_manager)})`);
     }
     if (!SUPPORTED_SERIAL_WIFI_HINT_KINDS.has(entry.serial_wifi_hint_kind)) {
       throw new Error(`${manifestPath}: distros.${key}.serial_wifi_hint_kind is unsupported`);
@@ -85,11 +110,18 @@ export function loadDistroRegistry(repoRoot = REPO_ROOT) {
     if (!Array.isArray(entry.supported_workloads) || entry.supported_workloads.some((w) => !SUPPORTED_WORKLOADS.has(w))) {
       throw new Error(`${manifestPath}: distros.${key}.supported_workloads contains unsupported workload`);
     }
-    if (!Array.isArray(entry.user_groups) || entry.user_groups.length === 0) {
-      throw new Error(`${manifestPath}: distros.${key}.user_groups must be a non-empty array`);
+    if (
+      !Array.isArray(entry.user_groups) ||
+      entry.user_groups.length === 0 ||
+      entry.user_groups.some((g) => typeof g !== "string" || !GROUP_NAME_RE.test(g))
+    ) {
+      throw new Error(`${manifestPath}: distros.${key}.user_groups must contain valid Linux group names`);
     }
-    if (!Array.isArray(entry.optional_groups)) {
-      throw new Error(`${manifestPath}: distros.${key}.optional_groups must be an array`);
+    if (
+      !Array.isArray(entry.optional_groups) ||
+      entry.optional_groups.some((g) => typeof g !== "string" || !GROUP_NAME_RE.test(g))
+    ) {
+      throw new Error(`${manifestPath}: distros.${key}.optional_groups must contain valid Linux group names`);
     }
     distros[key] = {
       id: entry.id,
@@ -164,6 +196,14 @@ const FASTBOOT_PRODUCT_TOKEN_RE = /^[A-Za-z0-9._+-]{1,64}$/;
 const DTB_SYMBOL_TOKEN_RE = /^[A-Za-z_][A-Za-z0-9_.-]{0,63}$/;
 const ABL_SHA256_RE = /^[0-9a-f]{64}$/;
 
+function literalFlagKeysForRegistry(registry = DEFAULT_DISTRO_REGISTRY) {
+  const keys = new Set(LITERAL_FLAG_KEYS);
+  for (const d of registry.nonDefaultDistros) {
+    keys.add(registry.distros[d].verificationEnvVar);
+  }
+  return keys;
+}
+
 /**
  * Parse a shell KEY="VALUE" env file, supporting multi-line double-quoted strings
  * and ${VAR:-default} / ${VAR} substitutions against a provided scope.
@@ -171,8 +211,9 @@ const ABL_SHA256_RE = /^[0-9a-f]{64}$/;
  * duplicate keys, command substitution, unclosed quotes, and arbitrary shell code.
  */
 export function parseEnvFile(text, baseScope = {}, options = {}) {
-  const { strict = false, sourceLabel = "<env>" } =
+  const { strict = false, sourceLabel = "<env>", distroRegistry = DEFAULT_DISTRO_REGISTRY } =
     typeof options === "string" ? { strict: true, sourceLabel: options } : options || {};
+  const literalFlagKeys = literalFlagKeysForRegistry(distroRegistry);
   const vars = { ...baseScope };
   const seenKeys = new Set();
   const lines = text.replace(/\r\n/g, "\n").split("\n");
@@ -242,7 +283,7 @@ export function parseEnvFile(text, baseScope = {}, options = {}) {
       if (strict && (DISALLOWED_SHELL_EXPR_RE.test(val) || DISALLOWED_DQUOTE_ESCAPE_RE.test(val))) {
         throw new Error(`${sourceLabel}:${lineNo}: disallowed shell expansion/escape in ${JSON.stringify(key)}`);
       }
-      if (strict && LITERAL_FLAG_KEYS.has(key) && val.includes("${")) {
+      if (strict && literalFlagKeys.has(key) && val.includes("${")) {
         throw new Error(
           `${sourceLabel}:${lineNo}: ${key} must be a literal value (no \${VAR} expansion; tools/flash.py reads it literally)`
         );
@@ -293,7 +334,7 @@ export function parseEnvFile(text, baseScope = {}, options = {}) {
             `${sourceLabel}:${lineNo}: disallowed unquoted syntax in ${JSON.stringify(key)}: ${JSON.stringify(valRaw)}`
           );
         }
-        if (LITERAL_FLAG_KEYS.has(key) && valRaw.includes("${")) {
+        if (literalFlagKeys.has(key) && valRaw.includes("${")) {
           throw new Error(
             `${sourceLabel}:${lineNo}: ${key} must be a literal value (no \${VAR} expansion; tools/flash.py reads it literally)`
           );
@@ -1232,6 +1273,7 @@ export function buildDeviceCatalog(repoRoot = REPO_ROOT) {
     const parsed = parseEnvFile(fs.readFileSync(envPath, "utf8"), baseVersions, {
       strict: true,
       sourceLabel: envPath,
+      distroRegistry: registry,
     });
     devices.push(
       buildDeviceProfile(dirName, parsed, { devDir, enforceGate: true, repoRoot, distroRegistry: registry })

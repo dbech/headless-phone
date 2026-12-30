@@ -22,6 +22,13 @@ runs:
       run: |
         set -euo pipefail
         python3 tools/distros.py field "${TARGET_DISTRO}" builder >/dev/null
+        case "${TARGET_DISTRO}" in
+          debian|arch) ;;
+          *)
+            echo "ERROR: distro '${TARGET_DISTRO}' is registered in rootfs/distros.json but not wired in .github/actions/build-rootfs/action.yml" >&2
+            exit 1
+            ;;
+        esac
 
     - name: Build and verify Debian arm64 rootfs
       if: inputs.distro == 'debian'

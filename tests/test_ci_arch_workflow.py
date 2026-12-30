@@ -195,9 +195,11 @@ class ArchWorkflowTests(unittest.TestCase):
         self.assertIn("refs/tags/v", JOBS["release"]["if"])
         self.assertEqual(JOBS["publish-release-pacman-r2"]["needs"], ["checks", "release", "publish-release-apt-r2"])
         self.assertIn("needs.checks.outputs.run_arch_build == 'true'", JOBS["publish-release-pacman-r2"]["if"])
-        # Verify dispatcher composite action wires both Debian and Arch actions cleanly.
+        # Verify dispatcher composite action wires every registered distro's ci_action from rootfs/distros.json.
+        from tools import distros as distro_registry
+        expected_uses = {f"./{distro_registry.get_distro(d).ci_action}" for d in distro_registry.DISTRO_ORDER}
         dispatch_uses = {s.get("uses") for s in DISPATCH_ROOTFS_ACTION["runs"]["steps"] if s.get("uses")}
-        self.assertEqual(dispatch_uses, {"./.github/actions/build-rootfs-debian", "./.github/actions/build-rootfs-arch"})
+        self.assertEqual(dispatch_uses, expected_uses)
         apt_repo_jobs = yaml.safe_load((ROOT / ".github/workflows/apt-repo.yml").read_text(encoding="utf-8"))["jobs"]
         for job_obj in (
             JOBS["publish-release-apt-r2"],

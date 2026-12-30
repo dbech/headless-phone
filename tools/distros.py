@@ -23,7 +23,12 @@ from typing import Any
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 DISTRO_ID_RE = re.compile(r"^[a-z][a-z0-9-]{0,23}$")
+RESERVED_DISTRO_IDS = frozenset({"auto", "all"})
 ENV_VAR_RE = re.compile(r"^[A-Z][A-Z0-9_]*$")
+GROUP_NAME_RE = re.compile(r"^[a-z_][a-z0-9_-]{0,31}$")
+SSH_SERVICE_RE = re.compile(r"^[A-Za-z0-9@_.-]{1,64}$")
+PKG_MANAGER_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
+REL_PATH_RE = re.compile(r"^[A-Za-z0-9._/-]+$")
 SUPPORTED_NETWORK_BACKENDS = frozenset({"netplan", "networkmanager"})
 SUPPORTED_ATTESTATION_LOCATIONS = frozenset({"top_level", "distros"})
 SUPPORTED_WORKLOADS = frozenset({"frigate", "kismet", "kde-desktop"})
@@ -137,8 +142,8 @@ def parse_distro_registry(raw: Any, *, source_label: str = "rootfs/distros.json"
     seen_suffixes: set[str] = set()
 
     for key, entry in raw_distros.items():
-        if not isinstance(key, str) or not DISTRO_ID_RE.fullmatch(key):
-            raise ValueError(f"{source_label}: invalid distro id {key!r}")
+        if not isinstance(key, str) or not DISTRO_ID_RE.fullmatch(key) or key in RESERVED_DISTRO_IDS:
+            raise ValueError(f"{source_label}: invalid or reserved distro id {key!r}")
         label = f"{source_label}: distros.{key}"
         if not isinstance(entry, dict):
             raise ValueError(f"{label} must be a JSON object")
@@ -166,8 +171,11 @@ def parse_distro_registry(raw: Any, *, source_label: str = "rootfs/distros.json"
             raise ValueError(f"{label}: attestation_location must be {expected_attest!r}")
 
         verification_var = _require_str(entry, "verification_env_var", label)
-        if not ENV_VAR_RE.fullmatch(verification_var):
-            raise ValueError(f"{label}: invalid verification_env_var {verification_var!r}")
+        expected_ver_var = "DEVICE_VERIFICATION_STATUS" if is_default else f"{key.upper().replace('-', '_')}_VERIFICATION_STATUS"
+        if not ENV_VAR_RE.fullmatch(verification_var) or verification_var != expected_ver_var:
+            raise ValueError(
+                f"{label}: verification_env_var must be canonical {expected_ver_var!r} (got {verification_var!r})"
+            )
         if verification_var in seen_env_vars:
             raise ValueError(f"{label}: duplicate verification_env_var {verification_var!r}")
         seen_env_vars.add(verification_var)
@@ -180,18 +188,19 @@ def parse_distro_registry(raw: Any, *, source_label: str = "rootfs/distros.json"
         seen_matrix_vars.add(ci_matrix_var_name)
 
         rootfs_subdir = _require_str(entry, "rootfs_subdir", label)
-        if "/" in rootfs_subdir or ".." in rootfs_subdir:
-            raise ValueError(f"{label}: invalid rootfs_subdir {rootfs_subdir!r}")
+        expected_subdir = "rootfs" if is_default else f"rootfs-{key}"
+        if rootfs_subdir != expected_subdir:
+            raise ValueError(f"{label}: rootfs_subdir must be {expected_subdir!r} (got {rootfs_subdir!r})")
         if rootfs_subdir in seen_subdirs:
             raise ValueError(f"{label}: duplicate rootfs_subdir {rootfs_subdir!r}")
         seen_subdirs.add(rootfs_subdir)
 
         builder = _require_str(entry, "builder", label)
-        if builder.startswith("/") or ".." in builder.split("/"):
+        if builder.startswith("/") or ".." in builder.split("/") or not REL_PATH_RE.fullmatch(builder):
             raise ValueError(f"{label}: invalid builder path {builder!r}")
 
         ci_action = _require_str(entry, "ci_action", label)
-        if ci_action.startswith("/") or ".." in ci_action.split("/"):
+        if ci_action.startswith("/") or ".." in ci_action.split("/") or not REL_PATH_RE.fullmatch(ci_action):
             raise ValueError(f"{label}: invalid ci_action path {ci_action!r}")
 
         network_backend = _require_str(entry, "network_backend", label)
@@ -200,6 +209,24 @@ def parse_distro_registry(raw: Any, *, source_label: str = "rootfs/distros.json"
                 f"{label}: unsupported network_backend {network_backend!r} "
                 f"(expected one of {sorted(SUPPORTED_NETWORK_BACKENDS)})"
             )
+
+        ssh_service = _require_str(entry, "ssh_service", label)
+        if not SSH_SERVICE_RE.fullmatch(ssh_service):
+            raise ValueError(f"{label}: invalid ssh_service {ssh_service!r}")
+
+        user_groups = _require_str_tuple(entry, "user_groups", label)
+        for grp in user_groups:
+            if not GROUP_NAME_RE.fullmatch(grp):
+                raise ValueError(f"{label}: invalid user_groups entry {grp!r}")
+
+        optional_groups = _require_str_tuple(entry, "optional_groups", label, allow_empty=True)
+        for grp in optional_groups:
+            if not GROUP_NAME_RE.fullmatch(grp):
+                raise ValueError(f"{label}: invalid optional_groups entry {grp!r}")
+
+        package_manager = _require_str(entry, "package_manager", label)
+        if not PKG_MANAGER_RE.fullmatch(package_manager):
+            raise ValueError(f"{label}: invalid package_manager {package_manager!r}")
 
         workloads = _require_str_tuple(entry, "supported_workloads", label, allow_empty=True)
         for wl in workloads:
@@ -225,10 +252,10 @@ def parse_distro_registry(raw: Any, *, source_label: str = "rootfs/distros.json"
             ci_matrix_var=ci_matrix_var_name,
             ci_action=ci_action,
             network_backend=network_backend,
-            ssh_service=_require_str(entry, "ssh_service", label),
-            user_groups=_require_str_tuple(entry, "user_groups", label),
-            optional_groups=_require_str_tuple(entry, "optional_groups", label, allow_empty=True),
-            package_manager=_require_str(entry, "package_manager", label),
+            ssh_service=ssh_service,
+            user_groups=user_groups,
+            optional_groups=optional_groups,
+            package_manager=package_manager,
             supported_workloads=workloads,
             has_legacy_factory_user=_require_bool(entry, "has_legacy_factory_user", label),
             ap_band_shows_channel=_require_bool(entry, "ap_band_shows_channel", label),

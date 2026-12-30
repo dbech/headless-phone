@@ -88,8 +88,9 @@ class TestMultiDistroRegistry(unittest.TestCase):
     def test_repo_manifest_loads_and_matches_builders(self) -> None:
         reg = distro_registry.load_distro_registry(REPO_ROOT)
         self.assertEqual(reg.default_distro, "debian")
-        self.assertEqual(reg.order, ("debian", "arch"))
-        self.assertEqual(reg.non_default_distros, ("arch",))
+        self.assertIn(reg.default_distro, reg.order)
+        self.assertEqual(reg.order[0], reg.default_distro)
+        self.assertEqual(reg.non_default_distros, tuple(d for d in reg.order if d != reg.default_distro))
         for d in reg.order:
             spec = reg.get(d)
             builder_path = REPO_ROOT / spec.builder
@@ -113,15 +114,31 @@ class TestMultiDistroRegistry(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "attestation_location"):
             distro_registry.parse_distro_registry(bad_attest)
 
+        bad_ver_var = copy.deepcopy(base)
+        bad_ver_var["distros"]["alpine"]["verification_env_var"] = "CUSTOM_STATUS"
+        with self.assertRaisesRegex(ValueError, "verification_env_var"):
+            distro_registry.parse_distro_registry(bad_ver_var)
+
+        bad_reserved = copy.deepcopy(base)
+        bad_reserved["distros"]["all"] = copy.deepcopy(base["distros"]["alpine"])
+        bad_reserved["distros"]["all"]["id"] = "all"
+        with self.assertRaisesRegex(ValueError, "invalid or reserved distro id"):
+            distro_registry.parse_distro_registry(bad_reserved)
+
+        bad_group = copy.deepcopy(base)
+        bad_group["distros"]["alpine"]["user_groups"] = ["wheel;rm -rf /"]
+        with self.assertRaisesRegex(ValueError, "user_groups"):
+            distro_registry.parse_distro_registry(bad_group)
+
         bad_net = copy.deepcopy(base)
         bad_net["distros"]["alpine"]["network_backend"] = "wicked"
         with self.assertRaisesRegex(ValueError, "network_backend"):
             distro_registry.parse_distro_registry(bad_net)
 
-        dup_env = copy.deepcopy(base)
-        dup_env["distros"]["alpine"]["verification_env_var"] = "ARCH_VERIFICATION_STATUS"
-        with self.assertRaisesRegex(ValueError, "duplicate verification_env_var"):
-            distro_registry.parse_distro_registry(dup_env)
+        dup_matrix = copy.deepcopy(base)
+        dup_matrix["distros"]["alpine"]["ci_matrix_var"] = "ARCH_DEVICES_JSON"
+        with self.assertRaisesRegex(ValueError, "duplicate ci_matrix_var"):
+            distro_registry.parse_distro_registry(dup_matrix)
 
     def test_verify_device_profiles_supports_third_distro_end_to_end(self) -> None:
         reg = distro_registry.parse_distro_registry(_make_three_distro_manifest())
@@ -234,25 +251,45 @@ class TestMultiDistroRegistry(unittest.TestCase):
 
     def test_rootfs_stage_device_config_gates_bootctrl_for_any_non_default_distro(self) -> None:
         with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td) / "repo"
+            conf_stage = pathlib.Path(td) / "conf"
+            conf_stage.mkdir()
+            (root / "rootfs").mkdir(parents=True)
+            (root / "tools").symlink_to(REPO_ROOT / "tools")
+            (root / "rootfs" / "build.sh").symlink_to(REPO_ROOT / "rootfs" / "build.sh")
+            (root / "rootfs" / "distros.json").write_text(
+                json.dumps(_make_three_distro_manifest()), encoding="utf-8"
+            )
             env_base = {
                 **os.environ,
+                "REPO_ROOT": str(root),
                 "DEVICE": "test",
                 "DEFAULT_USER": "admin",
-                "CONF_STAGE": td,
+                "CONF_STAGE": str(conf_stage),
                 "BOOT_DEVICE": "1.ufs",
                 "BOOTCTRL_BACKEND": "gpt-ab",
                 "BOOTCTRL_ALLOW_BOOTLOADERS": "BL-1",
                 "BOOTCTRL_ALLOW_SLOT_SWITCH": "1",
             }
-            # Experimental third distro (`alpine`) gets bootctrl disabled automatically.
+            # Unregistered distro fails closed instead of guessing a verification env var.
+            bad_proc = subprocess.run(
+                ["bash", "-euo", "pipefail", "-c", "source rootfs/build.sh; stage_device_config"],
+                cwd=root,
+                env={**env_base, "DISTRO": "unregistered"},
+                capture_output=True,
+                check=False,
+            )
+            self.assertNotEqual(bad_proc.returncode, 0)
+
+            # Experimental registered third distro (`alpine`) gets bootctrl disabled automatically.
             subprocess.run(
                 ["bash", "-euo", "pipefail", "-c", "source rootfs/build.sh; stage_device_config"],
-                cwd=REPO_ROOT,
+                cwd=root,
                 env={**env_base, "DISTRO": "alpine"},
                 check=True,
             )
             conf = dict(
-                line.split("=", 1) for line in (pathlib.Path(td) / "bootctrl.conf").read_text().splitlines()
+                line.split("=", 1) for line in (conf_stage / "bootctrl.conf").read_text().splitlines()
             )
             self.assertEqual(conf["BOOTCTRL_BACKEND"], "none")
             self.assertEqual(conf["BOOTCTRL_ALLOW_BOOTLOADERS"], "")
@@ -261,12 +298,12 @@ class TestMultiDistroRegistry(unittest.TestCase):
             # Once ALPINE_VERIFICATION_STATUS=verified, bootctrl passes through.
             subprocess.run(
                 ["bash", "-euo", "pipefail", "-c", "source rootfs/build.sh; stage_device_config"],
-                cwd=REPO_ROOT,
+                cwd=root,
                 env={**env_base, "DISTRO": "alpine", "ALPINE_VERIFICATION_STATUS": "verified"},
                 check=True,
             )
             conf_ok = dict(
-                line.split("=", 1) for line in (pathlib.Path(td) / "bootctrl.conf").read_text().splitlines()
+                line.split("=", 1) for line in (conf_stage / "bootctrl.conf").read_text().splitlines()
             )
             self.assertEqual(conf_ok["BOOTCTRL_BACKEND"], "gpt-ab")
             self.assertEqual(conf_ok["BOOTCTRL_ALLOW_BOOTLOADERS"], "BL-1")

@@ -7,7 +7,7 @@ import { InstallStep, formatBootSetLogEntry, resolveOutcomeFactoryUser } from ".
 import { createDefaultConfig, validateHeadlessConfig, type HeadlessConfig } from "../src/config/schema";
 import { WebUsbFastbootClient, type FastbootLogEntry } from "../src/fastboot/client";
 import type { PreflightReport } from "../src/fastboot/preflight";
-import { getDeviceProfile, type DeviceProfile } from "../src/types/devices";
+import { getDeviceProfile, KNOWN_DISTROS, type DeviceProfile } from "../src/types/devices";
 import { createInitialImageSelection } from "../src/types/image-selection";
 import type { ImagePipelineClient } from "../src/workers/client";
 
@@ -76,7 +76,7 @@ const rangoFixture: DeviceProfile = getDeviceProfile("rango") ?? {
   allowedBootloaders: [],
   verificationStatus: "experimental",
   supportedDistros: ["debian"],
-  distroVerificationStatus: { debian: "experimental", arch: "experimental" },
+  distroVerificationStatus: Object.fromEntries(KNOWN_DISTROS.map((d) => [d, "experimental"])) as DeviceProfile["distroVerificationStatus"],
   panelVariants: {},
   supportsKdeDesktop: false,
   statusLabel: "Experimental (bring-up in progress)",

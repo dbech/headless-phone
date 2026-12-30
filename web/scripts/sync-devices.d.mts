@@ -1,7 +1,7 @@
 export function parseEnvFile(
   text: string,
   baseScope?: Record<string, string>,
-  options?: { strict?: boolean; sourceLabel?: string } | string
+  options?: { strict?: boolean; sourceLabel?: string; distroRegistry?: unknown } | string
 ): Record<string, string>;
 export function parseFastbootProducts(raw: unknown, codename: string): string[];
 export interface HardwareVerificationContext {
