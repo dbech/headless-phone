@@ -746,29 +746,65 @@ function buildKdeDesktopBootstrap(preset: HeadlessConfig["kdeDesktop"], user: st
 function buildT3osBootstrap(preset: HeadlessConfig["t3os"], user: string) {
   const name = "t3os-bootstrap";
   const stamp = `/var/lib/headless-phone/${name}-done`;
+  const ref = preset.pinnedRef.trim();
+  const expectedSha = preset.pinnedArchiveSha256.trim().toLowerCase();
   const flags = [`--user`, user];
   if (!preset.includeDesktop) flags.push("--skip-desktop");
   if (!preset.enableFirewall) flags.push("--skip-firewall");
   if (!preset.installTailscale) flags.push("--skip-tailscale");
   const script = [
-    "#!/bin/bash",
+    "#!/usr/bin/env bash",
     "set -euo pipefail",
     `STAMP="${stamp}"`,
-    '[[ ! -e "$STAMP" ]] || exit 0',
-    'TMP_DIR="$(mktemp -d)"',
-    "trap 'rm -rf -- \"$TMP_DIR\"' EXIT",
-    `ARCHIVE_URL="https://github.com/dbech/headless-phone/archive/${preset.pinnedRef.trim()}.tar.gz"`,
-    `EXPECTED_SHA256="${preset.pinnedArchiveSha256.trim().toLowerCase()}"`,
-    'curl -fsSL --retry 3 --connect-timeout 10 --max-time 120 "$ARCHIVE_URL" -o "$TMP_DIR/repo.tar.gz"',
-    'echo "$EXPECTED_SHA256  $TMP_DIR/repo.tar.gz" | sha256sum -c -',
-    'tar -xzf "$TMP_DIR/repo.tar.gz" -C "$TMP_DIR" --strip-components=1',
-    `if [[ ! -f "\${TMP_DIR}/examples/t3os/setup.sh" ]]; then`,
-    `  echo "[t3os-bootstrap] ERROR: pinned archive '${preset.pinnedRef.trim()}' does not contain examples/t3os/setup.sh" >&2`,
+    'if [[ -f "${STAMP}" ]]; then exit 0; fi',
+    "",
+    "# Bounded wait for DNS + HTTPS reachability (max 120s) without blocking multi-user.target.",
+    "READY=0",
+    "for _ in $(seq 1 24); do",
+    '  if curl -fsSIL --connect-timeout 5 --max-time 10 "https://github.com" >/dev/null 2>&1; then',
+    "    READY=1",
+    "    break",
+    "  fi",
+    "  sleep 5",
+    "done",
+    'if [[ "${READY}" != "1" ]]; then',
+    '  echo "[t3os-bootstrap] network unreachable after 120s; will retry on next boot" >&2',
     "  exit 1",
     "fi",
-    `bash "\${TMP_DIR}/examples/t3os/setup.sh" ${flags.join(" ")} 2>&1 | tee /var/log/t3os-bootstrap.log`,
+    "",
+    'TMP_DIR="$(mktemp -d /tmp/headless-t3os-src-XXXXXX)"',
+    'trap \'rm -rf -- "${TMP_DIR}" 2>/dev/null || true\' EXIT',
+    `ARCHIVE_URL="https://github.com/dbech/headless-phone/archive/${ref}.tar.gz"`,
+    `EXPECTED_SHA256="${expectedSha}"`,
+    'curl -fsSL --retry 3 --connect-timeout 10 --max-time 120 "${ARCHIVE_URL}" -o "${TMP_DIR}/repo.tar.gz"',
+    'GOT_SHA256="$(sha256sum "${TMP_DIR}/repo.tar.gz" | awk \'{print $1}\')"',
+    'if [[ "${GOT_SHA256}" != "${EXPECTED_SHA256}" ]]; then',
+    '  echo "[t3os-bootstrap] ERROR: SHA-256 mismatch (got ${GOT_SHA256}, want ${EXPECTED_SHA256})" >&2',
+    "  exit 1",
+    "fi",
+    'tar -xzf "${TMP_DIR}/repo.tar.gz" -C "${TMP_DIR}" --strip-components=1',
+    'if [[ ! -f "${TMP_DIR}/examples/t3os/setup.sh" ]]; then',
+    `  echo "[t3os-bootstrap] ERROR: pinned archive '${ref}' does not contain examples/t3os/setup.sh" >&2`,
+    "  exit 1",
+    "fi",
+    "",
+    "# Serialize package-manager/systemd mutations across optional bootstrap jobs.",
+    "exec 9>/run/headless-phone-bootstrap.lock",
+    "if ! flock -w 600 9; then",
+    '  echo "[t3os-bootstrap] ERROR: timed out waiting for bootstrap lock; will retry on next boot" >&2',
+    "  exit 1",
+    "fi",
+    'if [[ -f "${STAMP}" ]]; then',
+    "  flock -u 9",
+    "  exec 9>&-",
+    "  exit 0",
+    "fi",
+    `bash "\${TMP_DIR}/examples/t3os/setup.sh" ${flags.join(" ")}`,
     "install -d -m 0755 /var/lib/headless-phone",
-    'touch "$STAMP"',
+    'touch "${STAMP}"',
+    `systemctl disable ${name}.timer 2>/dev/null || true`,
+    "flock -u 9",
+    "exec 9>&-",
   ];
   const unit = ["[Unit]", "Description=Install unofficial t3os agent-host recipe", `ConditionPathExists=!${stamp}`];
   const service = [
@@ -779,6 +815,8 @@ function buildT3osBootstrap(preset: HeadlessConfig["t3os"], user: string) {
     "[Service]",
     "Type=oneshot",
     `ExecStart=/usr/local/sbin/${name}`,
+    "StandardOutput=append:/var/log/t3os-bootstrap.log",
+    "StandardError=inherit",
   ];
   const timer = [...unit, "", "[Timer]", "OnBootSec=15s", `Unit=${name}.service`, "", "[Install]", "WantedBy=timers.target"];
   const file = (path: string, lines: string[], permissions = "0644") =>

@@ -17,9 +17,14 @@ Works on both **Debian 13** and **Arch Linux ARM**:
 
 <Steps>
 
-1. **Clone the repository on the phone**
+1. **Install `git` (if needed) and clone the repository on the phone**
 
    ```bash
+   # Debian 13:
+   sudo apt-get update && sudo apt-get install -y git
+   # Arch Linux ARM:
+   sudo pacman -Sy --needed --noconfirm git
+
    git clone https://github.com/dbech/headless-phone.git
    cd headless-phone
    ```

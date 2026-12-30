@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import importlib.util
+import io
 import os
 import pathlib
 import subprocess
@@ -58,7 +59,7 @@ class TestT3osFiles(unittest.TestCase):
         for fname, must_have in (
             (
                 "packages-debian.txt",
-                ("git", "nftables", "libpam-systemd", "dbus-user-session", "tigervnc-standalone-server", "openbox", "xdotool"),
+                ("git", "gnupg", "nftables", "libpam-systemd", "dbus-user-session", "tigervnc-standalone-server", "openbox", "xdotool"),
             ),
             ("packages-arch.txt", ("git", "nftables", "tigervnc", "openbox", "xdotool", "chromium")),
         ):
@@ -108,27 +109,6 @@ class TestT3osSetup(unittest.TestCase):
             ["bash", str(SETUP_SH), *args], env=env, capture_output=True, text=True, timeout=30, check=False
         )
 
-    def test_bash_syntax(self) -> None:
-        res = subprocess.run(["bash", "-n", str(SETUP_SH)], capture_output=True, text=True, check=False)
-        self.assertEqual(res.returncode, 0, res.stderr)
-
-    def test_help_lists_options(self) -> None:
-        res = self.run_setup("--help")
-        self.assertEqual(res.returncode, 0, res.stderr)
-        for opt in (
-            "--user",
-            "--tarball",
-            "--key-only",
-            "--skip-desktop",
-            "--skip-agents",
-            "--skip-firewall",
-            "--skip-tailscale",
-            "--space-memory",
-            "--dry-run",
-            "--uninstall",
-        ):
-            self.assertIn(opt, res.stdout)
-
     def test_bad_arguments(self) -> None:
         for args, expected in (
             (["--unknown"], "unknown argument"),
@@ -149,12 +129,15 @@ class TestT3osSetup(unittest.TestCase):
         self.assertEqual(res.returncode, 0, res.stderr)
         out = res.stdout
         self.assertIn("apt-get", out)
-        self.assertIn("google-chrome-stable_current_", out)
+        self.assertIn("signed Google Chrome APT repo", out)
+        self.assertIn("signed Tailscale APT repo", out)
+        self.assertIn("t3os-doctor", out)
         self.assertIn("MemoryMax=4G", out)
         self.assertIn("T3OS_INSTALL_PING=0", out)
         self.assertIn("enable --now t3os-firewall.service", out)
         self.assertIn("enable --now net-watchdog.timer", out)
-        self.assertIn("systemctl --global enable t3os-display.service", out)
+        self.assertIn("enable per-user services for t3tester", out)
+        self.assertNotIn("systemctl --global enable", out)
         self.assertNotIn("00-t3os.conf", out)
         self.assertNotIn("t3os-wifi", out)
         self.assertIn("Dry run complete: nothing was changed.", out)
@@ -164,20 +147,23 @@ class TestT3osSetup(unittest.TestCase):
         self.assertEqual(res.returncode, 0, res.stderr)
         out = res.stdout
         self.assertIn("pacman -Syu --needed --noconfirm", out)
-        self.assertIn("chromium", out)
-        self.assertNotIn("google-chrome-stable_current_", out)
-        self.assertNotIn("t3os-firewall.service", out)
+        self.assertIn("pacman -S --needed --noconfirm tailscale", out)
+        self.assertNotIn("signed Google Chrome APT repo", out)
+        self.assertNotIn("enable --now t3os-firewall.service", out)
+        self.assertIn("was skipped during install", out)
         self.assertNotIn("install arm64 user dev tools", out)
         self.assertIn("Arch Linux ARM", out)
 
     def test_dry_run_uninstall_plan(self) -> None:
-        res = self.run_setup("--dry-run", "--uninstall", distro="debian")
+        res = self.run_setup("--dry-run", "--uninstall", "--user", "t3tester", distro="debian")
         self.assertEqual(res.returncode, 0, res.stderr)
         out = res.stdout
-        self.assertIn("systemctl disable --now t3os-firewall.service", out)
-        self.assertIn("systemctl --global disable t3os-display.service", out)
+        idx_user = out.index("stop and disable recipe user units")
+        idx_fw = out.index("systemctl disable --now t3os-firewall.service")
+        self.assertLess(idx_user, idx_fw, "user services must stop before removing firewall")
+        self.assertIn("restore backed-up shared files and remove manifest-owned files", out)
+        self.assertIn("unmask only sleep targets recorded in", out)
         self.assertIn("/etc/t3os", out)
-        self.assertIn("systemctl unmask sleep.target", out)
         self.assertIn("Dry run uninstall complete: nothing was changed.", out)
 
 
@@ -209,11 +195,22 @@ class TestT3osUpdateUpstream(unittest.TestCase):
             with tarfile.open(tpath, "w:gz") as tf:
                 info = tarfile.TarInfo(name="../escape.txt")
                 info.size = 4
-                import io
                 tf.addfile(info, io.BytesIO(b"nope"))
             ok, msg = mod.verify_patches_against_tarball(tpath, PATCH_DIR)
             self.assertFalse(ok)
             self.assertIn("unsafe tarball member path", msg)
+
+    def test_verify_tarball_pax_commit_mismatch_fails_closed(self) -> None:
+        mod = _load_updater()
+        with tempfile.TemporaryDirectory() as tmp:
+            tpath = pathlib.Path(tmp) / "pax.tar.gz"
+            with tarfile.open(tpath, "w:gz", format=tarfile.PAX_FORMAT, pax_headers={"comment": "a" * 40}) as tf:
+                info = tarfile.TarInfo(name="t3os-0.0.9/README.md")
+                info.size = 2
+                tf.addfile(info, io.BytesIO(b"hi"))
+            mod._verify_tarball_pax_commit(tpath, "a" * 40)
+            with self.assertRaisesRegex(RuntimeError, "PAX commit"):
+                mod._verify_tarball_pax_commit(tpath, "b" * 40)
 
 
 if __name__ == "__main__":

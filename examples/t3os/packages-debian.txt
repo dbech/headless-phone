@@ -18,6 +18,7 @@ python3-pip
 python-is-python3
 python3-pil
 unzip
+rsync
 bc
 file
 bsdextrautils
@@ -36,6 +37,7 @@ pkg-config
 libsecret-1-dev
 patch
 ca-certificates
+gnupg
 libpam-systemd
 dbus-user-session
 

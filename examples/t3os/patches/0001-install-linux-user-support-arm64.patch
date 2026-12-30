@@ -7,7 +7,7 @@ Linux hosts by mapping per-project release asset architecture names and
 handling tools without upstream static arm64 binaries (tokei) gracefully.
 
 diff --git a/stick/install-linux-user.sh b/stick/install-linux-user.sh
-index 8e7ecc5..06f70f7 100755
+index 8e7ecc5..b9c7663 100755
 --- a/stick/install-linux-user.sh
 +++ b/stick/install-linux-user.sh
 @@ -2,7 +2,7 @@
@@ -56,7 +56,7 @@ index 8e7ecc5..06f70f7 100755
  TMP="$(mktemp -d)"
  trap 'rm -rf "$TMP"' EXIT
  
-@@ -48,60 +71,70 @@ install_file() {
+@@ -48,60 +71,72 @@ install_file() {
  
  if ! have jq; then
    log "Installing jq (needed to resolve GitHub releases)"
@@ -67,15 +67,17 @@ index 8e7ecc5..06f70f7 100755
  if ! have delta; then
    log "Installing git-delta"
 -  v="$(latest_tag dandavison/delta)"
-+  v="$(latest_tag dandavison/delta)" &&
-   install_tarball delta \
+-  install_tarball delta \
 -    "https://github.com/dandavison/delta/releases/download/${v}/delta-${v}-x86_64-unknown-linux-musl.tar.gz" \
 -    "delta-${v}-x86_64-unknown-linux-musl/delta"
-+    "https://github.com/dandavison/delta/releases/download/${v}/delta-${v}-${ARCH_MUSL}-unknown-linux-gnu.tar.gz" \
-+    "delta-${v}-${ARCH_MUSL}-unknown-linux-gnu/delta" || \
++  if v="$(latest_tag dandavison/delta)" && [[ -n "$v" ]]; then
 +    install_tarball delta \
-+      "https://github.com/dandavison/delta/releases/download/${v}/delta-${v}-${ARCH_MUSL}-unknown-linux-musl.tar.gz" \
-+      "delta-${v}-${ARCH_MUSL}-unknown-linux-musl/delta"
++      "https://github.com/dandavison/delta/releases/download/${v}/delta-${v}-${ARCH_MUSL}-unknown-linux-gnu.tar.gz" \
++      "delta-${v}-${ARCH_MUSL}-unknown-linux-gnu/delta" || \
++      install_tarball delta \
++        "https://github.com/dandavison/delta/releases/download/${v}/delta-${v}-${ARCH_MUSL}-unknown-linux-musl.tar.gz" \
++        "delta-${v}-${ARCH_MUSL}-unknown-linux-musl/delta"
++  fi
  fi
  
  if ! have lazygit; then
@@ -102,15 +104,17 @@ index 8e7ecc5..06f70f7 100755
  if ! have rg; then
    log "Installing ripgrep"
 -  v="$(latest_tag BurntSushi/ripgrep)"
-+  v="$(latest_tag BurntSushi/ripgrep)" &&
-   install_tarball rg \
+-  install_tarball rg \
 -    "https://github.com/BurntSushi/ripgrep/releases/download/${v}/ripgrep-${v}-x86_64-unknown-linux-musl.tar.gz" \
 -    "ripgrep-${v}-x86_64-unknown-linux-musl/rg"
-+    "https://github.com/BurntSushi/ripgrep/releases/download/${v}/ripgrep-${v}-${ARCH_MUSL}-unknown-linux-musl.tar.gz" \
-+    "ripgrep-${v}-${ARCH_MUSL}-unknown-linux-musl/rg" || \
++  if v="$(latest_tag BurntSushi/ripgrep)" && [[ -n "$v" ]]; then
 +    install_tarball rg \
-+      "https://github.com/BurntSushi/ripgrep/releases/download/${v}/ripgrep-${v}-${ARCH_MUSL}-unknown-linux-gnu.tar.gz" \
-+      "ripgrep-${v}-${ARCH_MUSL}-unknown-linux-gnu/rg"
++      "https://github.com/BurntSushi/ripgrep/releases/download/${v}/ripgrep-${v}-${ARCH_MUSL}-unknown-linux-musl.tar.gz" \
++      "ripgrep-${v}-${ARCH_MUSL}-unknown-linux-musl/rg" || \
++      install_tarball rg \
++        "https://github.com/BurntSushi/ripgrep/releases/download/${v}/ripgrep-${v}-${ARCH_MUSL}-unknown-linux-gnu.tar.gz" \
++        "ripgrep-${v}-${ARCH_MUSL}-unknown-linux-gnu/rg"
++  fi
  fi
  
  if ! have just; then
@@ -146,7 +150,7 @@ index 8e7ecc5..06f70f7 100755
  fi
  
  if ! have cloc; then
-@@ -115,24 +148,27 @@ if ! have ffmpeg; then
+@@ -115,24 +150,28 @@ if ! have ffmpeg; then
    dir="$TMP/ffmpeg"
    mkdir -p "$dir"
    curl -fsSL -o "$dir/pkg.tar.xz" \
@@ -160,15 +164,17 @@ index 8e7ecc5..06f70f7 100755
  if ! have hyperfine; then
    log "Installing hyperfine"
 -  v="$(latest_tag sharkdp/hyperfine)"
-+  v="$(latest_tag sharkdp/hyperfine)" &&
-   install_tarball hyperfine \
+-  install_tarball hyperfine \
 -    "https://github.com/sharkdp/hyperfine/releases/download/${v}/hyperfine-${v}-x86_64-unknown-linux-musl.tar.gz" \
 -    "hyperfine-${v}-x86_64-unknown-linux-musl/hyperfine"
-+    "https://github.com/sharkdp/hyperfine/releases/download/${v}/hyperfine-${v}-${ARCH_MUSL}-unknown-linux-gnu.tar.gz" \
-+    "hyperfine-${v}-${ARCH_MUSL}-unknown-linux-gnu/hyperfine" || \
++  if v="$(latest_tag sharkdp/hyperfine)" && [[ -n "$v" ]]; then
 +    install_tarball hyperfine \
-+      "https://github.com/sharkdp/hyperfine/releases/download/${v}/hyperfine-${v}-${ARCH_MUSL}-unknown-linux-musl.tar.gz" \
-+      "hyperfine-${v}-${ARCH_MUSL}-unknown-linux-musl/hyperfine"
++      "https://github.com/sharkdp/hyperfine/releases/download/${v}/hyperfine-${v}-${ARCH_MUSL}-unknown-linux-gnu.tar.gz" \
++      "hyperfine-${v}-${ARCH_MUSL}-unknown-linux-gnu/hyperfine" || \
++      install_tarball hyperfine \
++        "https://github.com/sharkdp/hyperfine/releases/download/${v}/hyperfine-${v}-${ARCH_MUSL}-unknown-linux-musl.tar.gz" \
++        "hyperfine-${v}-${ARCH_MUSL}-unknown-linux-musl/hyperfine"
++  fi
  fi
  
  # Go lives in ~/.local/go, with go and gofmt linked into ~/.local/bin.
@@ -180,7 +186,7 @@ index 8e7ecc5..06f70f7 100755
      rm -rf "$HOME/.local/go" && mv "$TMP/go" "$HOME/.local/go" &&
      ln -sf "$HOME/.local/go/bin/go" "$HOME/.local/go/bin/gofmt" "$BIN/"
  fi
-@@ -206,7 +242,7 @@ fi
+@@ -206,7 +245,7 @@ fi
  
  log "Verifying"
  failures=0

@@ -91,7 +91,7 @@ export function getNodeYamlUnsupportedSettings(
   cfg: HeadlessConfig,
   options?: CliExportDeviceOptions
 ): string[] {
-  if (!cfg.customize) return [];
+  if (!cfg.customize && !cfg.kdeDesktop.enabled && !cfg.t3os.enabled) return [];
   const gaps: string[] = [];
   if (cfg.staticIpTarget === "wifi") {
     gaps.push("Static IPv4 on Wi-Fi wlan0 (tools/mkconfig.py applies static_ip to wired Ethernet only)");

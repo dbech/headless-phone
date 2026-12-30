@@ -16,6 +16,7 @@ python
 python-pip
 python-pillow
 unzip
+rsync
 bc
 file
 util-linux

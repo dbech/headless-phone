@@ -13,6 +13,7 @@ import {
   SHA256_HEX_RE,
   WIFI_AP_BAND_CONFIG,
   isKnownKismetIncompatibleRef,
+  isKnownT3osIncompatibleRef,
   resolveChargeThresholds,
   resolveTargetUsername,
   supportsFlameFrigateForRef,
@@ -112,9 +113,11 @@ export function FirstBootSettings({
   const defaultKdeRef = selectedReleaseTag ??
     releases.find((r) => rootfsForDistro(r.devices[device.codename] ?? null, distro) && PINNED_REF_RE.test(r.tag))?.tag ?? "";
   const defaultT3osRef =
-    selectedReleaseTag && PINNED_REF_RE.test(selectedReleaseTag)
+    selectedReleaseTag && PINNED_REF_RE.test(selectedReleaseTag) && !isKnownT3osIncompatibleRef(selectedReleaseTag)
       ? selectedReleaseTag
-      : (releases.find((r) => PINNED_REF_RE.test(r.tag))?.tag ?? "");
+      : (releases.find((r) => PINNED_REF_RE.test(r.tag) && !isKnownT3osIncompatibleRef(r.tag))?.tag ?? "");
+  const t3osRefPlaceholder =
+    selectedReleaseTag && !isKnownT3osIncompatibleRef(selectedReleaseTag) ? selectedReleaseTag : "v0.9.0";
   const kismetRefPlaceholder =
     selectedReleaseTag && !isKnownKismetIncompatibleRef(selectedReleaseTag) ? selectedReleaseTag : "v0.5.0";
 
@@ -844,8 +847,8 @@ export function FirstBootSettings({
                       pinnedArchiveSha256={config.t3os.pinnedArchiveSha256}
                       manualPin={Boolean(config.t3os.manualPin)}
                       defaultRef={defaultT3osRef}
-                      refPlaceholder={defaultT3osRef || "Tag or commit SHA"}
-                      refHint="Release tag or 40-char commit SHA containing examples/t3os/setup.sh."
+                      refPlaceholder={t3osRefPlaceholder}
+                      refHint="Release tag (>= v0.9.0) or 40-char commit SHA containing examples/t3os/setup.sh."
                       onUpdate={setT3os}
                       onResolvingChange={setT3osResolving}
                     />

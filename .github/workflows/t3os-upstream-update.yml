@@ -115,6 +115,12 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Install Python test dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq python3-yaml
+
       - name: Fetch release tarball, verify patches (--fuzz=0), and update VERSIONS.env
         id: update
         env:
@@ -141,8 +147,19 @@ jobs:
             echo "tests_ok=false" >> "${GITHUB_OUTPUT}"
           fi
 
+      - name: Fail dry-run when verification failed
+        if: >-
+          inputs.dry_run == true &&
+          (steps.update.outputs.patch_ok != 'true' || steps.tests.outputs.tests_ok != 'true')
+        env:
+          PATCH_OK: ${{ steps.update.outputs.patch_ok }}
+          TESTS_OK: ${{ steps.tests.outputs.tests_ok }}
+        run: |
+          echo "Dry-run verification failed (patch_ok=${PATCH_OK}, tests_ok=${TESTS_OK})." >&2
+          exit 1
+
   open-pr-or-issue:
-    name: Open Update PR or Patch-Rebase Issue
+    name: Open Update PR or Patch-Rebase Issue (Privileged, No Upstream Extraction)
     needs: [check, verify-update]
     if: needs.check.outputs.should_run == 'true' && inputs.dry_run != true
     runs-on: ubuntu-24.04
@@ -154,6 +171,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
 
       - name: Open PR when patches and tests pass, else open issue
         env:
@@ -165,16 +184,38 @@ jobs:
           RELEASE_URL: ${{ needs.check.outputs.release_url }}
           PATCH_OK: ${{ needs.verify-update.outputs.patch_ok }}
           TESTS_OK: ${{ needs.verify-update.outputs.tests_ok }}
+          VERIFIED_COMMIT: ${{ needs.verify-update.outputs.new_commit }}
+          VERIFIED_TARBALL_SHA256: ${{ needs.verify-update.outputs.tarball_sha256 }}
         run: |
           set -euo pipefail
           [[ "${NEW_TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Invalid tag: ${NEW_TAG}" >&2; exit 1; }
 
           if [[ "${PATCH_OK}" == "true" && "${TESTS_OK}" == "true" ]]; then
+            [[ "${VERIFIED_COMMIT}" =~ ^[0-9a-f]{40}$ ]] || { echo "Invalid verified commit" >&2; exit 1; }
+            [[ "${VERIFIED_TARBALL_SHA256}" =~ ^[0-9a-f]{64}$ ]] || { echo "Invalid verified tarball SHA-256" >&2; exit 1; }
+
             BRANCH="chore/t3os-${NEW_TAG}"
+            git fetch --no-tags origin master
+            if git ls-remote --exit-code --heads origin "${BRANCH}" >/dev/null 2>&1; then
+              git fetch --no-tags origin "${BRANCH}"
+              LAST_AUTHOR="$(git log -1 --format='%an <%ae>' "origin/${BRANCH}")"
+              if [[ "${LAST_AUTHOR}" != "github-actions[bot] <41898282+github-actions[bot]@users.noreply.github.com>" ]]; then
+                echo "Refusing to overwrite non-bot commit on ${BRANCH} (author: ${LAST_AUTHOR})." >&2
+                exit 1
+              fi
+            fi
+
             git config user.name "github-actions[bot]"
             git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-            git checkout -B "${BRANCH}"
-            python3 examples/t3os/update_upstream.py --tag "${NEW_TAG}" --verify-patches
+            git checkout -B "${BRANCH}" origin/master
+
+            # Regenerate VERSIONS.env from clean origin/master WITHOUT extracting/patching upstream
+            # in this privileged job, and fail closed if the upstream tag moved since verification.
+            python3 examples/t3os/update_upstream.py \
+              --tag "${NEW_TAG}" \
+              --expected-commit "${VERIFIED_COMMIT}" \
+              --expected-sha256 "${VERIFIED_TARBALL_SHA256}"
+
             git add examples/t3os/VERSIONS.env
             if git diff --cached --quiet; then
               echo "No changes to commit."
@@ -182,20 +223,41 @@ jobs:
             fi
             git commit -m "chore(t3os): bump pinned upstream pingdotgg/t3os to ${NEW_TAG}"
             git push --force-with-lease origin "${BRANCH}"
-            EXISTING_PR="$(gh pr list --head "${BRANCH}" --base master --state open --json number -q '.[0].number // empty')"
+
+            EXISTING_PR="$(gh pr list --head "${BRANCH}" --base master --state open --json number,isCrossRepository | \
+              python3 -c 'import json, sys; print(next((str(p["number"]) for p in json.load(sys.stdin) if not p.get("isCrossRepository")), ""))')"
             if [[ -z "${EXISTING_PR}" ]]; then
+              PR_BODY="${RUNNER_TEMP}/pr-body.md"
+              cat > "${PR_BODY}" <<EOF
+          Updates pinned upstream \`pingdotgg/t3os\` from \`v${OLD_VER}\` to \`${NEW_TAG}\` (${RELEASE_URL}).
+
+          - Verified commit: \`${VERIFIED_COMMIT}\`
+          - Verified tarball SHA-256: \`${VERIFIED_TARBALL_SHA256}\`
+          - All MIT patches under \`examples/t3os/patches/\` applied cleanly with \`--fuzz=0\` and \`tests/test_t3os_recipe.py\` passed.
+          EOF
               gh pr create \
                 --base master \
                 --head "${BRANCH}" \
                 --title "chore(t3os): bump upstream pingdotgg/t3os to ${NEW_TAG}" \
-                --body "Updates pinned upstream \`pingdotgg/t3os\` from \`v${OLD_VER}\` to \`${NEW_TAG}\` (${RELEASE_URL}).\n\nAll MIT patches under \`examples/t3os/patches/\` applied cleanly with \`--fuzz=0\` and \`tests/test_t3os_recipe.py\` passed."
+                --body-file "${PR_BODY}"
             fi
           else
             ISSUE_TITLE="t3os: upstream ${NEW_TAG} requires patch update"
-            EXISTING_ISSUE="$(gh issue list --state all --search "\"${ISSUE_TITLE}\" in:title" --limit 50 --json number,title -q ".[] | select(.title == \"${ISSUE_TITLE}\") | .number" | head -n 1)"
+            EXISTING_ISSUE="$(gh issue list --state all --search "\"${ISSUE_TITLE}\" in:title" --limit 100 --json number,title,author | \
+              ISSUE_TITLE="${ISSUE_TITLE}" python3 -c 'import json, os, sys; want = os.environ["ISSUE_TITLE"]; bots = {"app/github-actions", "github-actions[bot]", "github-actions"}; print(next((str(i["number"]) for i in json.load(sys.stdin) if i.get("title") == want and (i.get("author") or {}).get("login") in bots), ""))')"
             if [[ -z "${EXISTING_ISSUE}" ]]; then
+              ISSUE_BODY="${RUNNER_TEMP}/issue-body.md"
+              cat > "${ISSUE_BODY}" <<EOF
+          Upstream \`pingdotgg/t3os\` released \`${NEW_TAG}\` (${RELEASE_URL}), but automated patch/test verification failed (\`patch_ok=${PATCH_OK}\`, \`tests_ok=${TESTS_OK}\`).
+
+          Rebase \`examples/t3os/patches/*.patch\` against \`${NEW_TAG}\` and run:
+
+          \`\`\`bash
+          python3 examples/t3os/update_upstream.py --tag ${NEW_TAG} --verify-patches
+          \`\`\`
+          EOF
               gh issue create \
                 --title "${ISSUE_TITLE}" \
-                --body "Upstream \`pingdotgg/t3os\` released \`${NEW_TAG}\` (${RELEASE_URL}), but automated patch/test verification failed (\`patch_ok=${PATCH_OK}\`, \`tests_ok=${TESTS_OK}\`).\n\nRebase \`examples/t3os/patches/*.patch\` against \`${NEW_TAG}\` and run \`python3 examples/t3os/update_upstream.py --tag ${NEW_TAG} --verify-patches\`."
+                --body-file "${ISSUE_BODY}"
             fi
           fi

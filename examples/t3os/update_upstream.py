@@ -220,6 +220,19 @@ def update_versions_env_text(
     return "\n".join(out_lines) + "\n"
 
 
+def _verify_tarball_pax_commit(tarball: pathlib.Path, expected_commit: str) -> None:
+    """Verify GitHub git-archive PAX global comment commit header when present."""
+    with tarfile.open(tarball, "r:gz") as tf:
+        pax_commit = str(tf.pax_headers.get("comment") or "").strip().lower()
+    if pax_commit:
+        if not _COMMIT_RE.match(pax_commit):
+            raise RuntimeError(f"malformed tarball PAX commit header: {pax_commit!r}")
+        if pax_commit != expected_commit.lower():
+            raise RuntimeError(
+                f"tarball PAX commit {pax_commit} does not match resolved tag commit {expected_commit}"
+            )
+
+
 def _safe_extract_tarball(tarball: pathlib.Path, dest: pathlib.Path) -> pathlib.Path:
     dest_resolved = dest.resolve()
     extracted_bytes = 0
@@ -235,12 +248,24 @@ def _safe_extract_tarball(tarball: pathlib.Path, dest: pathlib.Path) -> pathlib.
             if not parts or parts[0].startswith("/") or ".." in parts:
                 raise RuntimeError(f"unsafe tarball member path: {member.name!r}")
             top_dirs.add(parts[0])
-            if member.issym() or member.islnk():
+            if member.issym():
                 target_path = (dest_resolved / pathlib.Path(*parts).parent / member.linkname).resolve()
                 try:
                     target_path.relative_to(dest_resolved)
                 except ValueError as exc:
                     raise RuntimeError(f"unsafe tarball symlink {member.name!r} -> {member.linkname!r}") from exc
+            elif member.islnk():
+                link_name = member.linkname
+                while link_name.startswith("./"):
+                    link_name = link_name[2:]
+                link_parts = pathlib.PurePosixPath(link_name).parts
+                if not link_parts or link_parts[0].startswith("/") or ".." in link_parts:
+                    raise RuntimeError(f"unsafe tarball hardlink {member.name!r} -> {member.linkname!r}")
+                target_path = (dest_resolved / pathlib.Path(*link_parts)).resolve()
+                try:
+                    target_path.relative_to(dest_resolved)
+                except ValueError as exc:
+                    raise RuntimeError(f"unsafe tarball hardlink {member.name!r} -> {member.linkname!r}") from exc
             elif member.isfile():
                 extracted_bytes += member.size
                 if extracted_bytes > _MAX_EXTRACTED_BYTES:
@@ -288,6 +313,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--tag", default="", help="Explicit pingdotgg/t3os tag (e.g. v0.0.9)")
     parser.add_argument("--verify-patches", action="store_true", help="Verify all patches/*.patch apply with --fuzz=0")
     parser.add_argument("--tarball", default="", help="Optional local tarball path (skips download)")
+    parser.add_argument("--expected-commit", default="", help="Fail unless resolved commit equals this 40-char SHA")
+    parser.add_argument("--expected-sha256", default="", help="Fail unless downloaded tarball SHA-256 equals this digest")
     parser.add_argument("--json", action="store_true", help="Emit machine-readable JSON result to stdout")
     parser.add_argument("--github-output", default="", help="Optional $GITHUB_OUTPUT file path")
     parser.add_argument("--repo-root", default="", help="Override repository root path")
@@ -333,6 +360,15 @@ def main(argv: list[str] | None = None) -> int:
                 sha = _http_download_file(tarball_url, tgz)
             if not _SHA256_RE.match(sha):
                 raise RuntimeError(f"invalid SHA-256 computed: {sha!r}")
+            _verify_tarball_pax_commit(tgz, new_commit)
+            if args.expected_commit and new_commit != args.expected_commit.strip().lower():
+                raise RuntimeError(
+                    f"resolved commit {new_commit} does not match expected {args.expected_commit.strip().lower()}"
+                )
+            if args.expected_sha256 and sha != args.expected_sha256.strip().lower():
+                raise RuntimeError(
+                    f"tarball SHA-256 {sha} does not match expected {args.expected_sha256.strip().lower()}"
+                )
             result["new_commit"] = new_commit
             result["tarball_sha256"] = sha
             if args.verify_patches:
