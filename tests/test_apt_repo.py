@@ -8,6 +8,7 @@ import functools
 import gzip
 import hashlib
 import http.server
+import importlib.machinery
 import importlib.util
 import io
 import json
@@ -21,6 +22,7 @@ import tarfile
 import tempfile
 import threading
 import unittest
+from unittest import mock
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 
@@ -899,6 +901,157 @@ class TestAptRepoBuilder(unittest.TestCase):
         finally:
             srv.shutdown()
             srv.server_close()
+
+    def test_device_deb_preserves_bootctrl_none_across_devinfo_upgrade(self) -> None:
+        if not shutil.which("dpkg-deb"):
+            self.skipTest("dpkg-deb required")
+        with tempfile.TemporaryDirectory(prefix="oriole-deb-guard-") as td:
+            base = pathlib.Path(td)
+            out_dir = base / "out"
+            out_dir.mkdir()
+            subprocess.run(
+                [
+                    "bash",
+                    str(REPO_ROOT / "packages/device/build-deb.sh"),
+                    "--device",
+                    "oriole",
+                    "--version",
+                    "0.8.0",
+                    "--skip-runtimes",
+                    str(out_dir),
+                ],
+                cwd=REPO_ROOT,
+                check=True,
+                capture_output=True,
+            )
+            deb = out_dir / "headless-phone-device-oriole_0.8.0_arm64.deb"
+            self.assertTrue(deb.is_file())
+            ctrl = base / "ctrl"
+            data = base / "data"
+            subprocess.run(["dpkg-deb", "-e", str(deb), str(ctrl)], check=True)
+            subprocess.run(["dpkg-deb", "-x", str(deb), str(data)], check=True)
+            packaged_bootctrl = (data / "etc/headless-phone/bootctrl.conf").read_bytes()
+            self.assertIn(b"BOOTCTRL_BACKEND=devinfo\n", packaged_bootctrl)
+
+            # 1. Existing unmodified BOOTCTRL_BACKEND=none must stay none and stage .dpkg-dist
+            root_none = base / "root_none"
+            cfg_none = root_none / "etc/headless-phone/bootctrl.conf"
+            cfg_none.parent.mkdir(parents=True)
+            old_none = b"BOOTCTRL_BACKEND=none\nBOOT_DEVICE=14700000.ufs\nBOOTCTRL_ALLOW_BOOTLOADERS=\n"
+            cfg_none.write_bytes(old_none)
+            env_none = {**os.environ, "HEADLESS_PKG_ROOT": str(root_none)}
+            subprocess.run(["sh", str(ctrl / "preinst"), "upgrade", "0.8.0~git1"], env=env_none, check=True)
+            # Simulate dpkg replacing the unmodified conffile with packaged devinfo bytes
+            cfg_none.write_bytes(packaged_bootctrl)
+            res = subprocess.run(
+                ["sh", str(ctrl / "postinst"), "configure", "0.8.0~git1"],
+                env=env_none,
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(cfg_none.read_bytes(), old_none)
+            self.assertEqual((root_none / "etc/headless-phone/bootctrl.conf.dpkg-dist").read_bytes(), packaged_bootctrl)
+            self.assertFalse((root_none / "var/lib/headless-phone/preserve-bootctrl-none-oriole.conf").exists())
+            self.assertIn("preserved existing BOOTCTRL_BACKEND=none", res.stderr)
+
+            # 2. Fresh install (no prior bootctrl.conf) gets devinfo directly
+            root_fresh = base / "root_fresh"
+            (root_fresh / "etc/headless-phone").mkdir(parents=True)
+            env_fresh = {**os.environ, "HEADLESS_PKG_ROOT": str(root_fresh)}
+            subprocess.run(["sh", str(ctrl / "preinst"), "install"], env=env_fresh, check=True)
+            (root_fresh / "etc/headless-phone/bootctrl.conf").write_bytes(packaged_bootctrl)
+            subprocess.run(["sh", str(ctrl / "postinst"), "configure"], env=env_fresh, check=True)
+            self.assertEqual((root_fresh / "etc/headless-phone/bootctrl.conf").read_bytes(), packaged_bootctrl)
+            self.assertFalse((root_fresh / "etc/headless-phone/bootctrl.conf.dpkg-dist").exists())
+
+            # 3. Abort-upgrade after bootctrl.conf was flipped restores none and cleans sentinel
+            root_abort = base / "root_abort"
+            cfg_abort = root_abort / "etc/headless-phone/bootctrl.conf"
+            cfg_abort.parent.mkdir(parents=True)
+            cfg_abort.write_bytes(old_none)
+            env_abort = {**os.environ, "HEADLESS_PKG_ROOT": str(root_abort)}
+            subprocess.run(["sh", str(ctrl / "preinst"), "upgrade", "0.8.0~git1"], env=env_abort, check=True)
+            sentinel_abort = root_abort / "var/lib/headless-phone/preserve-bootctrl-none-oriole.conf"
+            self.assertTrue(sentinel_abort.is_file())
+            cfg_abort.write_bytes(packaged_bootctrl)
+
+            # 4. While the sentinel is present (e.g. power loss mid-upgrade), mark-boot-ok refuses devinfo writes
+            mbo_path = REPO_ROOT / "rootfs/overlay/usr/local/sbin/mark-boot-ok"
+            mbo_loader = importlib.machinery.SourceFileLoader("mark_boot_ok_sentinel_test", str(mbo_path))
+            mbo_spec = importlib.util.spec_from_loader(mbo_loader.name, mbo_loader)
+            assert mbo_spec is not None
+            mbo = importlib.util.module_from_spec(mbo_spec)
+            mbo_loader.exec_module(mbo)
+            devinfo_cfg = {
+                "BOOTCTRL_BACKEND": "devinfo",
+                "BOOT_DEVICE": "14700000.ufs",
+                "BOOTCTRL_ALLOW_BOOTLOADERS": "slider-17.0-15681480",
+                "BOOTCTRL_ALLOW_ABL_SHA256": "",
+                "BOOTCTRL_ALLOW_XBL_SHA256": "",
+            }
+            none_cfg = {**devinfo_cfg, "BOOTCTRL_BACKEND": "none", "BOOTCTRL_ALLOW_BOOTLOADERS": ""}
+            with (
+                mock.patch.object(mbo, "STATE_DIR", root_abort / "var/lib/headless-phone"),
+                mock.patch.object(mbo, "read_config", return_value=devinfo_cfg),
+                mock.patch.object(mbo, "read_slot_suffix", return_value="_b"),
+                mock.patch.object(mbo, "read_bootloader_version_detailed") as bl_mock,
+            ):
+                self.assertEqual(mbo.main([]), 0)
+                bl_mock.assert_not_called()
+
+            # 5. Concurrent postinst removing the sentinel after restoring none cannot leave mark-boot-ok using stale devinfo
+            with (
+                mock.patch.object(mbo, "STATE_DIR", root_fresh / "var/lib/headless-phone"),
+                mock.patch.object(mbo, "read_config", side_effect=[devinfo_cfg, none_cfg]),
+                mock.patch.object(mbo, "read_slot_suffix", return_value="_b"),
+                mock.patch.object(mbo, "_sync_apt_pins_best_effort"),
+                mock.patch.object(mbo, "read_bootloader_version_detailed") as bl_mock,
+            ):
+                self.assertEqual(mbo.main([]), 0)
+                bl_mock.assert_not_called()
+
+            subprocess.run(["sh", str(ctrl / "postrm"), "abort-upgrade", "0.8.0~git1"], env=env_abort, check=True)
+            self.assertEqual(cfg_abort.read_bytes(), old_none)
+            self.assertFalse(sentinel_abort.exists())
+
+            # 6. Legacy <= v0.6.0 APT migration pre-adoption skips bootctrl.conf none->devinfo transition
+            mig_path = REPO_ROOT / "packages/migrate/headless_apt_migrate.py"
+            mig_loader = importlib.machinery.SourceFileLoader("headless_apt_migrate_bootctrl_test", str(mig_path))
+            mig_spec = importlib.util.spec_from_loader(mig_loader.name, mig_loader)
+            assert mig_spec is not None
+            mig = importlib.util.module_from_spec(mig_spec)
+            mig_loader.exec_module(mig)
+            root_legacy = base / "root_legacy"
+            cfg_legacy = root_legacy / "etc/headless-phone/bootctrl.conf"
+            cfg_legacy.parent.mkdir(parents=True)
+            cfg_legacy.write_bytes(old_none)
+            legacy_state = root_legacy / "var/lib/headless-phone"
+            legacy_state.mkdir(parents=True)
+            (legacy_state / "installed-system-manifest.json").write_text(
+                json.dumps(
+                    {
+                        "files": [
+                            {
+                                "path": "/etc/headless-phone/bootctrl.conf",
+                                "sha256": hashlib.sha256(old_none).hexdigest(),
+                            }
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                mig.phase_preinst(
+                    root_legacy,
+                    mig.DEVICE_CONFFILES,
+                    "device",
+                    incoming_contents={"/etc/headless-phone/bootctrl.conf": packaged_bootctrl},
+                ),
+                0,
+            )
+            self.assertEqual(cfg_legacy.read_bytes(), old_none)
+            self.assertFalse((legacy_state / "pre-apt-conffiles-device.json").exists())
 
 
 if __name__ == "__main__":

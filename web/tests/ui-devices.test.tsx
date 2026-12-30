@@ -258,6 +258,65 @@ describe("UI multi-partition & non-GS101 device rendering", () => {
     expect(document.querySelector("#local-vendorKernelBootImgFile")).toBeNull();
   });
 
+  it("shows devinfo v0.8.0+ boot-success warning on oriole for local, boot-only, and pre-v0.8.0 releases", () => {
+    const oriole = getDeviceProfile("oriole")!;
+    const makeAsset = (id: number, tag: string, name: string, size: number) => ({
+      id,
+      name,
+      size,
+      updatedAt: "2026-12-20T00:00:00Z",
+      proxyUrl: `/api/releases/${tag}/${name}`,
+      githubUrl: `https://github.com/dbech/headless-phone/releases/download/${tag}/${name}`,
+      digest: null,
+    });
+    const makeOrioleRelease = (tag: string) => ({
+      tag,
+      name: tag,
+      targetCommitish: "master",
+      publishedAt: "2026-12-20T00:00:00Z",
+      prerelease: false,
+      htmlUrl: `https://github.com/dbech/headless-phone/releases/tag/${tag}`,
+      checksums: makeAsset(1, tag, "SHA256SUMS.txt", 128),
+      devices: {
+        oriole: {
+          codename: "oriole",
+          bootBundle: makeAsset(2, tag, "headless-phone-boot-oriole.tar.zst", 1024),
+          rootfs: makeAsset(3, tag, "userdata-oriole.simg.zst", 2048),
+          archRootfs: null,
+          licenseDocs: [],
+          sourceArchives: [],
+        },
+      },
+    });
+    const releases = [makeOrioleRelease("v0.8.0"), makeOrioleRelease("v0.7.0")];
+    const renderView = (selection: ReturnType<typeof createInitialImageSelection>) => (
+      <ImageSource
+        device={oriole}
+        onSelectDevice={vi.fn()}
+        showExperimental={false}
+        onShowExperimentalChange={vi.fn()}
+        releases={releases}
+        releasesLoading={false}
+        releasesError={null}
+        onRetryReleases={vi.fn()}
+        selection={selection}
+        onDispatchImage={vi.fn()}
+      />
+    );
+
+    const { rerender } = render(renderView({ ...createInitialImageSelection(), mode: "local" }));
+    expect(screen.getByText(/Local image installs on Google Pixel 6 \(oriole\).*v0\.8\.0\+/i)).toBeTruthy();
+
+    rerender(renderView({ ...createInitialImageSelection(), mode: "release", selectedReleaseTag: "v0.7.0", bootOnly: false }));
+    expect(screen.getByText(/Release v0\.7\.0 predates automatic devinfo boot-success marking/i)).toBeTruthy();
+
+    rerender(renderView({ ...createInitialImageSelection(), mode: "release", selectedReleaseTag: "v0.8.0", bootOnly: true }));
+    expect(screen.getByText(/Boot-only installs on Google Pixel 6 \(oriole\).*v0\.8\.0\+/i)).toBeTruthy();
+
+    rerender(renderView({ ...createInitialImageSelection(), mode: "release", selectedReleaseTag: "v0.8.0", bootOnly: false }));
+    expect(screen.queryByText(/count down slot retries/i)).toBeNull();
+  });
+
   it("enables Frigate preset with foldable lenses on rango, gates non-Pixel SoCs, and hides internal camera lenses when device.cameras is empty", () => {
     const cfg = createDefaultConfig();
     const validation = validateHeadlessConfig(cfg);

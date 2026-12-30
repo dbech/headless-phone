@@ -329,7 +329,7 @@ jobs:
 
           bash packages/system/build-deb.sh --version "${PKG_VER}" --repo-url "${REPO_URL}" "${OUT_DEBS}"
 
-          for dev in raven pdx223 rango flame; do
+          for dev in raven oriole pdx223 rango flame; do
             bash packages/device/build-deb.sh --device "${dev}" --version "${PKG_VER}" "${OUT_DEBS}"
           done
 
@@ -477,7 +477,7 @@ jobs:
           grep -Fq "${BTOP_DEB_VERSION} 900" <<<"${POLICY}"
           grep -Fq "file:${REPO_DIR}" <<<"${POLICY}"
 
-          for pkg in headless-phone-system headless-phone-device-raven headless-phone-device-flame headless-phone-device-pdx223 headless-phone-device-rango; do
+          for pkg in headless-phone-system headless-phone-device-raven headless-phone-device-oriole headless-phone-device-flame headless-phone-device-pdx223 headless-phone-device-rango; do
             P_POL="$(APT_CONFIG="${TEST_APT}/apt.conf" apt-cache policy "${pkg}")"
             echo "${P_POL}"
             grep -Fq "Candidate: ${PKG_VER}" <<<"${P_POL}"

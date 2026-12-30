@@ -1,6 +1,6 @@
 import { useEffect, useRef } from "react";
 import { formatBytes, rootfsForDistro, type ReleaseSummary } from "../api/releases";
-import { supportsAutoBootctrlForSelection } from "../config/schema";
+import { autoBootctrlMinReleaseLabel, supportsAutoBootctrlForSelection } from "../config/schema";
 import { inspectVbmetaImage } from "../fastboot/vbmeta";
 import { DEVICE_CATALOG, DISTRO_LABELS, getEffectiveVerificationStatus, isExperimentalArchInstall, type DeviceProfile, type Distro } from "../types/devices";
 import {
@@ -162,12 +162,12 @@ export function ImageSource({
           {device.verificationStatus === "experimental" || device.bootctrlBackend === "none"
             ? device.statusSummary
             : autoBootctrlSupport === false
-              ? `Release ${release?.tag ?? "selected"} predates automatic gpt-ab boot-success marking on ${device.name} (${device.codename}); reboots will count down slot retries until you upgrade via os-upgrade or enable gpt-ab.`
+              ? `Release ${release?.tag ?? "selected"} predates automatic ${device.bootctrlBackend} boot-success marking on ${device.name} (${device.codename}); reboots will count down slot retries until you ${device.bootctrlBackend === "devinfo" ? "reflash a newer release or align both A/B bootloaders and adopt the verified devinfo bootctrl.conf" : `upgrade or enable ${device.bootctrlBackend}`}.`
               : selection.bootOnly
-                ? `Boot-only installs on ${device.name} (${device.codename}) keep the existing rootfs in place and only mark A/B slot success automatically if that rootfs is v0.7.0+ (older rootfs installs keep BOOTCTRL_BACKEND=none and count down slot retries).`
+                ? `Boot-only installs on ${device.name} (${device.codename}) keep the existing rootfs in place and only mark A/B slot success automatically if that rootfs is ${autoBootctrlMinReleaseLabel(device.codename) ?? "v0.7.0+"} (older rootfs installs keep BOOTCTRL_BACKEND=none and count down slot retries).`
                 : selection.mode === "local"
-                  ? `Local image installs on ${device.name} (${device.codename}) only mark A/B slot success automatically if the rootfs is v0.7.0+ (older rootfs installs keep BOOTCTRL_BACKEND=none and count down slot retries).`
-                  : `Release ${release?.tag ?? "selected"} could not be verified as v0.7.0+ for automatic gpt-ab boot-success marking on ${device.name} (${device.codename}); older rootfs builds keep BOOTCTRL_BACKEND=none and count down slot retries.`}
+                  ? `Local image installs on ${device.name} (${device.codename}) only mark A/B slot success automatically if the rootfs is ${autoBootctrlMinReleaseLabel(device.codename) ?? "v0.7.0+"} (older rootfs installs keep BOOTCTRL_BACKEND=none and count down slot retries).`
+                  : `Release ${release?.tag ?? "selected"} could not be verified as ${autoBootctrlMinReleaseLabel(device.codename) ?? "v0.7.0+"} for automatic ${device.bootctrlBackend} boot-success marking on ${device.name} (${device.codename}); older rootfs builds keep BOOTCTRL_BACKEND=none and count down slot retries.`}
         </p>
       )}
 

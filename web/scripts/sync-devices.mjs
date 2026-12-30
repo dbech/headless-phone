@@ -702,9 +702,9 @@ export const DEVICE_METADATA = {
     cameras: [],
   },
   oriole: {
-    statusLabel: "Experimental (profile ready)",
+    statusLabel: "Verified live",
     statusSummary:
-      "Shares GS101 raviole kernel & Header v4 layout with raven; awaiting live hardware verification. Uses BOOTCTRL_BACKEND=none (slot-retry-count will decrement across reboots until slot-success is marked manually).",
+      "Hardware-verified (Debian 13, by @nonragiono): Wi-Fi 6E, Docker, OLED KMS off, charge-limit, devinfo active-slot mark-boot-ok (slider-17.0-15681480, same-slot updates), Mali-G78 OpenCL (555 GFLOPS), Abrolhos Edge TPU (298 FPS), Exynos MFC/SMFC, 3-lens ISP, AoC audio/sensors, BT/NFC/GNSS/ToF/torch/haptics (20/21 onboard; no UWB or telephoto on Pixel 6 SKU).",
     defaultSlot: "b",
     preferDefaultSlot: false,
     supportsFrigate: true,

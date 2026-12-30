@@ -300,13 +300,28 @@ export function isKnownKismetIncompatibleRef(ref: string): boolean {
   return minor < 4 || (minor === 4 && patch === 0);
 }
 
+const AUTO_BOOTCTRL_MIN_RELEASE: Partial<Record<string, { minor: number; label: string }>> = {
+  pdx223: { minor: 7, label: "v0.7.0+" },
+  oriole: { minor: 8, label: "v0.8.0+" },
+};
+
+/**
+ * Return the minimum release tag label (e.g. `"v0.7.0+"`, `"v0.8.0+"`) that first
+ * shipped automatic A/B boot-success marking for devices that had earlier `none` builds.
+ */
+export function autoBootctrlMinReleaseLabel(codename: string): string | null {
+  return AUTO_BOOTCTRL_MIN_RELEASE[codename]?.label ?? null;
+}
+
 /**
  * Determine whether the selected image/release is known to ship automatic A/B
  * boot-success marking (`mark-boot-ok`) in its rootfs `/etc/headless-phone/bootctrl.conf`:
  *   - Returns `false` if the device disables bootctrl (`BOOTCTRL_BACKEND="none"`) or the
- *     selected release predates the device's bootctrl qualification (e.g. `pdx223` `<= v0.6.0`).
+ *     selected release predates the device's bootctrl qualification (e.g. `pdx223` `<= v0.6.0`,
+ *     `oriole` `< v0.8.0`).
  *   - Returns `null` when rootfs bootctrl support cannot be verified (boot-only installs, which
- *     keep the existing rootfs in place, or local images on devices with older `none` releases).
+ *     keep the existing rootfs in place, local images on devices with older `none` builds, or
+ *     prereleases of the qualification release such as `v0.7.0-rc.1` / `v0.8.0-rc.1`).
  *   - Returns `true` when the selected rootfs is known to ship automatic boot-success marking.
  */
 export function supportsAutoBootctrlForSelection(
@@ -324,7 +339,8 @@ export function supportsAutoBootctrlForSelection(
   if (!bootOnly && distro === "arch" && device.distroVerificationStatus?.arch !== "verified") {
     return false;
   }
-  if (device.codename === "pdx223") {
+  const floor = AUTO_BOOTCTRL_MIN_RELEASE[device.codename];
+  if (floor) {
     if (bootOnly || mode === "local" || !selectedReleaseTag) return null;
     const m =
       /^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-((?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*))*))?(?:\+([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$/.exec(
@@ -336,9 +352,9 @@ export function supportsAutoBootctrlForSelection(
     const patch = Number.parseInt(m[3]!, 10);
     const prerelease = m[4];
     if (major > 0) return true;
-    if (minor > 7) return true;
-    if (minor < 7) return false;
-    return patch > 0 || !prerelease;
+    if (minor > floor.minor) return true;
+    if (minor < floor.minor) return false;
+    return patch > 0 || !prerelease ? true : null;
   }
   return true;
 }

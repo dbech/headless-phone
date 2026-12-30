@@ -85,16 +85,17 @@ class TestVerifyDeviceProfiles(unittest.TestCase):
         self.assertEqual(statuses.get("raven"), "verified")
         self.assertEqual(statuses.get("rango"), "verified")
         self.assertEqual(statuses.get("pdx223"), "verified")
-        self.assertEqual(statuses.get("oriole"), "experimental")
+        self.assertEqual(statuses.get("oriole"), "verified")
+        self.assertEqual(statuses.get("xun"), "experimental")
 
     def test_cli_main_succeeds_and_checks_ci_devices_runtime(self) -> None:
         self.assertEqual(vdp.main(["--repo-root", str(REPO_ROOT)]), 0)
         self.assertEqual(
-            vdp.main(["--repo-root", str(REPO_ROOT), "--check-ci-devices", '["raven","pdx223","rango"]']),
+            vdp.main(["--repo-root", str(REPO_ROOT), "--check-ci-devices", '["raven","oriole","pdx223","rango"]']),
             0,
         )
         self.assertEqual(
-            vdp.main(["--repo-root", str(REPO_ROOT), "--check-ci-devices", '["raven","oriole"]']),
+            vdp.main(["--repo-root", str(REPO_ROOT), "--check-ci-devices", '["raven","xun"]']),
             1,
         )
         self.assertEqual(

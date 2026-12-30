@@ -110,7 +110,7 @@ jobs:
           set -euo pipefail
 
           # Push, PR and release builds are limited to hardware-verified profiles.
-          DEVICES_JSON='["raven","pdx223","rango","flame"]'
+          DEVICES_JSON='["raven","oriole","pdx223","rango","flame"]'
           ARCH_DEVICES_JSON='["raven","flame"]'
           RUN_ARCH_BUILD="false"
           KERNEL_DEVICES_JSON="${DEVICES_JSON}"
@@ -1424,7 +1424,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        device: ${{ fromJson(needs.checks.outputs.rootfs_devices || '["raven","pdx223","rango","flame"]') }}
+        device: ${{ fromJson(needs.checks.outputs.rootfs_devices || '["raven","oriole","pdx223","rango","flame"]') }}
     env:
       DEBIAN_FRONTEND: noninteractive
       DEVICE: ${{ matrix.device }}
@@ -1473,7 +1473,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        device: ${{ fromJson(needs.checks.outputs.rootfs_devices || '["raven","pdx223","rango","flame"]') }}
+        device: ${{ fromJson(needs.checks.outputs.rootfs_devices || '["raven","oriole","pdx223","rango","flame"]') }}
     env:
       DEBIAN_FRONTEND: noninteractive
       DEVICE: ${{ matrix.device }}

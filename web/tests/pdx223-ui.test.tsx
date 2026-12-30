@@ -20,7 +20,7 @@ afterEach(() => {
 });
 
 describe("Sony Xperia 1 IV (pdx223 / XQ-CT72) UI flows", () => {
-  it("lists raven and pdx223 by default, hides oriole until experimental opt-in, and adapts Configure/Connect copy for pdx223", async () => {
+  it("lists verified devices (including oriole and pdx223) by default, hides xun until experimental opt-in, and adapts Configure/Connect copy for pdx223", async () => {
     vi.stubGlobal(
       "fetch",
       vi.fn(async () =>
@@ -39,6 +39,7 @@ describe("Sony Xperia 1 IV (pdx223 / XQ-CT72) UI flows", () => {
     expect(optionTexts()).toEqual([
       "Google Pixel 6 Pro (raven)",
       "Google Pixel 4 (flame)",
+      "Google Pixel 6 (oriole)",
       "Sony Xperia 1 IV (pdx223)",
       "Google Pixel 10 Pro Fold (rango)",
     ]);
@@ -55,15 +56,16 @@ describe("Sony Xperia 1 IV (pdx223 / XQ-CT72) UI flows", () => {
     expect(optionTexts()).toEqual([
       "Google Pixel 6 Pro (raven)",
       "Google Pixel 4 (flame)",
+      "Google Pixel 6 (oriole)",
       "Sony Xperia 1 IV (pdx223)",
       "Google Pixel 10 Pro Fold (rango)",
-      "Google Pixel 6 (oriole) — experimental",
       "Xiaomi Redmi Pad SE (xun) — experimental",
     ]);
     fireEvent.click(expCheckbox);
     expect(optionTexts()).toEqual([
       "Google Pixel 6 Pro (raven)",
       "Google Pixel 4 (flame)",
+      "Google Pixel 6 (oriole)",
       "Sony Xperia 1 IV (pdx223)",
       "Google Pixel 10 Pro Fold (rango)",
     ]);

@@ -25,7 +25,7 @@ DEBIAN_ROOTFS_ACTION_TEXT = DEBIAN_ROOTFS_ACTION_PATH.read_text(encoding="utf-8"
 ARCH_ROOTFS_ACTION_TEXT = ARCH_ROOTFS_ACTION_PATH.read_text(encoding="utf-8")
 DEBIAN_ROOTFS_ACTION = yaml.safe_load(DEBIAN_ROOTFS_ACTION_TEXT)
 ARCH_ROOTFS_ACTION = yaml.safe_load(ARCH_ROOTFS_ACTION_TEXT)
-VERIFIED = ["raven", "pdx223", "rango", "flame"]
+VERIFIED = ["raven", "oriole", "pdx223", "rango", "flame"]
 PR_REP = ["raven", "pdx223", "flame"]
 
 
@@ -101,8 +101,6 @@ class TestCiPlanScoping(unittest.TestCase):
 
     def test_experimental_device_files_trigger_zero_verified_builds(self) -> None:
         p = self._plan([
-            "devices/oriole/device.env",
-            "devices/oriole/modules.boot",
             "devices/xun/device.env",
             "devices/xun/patches/0001-xun.patch",
         ])
@@ -115,6 +113,10 @@ class TestCiPlanScoping(unittest.TestCase):
         flame = self._plan(["devices/flame/patches/0001-dts.patch"])
         self.assertEqual(flame["kernel_devices"], ["flame"])
         self.assertEqual(flame["rootfs_devices"], ["flame"])
+
+        oriole_env = self._plan(["devices/oriole/device.env"])
+        self.assertEqual(oriole_env["kernel_devices"], ["oriole"])
+        self.assertEqual(oriole_env["rootfs_devices"], ["oriole"])
 
         raven_overlay = self._plan(["devices/raven/overlay/etc/modprobe.d/test.conf"])
         self.assertEqual(raven_overlay["kernel_devices"], [])
@@ -134,12 +136,12 @@ class TestCiPlanScoping(unittest.TestCase):
         self.assertEqual(p_manifest["rootfs_devices"], ["rango"])
 
         p_61 = self._plan(["kernel/patches/0001-allow-standard-linux-inet-sockets.patch"])
-        self.assertEqual(p_61["kernel_devices"], ["raven"])
-        self.assertEqual(p_61["rootfs_devices"], ["raven"])
+        self.assertEqual(p_61["kernel_devices"], ["raven", "oriole"])
+        self.assertEqual(p_61["rootfs_devices"], ["raven", "oriole"])
 
         p_61_backslash = self._plan([r"kernel/patches/example\name.patch"])
-        self.assertEqual(p_61_backslash["kernel_devices"], ["raven"])
-        self.assertEqual(p_61_backslash["rootfs_devices"], ["raven"])
+        self.assertEqual(p_61_backslash["kernel_devices"], ["raven", "oriole"])
+        self.assertEqual(p_61_backslash["rootfs_devices"], ["raven", "oriole"])
 
         for mainline_file in ("kernel/merge_fragment.py", "kernel/mainline-trim.fragment"):
             with self.subTest(path=mainline_file):
@@ -148,8 +150,8 @@ class TestCiPlanScoping(unittest.TestCase):
                 self.assertEqual(p_ml["rootfs_devices"], ["pdx223", "flame"])
 
         p_apply = self._plan(["kernel/apply_patches.py"])
-        self.assertEqual(p_apply["kernel_devices"], ["raven", "rango"])
-        self.assertEqual(p_apply["rootfs_devices"], ["raven", "rango"])
+        self.assertEqual(p_apply["kernel_devices"], ["raven", "oriole", "rango"])
+        self.assertEqual(p_apply["rootfs_devices"], ["raven", "oriole", "rango"])
 
         p_avb = self._plan(["tools/avb_footer.py"])
         self.assertEqual(p_avb["kernel_devices"], ["pdx223", "flame"])
@@ -166,7 +168,7 @@ class TestCiPlanScoping(unittest.TestCase):
             with self.subTest(subsys=subsys):
                 p = self._plan([f"tools/{subsys}/worker.c"])
                 self.assertEqual(p["kernel_devices"], [])
-                self.assertEqual(p["rootfs_devices"], ["raven", "rango"])
+                self.assertEqual(p["rootfs_devices"], ["raven", "oriole", "rango"])
 
         for path in ("packages/btop/src/btop_pixel.hpp", "apt/build_repo.py"):
             with self.subTest(path=path):
@@ -195,8 +197,8 @@ class TestCiPlanScoping(unittest.TestCase):
             ["kernel/VERSIONS.env"],
             versions_diff='-GRAPHENEOS_KERNEL_6_1_COMMIT="aaa"\n+GRAPHENEOS_KERNEL_6_1_COMMIT="bbb"\n',
         )
-        self.assertEqual(k61_bump["kernel_devices"], ["raven"])
-        self.assertEqual(k61_bump["rootfs_devices"], ["raven"])
+        self.assertEqual(k61_bump["kernel_devices"], ["raven", "oriole"])
+        self.assertEqual(k61_bump["rootfs_devices"], ["raven", "oriole"])
 
         k618_bump = self._plan(
             ["kernel/VERSIONS.env"],

@@ -1,10 +1,10 @@
 # headless-phone: Architecture
 
-Status: rev 7, 2026-12-26 (verified Arch Linux ARM end-to-end on Pixel 6 Pro `raven` and Pixel 4 `flame` alongside live hardware verification on Pixel 6 Pro `raven` / Linux 6.1, Pixel 10 Pro Fold `rango` / Tensor G5 `lga` / Linux 6.18.66 LTS, Sony Xperia 1 IV `pdx223` / SM8450 / mainline Linux 7.3.8, and Google Pixel 4 `flame` / SM8150 / mainline Linux 7.3.8). Research-backed and hardware-verified against GrapheneOS 6.1 (`17-qpr2`), GrapheneOS 6.18 (`17-qpr2-muzel`), mainline Linux `v7.3.8`, and standard USB-C Ethernet adapters/PD docks; see [plan.md](plan.md) for per-milestone verification results.
+Status: rev 8, 2026-12-29 (verified Arch Linux ARM end-to-end on Pixel 6 Pro `raven` and Pixel 4 `flame` alongside live hardware verification on Pixel 6 Pro `raven` / Linux 6.1, Pixel 6 `oriole` / Linux 6.1, Pixel 10 Pro Fold `rango` / Tensor G5 `lga` / Linux 6.18.66 LTS, Sony Xperia 1 IV `pdx223` / SM8450 / mainline Linux 7.3.8, and Google Pixel 4 `flame` / SM8150 / mainline Linux 7.3.8). Research-backed and hardware-verified against GrapheneOS 6.1 (`17-qpr2`), GrapheneOS 6.18 (`17-qpr2-muzel`), mainline Linux `v7.3.8`, and standard USB-C Ethernet adapters/PD docks; see [plan.md](plan.md) for per-milestone verification results.
 
 ## Goal
 
-Turn headless / broken-screen phones into Raspberry Pi-like Linux servers — spanning **Google Tensor Pixels** (`raven`, `rango`) and **mainline Linux Qualcomm phones** (**Google Pixel 4 `flame` / `sm8150`** and **Sony Xperia 1 IV `pdx223` / `sm8450`**):
+Turn headless / broken-screen phones into Raspberry Pi-like Linux servers — spanning **Google Tensor Pixels** (`raven`, `oriole`, `rango`) and **mainline Linux Qualcomm phones** (**Google Pixel 4 `flame` / `sm8150`** and **Sony Xperia 1 IV `pdx223` / `sm8450`**):
 
 - **No desktop environment by default, no Android user space** (for core operation)
 - **Device-agnostic arm64 rootfs, Debian 13 by default** (`systemd`, `bash`, OpenSSH, `systemd-networkd`, `systemd-timesyncd`, mDNS) paired with small per-device profiles (`devices/<codename>/`), with Arch Linux ARM as an option on the same boot images
