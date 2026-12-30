@@ -1,0 +1,153 @@
+SPDX-License-Identifier: MIT
+From: headless-phone contributors
+Subject: [PATCH 2/4] desktop, browser, panel, and t3os CLI: support arm64 and non-DMI Linux boards
+
+- google-chrome wrapper: fall back cleanly to chromium / chromium-browser when
+  google-chrome-stable is not installed (e.g. Arch Linux ARM).
+- t3os CLI: fall back to /proc/device-tree/model when DMI is absent and
+  os.uname().machine when /proc/cpuinfo lacks 'model name' (arm64).
+- panel: support both ImageMagick 7 (magick) and ImageMagick 6 (convert), and
+  fall back cleanly if wallpaper rendering fails so tint2 still starts.
+- t3os-display.service & t3os-space: respect T3OS_NO_GPU=1 / /etc/t3os/no-gpu-render
+  and fall back to software rendering if a DRM render node fails to start Xvnc.
+
+diff --git a/stick/root/etc/systemd/user/t3os-display.service b/stick/root/etc/systemd/user/t3os-display.service
+index fdccb46..e2574bd 100644
+--- a/stick/root/etc/systemd/user/t3os-display.service
++++ b/stick/root/etc/systemd/user/t3os-display.service
+@@ -9,8 +9,11 @@ Description=Agent screen (Xvnc :99)
+ [Service]
+ # At boot the GPU driver can still be loading, so wait up to 30 s for its
+ # render node (one mini PC started in software rendering without this).
+-ExecStart=/bin/sh -c 'for i in $(seq 60); do ls /dev/dri/renderD* >/dev/null 2>&1 && break; sleep 0.5; done; \
+-  gpu=$(ls /dev/dri/renderD* 2>/dev/null | head -n 1); \
++ExecStart=/bin/sh -c 'gpu=""; \
++  if [ "${T3OS_NO_GPU:-0}" != 1 ] && [ ! -e /etc/t3os/no-gpu-render ]; then \
++    for i in $(seq 20); do ls /dev/dri/renderD* >/dev/null 2>&1 && break; sleep 0.5; done; \
++    gpu=$(ls /dev/dri/renderD* 2>/dev/null | head -n 1); \
++  fi; \
+   exec /usr/bin/Xvnc :99 -geometry 1440x900 -depth 24 -localhost -rfbport 5999 \
+   -SecurityTypes VncAuth -PasswordFile %h/.config/t3os/vncpasswd -AlwaysShared -desktop %H \
+   $${gpu:+-rendernode $$gpu}'
+diff --git a/stick/root/usr/local/bin/google-chrome b/stick/root/usr/local/bin/google-chrome
+index 97662bc..5195566 100755
+--- a/stick/root/usr/local/bin/google-chrome
++++ b/stick/root/usr/local/bin/google-chrome
+@@ -19,4 +19,10 @@ case "$screen $*" in
+       set -- "--user-data-dir=$space/chrome" --no-first-run --no-default-browser-check --password-store=basic "$@"
+     fi ;;
+ esac
+-exec /usr/bin/google-chrome-stable "$@"
++for browser in /usr/bin/google-chrome-stable /usr/bin/chromium /usr/bin/chromium-browser; do
++  if [ -x "$browser" ]; then
++    exec "$browser" "$@"
++  fi
++done
++echo "google-chrome: no Chrome or Chromium binary found in /usr/bin" >&2
++exit 127
+diff --git a/stick/root/usr/local/bin/t3os b/stick/root/usr/local/bin/t3os
+index aa3b2da..c5d64fc 100755
+--- a/stick/root/usr/local/bin/t3os
++++ b/stick/root/usr/local/bin/t3os
+@@ -223,7 +223,12 @@ def hardware() -> str:
+     dmi = "/sys/class/dmi/id/"
+     vendor, model = first_line(dmi + "sys_vendor"), first_line(dmi + "product_name")
+     name = model if model.lower().startswith(vendor.lower()) else f"{vendor} {model}"
+-    return re.sub(r"^[^A-Za-z0-9]+|[^A-Za-z0-9 ._()+,-]", "", name).strip()[:80] or "unknown"
++    cleaned = re.sub(r"^[^A-Za-z0-9]+|[^A-Za-z0-9 ._()+,-]", "", name).strip()[:80]
++    if cleaned:
++        return cleaned
++    dt_model = first_line("/proc/device-tree/model").replace("\x00", "")
++    cleaned = re.sub(r"^[^A-Za-z0-9]+|[^A-Za-z0-9 ._()+,-]", "", dt_model).strip()[:80]
++    return cleaned or "unknown"
+ 
+ 
+ def test_note() -> str:
+@@ -273,7 +278,7 @@ def info(_: argparse.Namespace) -> None:
+         print("Waits since the last update: " + "; ".join(map(str, pending)))
+     if broken:
+         print(f"{broken} lines in {HISTORY} are not readable and were skipped.")
+-    cpu = first_line("/proc/cpuinfo", r"^model name\s*:(.*)$")
++    cpu = first_line("/proc/cpuinfo", r"^model name\s*:(.*)$") or os.uname().machine
+     memory = int(first_line("/proc/meminfo", r"^MemTotal:\s*(\d+)") or 0) / 1e6
+     print(f"PC: {hardware()}, {cpu}, {os.cpu_count()} threads, {memory:.0f} GB RAM, Linux {os.uname().release}")
+     drafts = [d for d in read_drafts() if not d.get("sent")]
+diff --git a/stick/root/usr/local/bin/t3os-space b/stick/root/usr/local/bin/t3os-space
+index dd73356..b19d053 100755
+--- a/stick/root/usr/local/bin/t3os-space
++++ b/stick/root/usr/local/bin/t3os-space
+@@ -322,17 +322,23 @@ class Spaces:
+         """Starts the X server and the desktop of screen n, and shares it."""
+         # google-chrome looks for this folder and puts the profile of the screen in it.
+         os.makedirs(f"{HOME}/.cache/t3os/spaces/{n}", mode=0o700)
+-        gpu = sorted(glob.glob("/dev/dri/renderD*"))[:1]
+-        in_space(n, "Xvnc", display(n), "-geometry", "1440x900", "-depth", "24", "-localhost",
+-                 "-rfbport", str(port(n)), "-SecurityTypes", "VncAuth",
+-                 "-PasswordFile", f"{HOME}/.config/t3os/vncpasswd", "-AlwaysShared",
+-                 "-AcceptSetDesktopSize=0",  # a viewer must not change the size under the agent
+-                 "-desktop", f"{os.uname().nodename} space {n}",
+-                 *(["-rendernode", gpu[0]] if gpu else []))
+-        for _ in range(100):
++        use_gpu = os.environ.get("T3OS_NO_GPU") != "1" and not os.path.exists("/etc/t3os/no-gpu-render")
++        gpu = sorted(glob.glob("/dev/dri/renderD*"))[:1] if use_gpu else []
++        xvnc_base = ["Xvnc", display(n), "-geometry", "1440x900", "-depth", "24", "-localhost",
++                     "-rfbport", str(port(n)), "-SecurityTypes", "VncAuth",
++                     "-PasswordFile", f"{HOME}/.config/t3os/vncpasswd", "-AlwaysShared",
++                     "-AcceptSetDesktopSize=0",  # a viewer must not change the size under the agent
++                     "-desktop", f"{os.uname().nodename} space {n}"]
++        for extra in ([["-rendernode", gpu[0]], []] if gpu else [[]]):
++            in_space(n, *xvnc_base, *extra)
++            for _ in range(40 if extra else 100):
++                if os.path.exists(x_socket(n)):
++                    break
++                time.sleep(0.1)
+             if os.path.exists(x_socket(n)):
+                 break
+-            time.sleep(0.1)
++        if not os.path.exists(x_socket(n)):
++            raise RuntimeError(f"Xvnc did not create {x_socket(n)}")
+         threading.Thread(target=keep_awake, args=(port(n),), daemon=True).start()
+         in_space(n, "openbox", "--config-file", "/etc/xdg/t3os/openbox-rc.xml")
+         in_space(n, "/usr/local/lib/t3os/panel", "agent")
+diff --git a/stick/root/usr/local/lib/t3os/panel b/stick/root/usr/local/lib/t3os/panel
+index 6cd7639..1c4b80b 100755
+--- a/stick/root/usr/local/lib/t3os/panel
++++ b/stick/root/usr/local/lib/t3os/panel
+@@ -8,6 +8,7 @@ conf=$HOME/.config/t3os
+ cache=$HOME/.cache/t3os
+ art=/usr/local/share/t3os
+ mkdir -p "$cache"
++im_cmd=$(command -v magick || command -v convert || true)
+ xrdb -nocpp -merge /etc/xdg/t3os/Xresources
+ 
+ if [ -s "$conf/wallpaper.png" ]; then
+@@ -16,23 +17,24 @@ if [ -s "$conf/wallpaper.png" ]; then
+   # each time, and every agent session starts a screen. The copy gets the date of the
+   # picture, because a picture that `mv` or `cp -p` puts here can be older than the copy.
+   # shellcheck disable=SC3013 # /bin/sh on Ubuntu is dash, and dash has -nt
+-  if [ ! -e "$image" ] || [ "$image" -nt "$conf/wallpaper.png" ] || [ "$conf/wallpaper.png" -nt "$image" ]; then
++  if [ -n "$im_cmd" ] && { [ ! -e "$image" ] || [ "$image" -nt "$conf/wallpaper.png" ] || [ "$conf/wallpaper.png" -nt "$image" ]; }; then
+     # The date is read first: a picture that changes during the work has another date.
+     touch -r "$conf/wallpaper.png" "$image.$$.date" &&
+-      magick "$conf/wallpaper.png" -resize "$size^" -gravity center -extent "$size" -depth 8 "png:$image.$$" &&
++      "$im_cmd" "$conf/wallpaper.png" -resize "$size^" -gravity center -extent "$size" -depth 8 "png:$image.$$" &&
+       touch -r "$image.$$.date" "$image.$$" && mv -f "$image.$$" "$image"
+     rm -f "$image.$$.date"
+   fi
+-elif [ "$1" = main ]; then
++  [ -s "$image" ] || image=$conf/wallpaper.png
++elif [ "$1" = main ] && [ -n "$im_cmd" ] && [ -s "$art/desktop.png" ]; then
+   # The version and the name of this PC, in the color that stick/desktop.sh got.
+   image=$cache/main.png
+   color=$(cat "$conf/color" 2>/dev/null)
+   release=$(/usr/local/lib/t3os/release 2>/dev/null)
+-  magick "$art/desktop.png" -gravity north -font "$art/../fonts/t3os/IBMPlexSansCondensed-Medium.ttf" \
++  "$im_cmd" "$art/desktop.png" -gravity north -font "$art/../fonts/t3os/IBMPlexSansCondensed-Medium.ttf" \
+     -undercolor '#26242b' -pointsize 24 -fill white -annotate +0+492 "$release" \
+     -fill "${color:-white}" -annotate +0+534 "$(uname -n)" "png:$image.$$" && mv -f "$image.$$" "$image"
+ else
+   image=$art/desktop.png
+ fi
+-feh --no-fehbg --bg-fill "$image"
++[ -s "$image" ] && feh --no-fehbg --bg-fill "$image" || true
+ exec tint2 -c /etc/xdg/t3os/tint2rc

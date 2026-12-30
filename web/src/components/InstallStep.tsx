@@ -923,6 +923,12 @@ function Completion({ device, releases, imageSelection, config, outcome, onReset
               KDE Plasma installs in the background. Follow progress with <code>journalctl -fu kde-desktop-bootstrap.service</code>.
             </li>
           )}
+          {config.t3os.enabled && seeded && (
+            <li>
+              t3os Agent Host (unofficial arm64 port) installs in the background after SSH is up:{" "}
+              <code>tail -f /var/log/t3os-bootstrap.log</code> (or <code>journalctl -fu t3os-bootstrap.service</code>).
+            </li>
+          )}
           {config.customize && distroSupportsWorkload(imageSelection.selectedDistro, "kismet") && config.kismet.enabled && seeded && (
             <li>
               Kismet installs in the background after SSH is up: <code>tail -f /var/log/kismet-bootstrap.log</code>.{" "}

@@ -52,6 +52,21 @@ export interface KismetPresetConfig {
   manualPin?: boolean;
 }
 
+export interface T3osPresetConfig {
+  enabled: boolean;
+  /** Install isolated Xvnc/Openbox virtual agent screens + Chrome/Chromium + desktop MCP server. */
+  includeDesktop: boolean;
+  /** Enable the t3os nftables firewall (preserving LAN, tailnet, SSH, and USB gadget usb0). */
+  enableFirewall: boolean;
+  /** Install Tailscale and configure the operator user for `tailscale serve`. */
+  installTailscale: boolean;
+  /** Pinned GitHub release tag or 40-char commit SHA + SHA-256 of its source archive. */
+  pinnedRef: string;
+  pinnedArchiveSha256: string;
+  /** True once the user edits the tag/SHA fields manually (disables automatic release-tag tracking). */
+  manualPin?: boolean;
+}
+
 export interface HeadlessConfig {
   /** If false, flashes stock userdata with zero ext4 edits (wired DHCP + default factory account / headless). */
   customize: boolean;
@@ -88,6 +103,7 @@ export interface HeadlessConfig {
 
   frigate: FrigatePresetConfig;
   kismet: KismetPresetConfig;
+  t3os: T3osPresetConfig;
   kdeDesktop: {
     enabled: boolean;
     autologin: boolean;
@@ -151,6 +167,14 @@ export function createDefaultConfig(): HeadlessConfig {
       webAccess: "loopback",
       wifiScan: true,
       enableBluetooth: true,
+      pinnedRef: "",
+      pinnedArchiveSha256: "",
+    },
+    t3os: {
+      enabled: false,
+      includeDesktop: true,
+      enableFirewall: true,
+      installTailscale: true,
       pinnedRef: "",
       pinnedArchiveSha256: "",
     },
@@ -429,7 +453,7 @@ export function validateHeadlessConfig(
   const { validKeys, errors: sshKeyErrors } = parseSshKeysBlock(cfg.sshKeysText);
   const parsedDns: string[] = [];
 
-  if (!cfg.customize && !cfg.kdeDesktop.enabled) {
+  if (!cfg.customize && !cfg.kdeDesktop.enabled && !cfg.t3os.enabled) {
     return { valid: true, errors: [], warnings: [], parsedSshKeys: [], parsedDns: [] };
   }
 
@@ -760,6 +784,15 @@ export function validateHeadlessConfig(
       warnings.push(
         "Kismet LAN access serves its Web UI and login over plaintext HTTP on port 2501; only enable this on trusted networks, or use Localhost only with an SSH tunnel."
       );
+    }
+  }
+
+  if (cfg.t3os.enabled) {
+    if (!PINNED_REF_RE.test(cfg.t3os.pinnedRef.trim())) {
+      errors.push("t3os recipe bootstrap requires a pinned release tag or 40-char commit SHA.");
+    }
+    if (!SHA256_HEX_RE.test(cfg.t3os.pinnedArchiveSha256.trim())) {
+      errors.push("t3os recipe bootstrap requires a verified SHA-256 digest for the pinned repository archive.");
     }
   }
 

@@ -133,6 +133,9 @@ export function getNodeYamlUnsupportedSettings(
   if (cfg.kdeDesktop.enabled) {
     gaps.push("KDE Plasma desktop bootstrap (use the exported user-data directly or run examples/kde-desktop/setup.sh after boot)");
   }
+  if (cfg.t3os.enabled) {
+    gaps.push("Unofficial t3os Agent Host recipe bootstrap (use the exported user-data directly or run examples/t3os/setup.sh after boot)");
+  }
   if (cfg.kismet.enabled) {
     const dev = options?.device;
     if (dev && dev.supportsKismet === false) {

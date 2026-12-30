@@ -76,8 +76,9 @@ export default defineConfig({
           ],
         },
         {
-          label: 'Recipes & Workloads',
+          label: 'Recipes',
           items: [
+            { label: 't3os Agent Host (Unofficial arm64)', slug: 'recipes/t3os-agent-host' },
             { label: 'All-in-One Frigate AI NVR', slug: 'recipes/frigate-nvr' },
             { label: 'Kismet RF Observer & WIDS', slug: 'recipes/kismet-wids' },
             { label: 'KDE Plasma Desktop (Arch)', slug: 'recipes/kde-desktop' },

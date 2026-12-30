@@ -1,0 +1,40 @@
+SPDX-License-Identifier: MIT
+From: headless-phone contributors
+Subject: [PATCH 3/4] net-watchdog: support NetworkManager when netplan is absent
+
+Fall back to NetworkManager (nmcli / systemctl) on distributions without
+netplan (such as Arch Linux ARM), and guard against missing tailscale binary.
+
+--- a/stick/root/usr/local/sbin/net-watchdog
++++ b/stick/root/usr/local/sbin/net-watchdog
+@@ -4,13 +4,21 @@
+ # Try HTTPS when the network filters ping. Never reboot on a network outage.
+ count_file=/run/net-watchdog.count
+ restart_tailscale() { ! systemctl -q is-enabled tailscaled || systemctl restart tailscaled; }
++recover_network() {
++  if command -v netplan >/dev/null 2>&1 && ls /etc/netplan/*.yaml >/dev/null 2>&1; then
++    netplan apply
++  elif command -v nmcli >/dev/null 2>&1 && systemctl -q is-enabled NetworkManager; then
++    systemctl try-restart NetworkManager
++  fi
++}
+ gw=$(ip route show default | awk '{print $3; exit}')
+ if { [ -n "$gw" ] && ping -c1 -W3 "$gw" >/dev/null 2>&1; } ||
+    ping -c1 -W3 1.1.1.1 >/dev/null 2>&1 ||
+    curl -s --max-time 8 -o /dev/null https://pkgs.tailscale.com; then
+   echo 0 >"$count_file"
+   # NeedsLogin is a box built without a Tailscale key. NeedsMachineAuth waits for an
+   # admin of the tailnet, and Stopped is `tailscale down`. A restart helps none of them.
++  command -v tailscale >/dev/null 2>&1 || exit 0
+   tailscale status --json 2>/dev/null | grep -Eq '"BackendState": "(Running|NeedsLogin|NeedsMachineAuth|Stopped)"' ||
+     restart_tailscale
+   exit 0
+@@ -20,6 +28,6 @@ echo "$n" >"$count_file"
+ logger -t net-watchdog "network check failed ($n)"
+ # Repeat the repairs during a long outage.
+ case $((n % 8)) in
+-  2 | 6) netplan apply ;;
+-  4) netplan apply && restart_tailscale ;;
++  2 | 6) recover_network ;;
++  4) recover_network && restart_tailscale ;;
+ esac

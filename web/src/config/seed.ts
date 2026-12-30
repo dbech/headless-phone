@@ -743,6 +743,53 @@ function buildKdeDesktopBootstrap(preset: HeadlessConfig["kdeDesktop"], user: st
   ];
 }
 
+function buildT3osBootstrap(preset: HeadlessConfig["t3os"], user: string) {
+  const name = "t3os-bootstrap";
+  const stamp = `/var/lib/headless-phone/${name}-done`;
+  const flags = [`--user`, user];
+  if (!preset.includeDesktop) flags.push("--skip-desktop");
+  if (!preset.enableFirewall) flags.push("--skip-firewall");
+  if (!preset.installTailscale) flags.push("--skip-tailscale");
+  const script = [
+    "#!/bin/bash",
+    "set -euo pipefail",
+    `STAMP="${stamp}"`,
+    '[[ ! -e "$STAMP" ]] || exit 0',
+    'TMP_DIR="$(mktemp -d)"',
+    "trap 'rm -rf -- \"$TMP_DIR\"' EXIT",
+    `ARCHIVE_URL="https://github.com/dbech/headless-phone/archive/${preset.pinnedRef.trim()}.tar.gz"`,
+    `EXPECTED_SHA256="${preset.pinnedArchiveSha256.trim().toLowerCase()}"`,
+    'curl -fsSL --retry 3 --connect-timeout 10 --max-time 120 "$ARCHIVE_URL" -o "$TMP_DIR/repo.tar.gz"',
+    'echo "$EXPECTED_SHA256  $TMP_DIR/repo.tar.gz" | sha256sum -c -',
+    'tar -xzf "$TMP_DIR/repo.tar.gz" -C "$TMP_DIR" --strip-components=1',
+    `if [[ ! -f "\${TMP_DIR}/examples/t3os/setup.sh" ]]; then`,
+    `  echo "[t3os-bootstrap] ERROR: pinned archive '${preset.pinnedRef.trim()}' does not contain examples/t3os/setup.sh" >&2`,
+    "  exit 1",
+    "fi",
+    `bash "\${TMP_DIR}/examples/t3os/setup.sh" ${flags.join(" ")} 2>&1 | tee /var/log/t3os-bootstrap.log`,
+    "install -d -m 0755 /var/lib/headless-phone",
+    'touch "$STAMP"',
+  ];
+  const unit = ["[Unit]", "Description=Install unofficial t3os agent-host recipe", `ConditionPathExists=!${stamp}`];
+  const service = [
+    ...unit,
+    "Wants=network-online.target",
+    "After=network-online.target ssh.service sshd.service",
+    "",
+    "[Service]",
+    "Type=oneshot",
+    `ExecStart=/usr/local/sbin/${name}`,
+  ];
+  const timer = [...unit, "", "[Timer]", "OnBootSec=15s", `Unit=${name}.service`, "", "[Install]", "WantedBy=timers.target"];
+  const file = (path: string, lines: string[], permissions = "0644") =>
+    ({ path, owner: "root:root", permissions, content: lines.join("\n") + "\n" });
+  return [
+    file(`/usr/local/sbin/${name}`, script, "0755"),
+    file(`/etc/systemd/system/${name}.service`, service),
+    file(`/etc/systemd/system/${name}.timer`, timer),
+  ];
+}
+
 export function buildNoCloudSeed(
   cfg: HeadlessConfig,
   options?: {
@@ -948,6 +995,7 @@ export function buildNoCloudSeed(
   }
 
   if (cfg.kdeDesktop.enabled) writeFiles.push(...buildKdeDesktopBootstrap(cfg.kdeDesktop, username));
+  if (cfg.t3os.enabled) writeFiles.push(...buildT3osBootstrap(cfg.t3os, username));
 
   if (writeFiles.length > 0) {
     ud.push("write_files:");
@@ -987,6 +1035,7 @@ export function buildNoCloudSeed(
   if (cfg.frigate.enabled) enabledTimers.push("frigate-bootstrap.timer");
   if (cfg.kismet.enabled) enabledTimers.push("kismet-bootstrap.timer");
   if (cfg.kdeDesktop.enabled) enabledTimers.push("kde-desktop-bootstrap.timer");
+  if (cfg.t3os.enabled) enabledTimers.push("t3os-bootstrap.timer");
   if (enabledTimers.length > 0) {
     runcmd.push(`systemctl daemon-reload && systemctl enable --now --no-block ${enabledTimers.join(" ")}`);
   }

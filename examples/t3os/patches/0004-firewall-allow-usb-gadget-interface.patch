@@ -1,0 +1,18 @@
+SPDX-License-Identifier: MIT
+From: headless-phone contributors
+Subject: [PATCH 4/4] firewall.nft: allow USB gadget recovery interface (usb0)
+
+Ensure USB-C gadget networking (usb0) stays reachable for recovery SSH on
+headless single-board / smartphone hardware even on link-local addresses.
+
+--- a/stick/root/etc/t3os/firewall.nft
++++ b/stick/root/etc/t3os/firewall.nft
+@@ -18,7 +18,7 @@ table inet t3os {
+ 
+   chain guard {
+     ct state established,related accept
+-    iifname { "lo", "tailscale0" } accept
++    iifname { "lo", "tailscale0", "usb0" } accept
+     ip saddr @private4 accept
+     ip6 saddr @private6 accept
+     # Link-local addresses, only for DHCPv6 and mDNS. A rented server has strangers as neighbours.

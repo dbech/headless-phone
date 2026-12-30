@@ -1373,4 +1373,42 @@ describe("cloud-init NoCloud seed generation (tools/mkconfig.py parity + extensi
 
     expect(run.status, `bash harness failed:\nstdout:\n${run.stdout}\nstderr:\n${run.stderr}`).toBe(0);
   });
+
+  it("validates and emits t3os-bootstrap seed on both Debian and Arch", () => {
+    const pinSha = "a".repeat(64);
+    for (const distro of ["debian", "arch"] as const) {
+      const bad = createDefaultConfig();
+      bad.customize = true;
+      bad.t3os.enabled = true;
+      const badRes = validateHeadlessConfig(bad, { distro });
+      expect(badRes.valid).toBe(false);
+      expect(badRes.errors.some((e) => e.includes("t3os recipe bootstrap"))).toBe(true);
+
+      const cfg = createDefaultConfig();
+      cfg.customize = true;
+      cfg.username = "ops";
+      cfg.password = "hunter2pw";
+      cfg.t3os = {
+        enabled: true,
+        includeDesktop: distro === "debian",
+        enableFirewall: true,
+        installTailscale: distro === "arch",
+        pinnedRef: "v0.9.0",
+        pinnedArchiveSha256: pinSha,
+      };
+      const seed = buildNoCloudSeed(cfg, { distro, selectedReleaseTag: "v0.9.0" });
+      expect(seed["user-data"]).toContain("/usr/local/sbin/t3os-bootstrap");
+      expect(seed["user-data"]).toContain("/etc/systemd/system/t3os-bootstrap.timer");
+      expect(seed["user-data"]).toContain("t3os-bootstrap.timer");
+      expect(seed["user-data"]).toContain("examples/t3os/setup.sh");
+      expect(seed["user-data"]).toContain("--user ops");
+      if (distro === "debian") {
+        expect(seed["user-data"]).not.toContain("--skip-desktop");
+        expect(seed["user-data"]).toContain("--skip-tailscale");
+      } else {
+        expect(seed["user-data"]).toContain("--skip-desktop");
+        expect(seed["user-data"]).not.toContain("--skip-tailscale");
+      }
+    }
+  });
 });

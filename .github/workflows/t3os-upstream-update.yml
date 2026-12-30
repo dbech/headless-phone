@@ -1,0 +1,201 @@
+name: Upstream t3os Update Check
+
+on:
+  schedule:
+    # Daily check for new stable pingdotgg/t3os releases.
+    - cron: '47 6 * * *'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Optional explicit pingdotgg/t3os release tag (e.g. v0.0.9; blank = latest)'
+        type: string
+        default: ''
+      dry_run:
+        description: 'Verify patches & unit tests without pushing a branch or opening a PR/issue'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  check:
+    name: Check Latest Upstream t3os Release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+      issues: read
+    outputs:
+      update_available: ${{ steps.check.outputs.update_available }}
+      should_run: ${{ steps.gate.outputs.should_run }}
+      old_version: ${{ steps.check.outputs.old_version }}
+      new_version: ${{ steps.check.outputs.new_version }}
+      new_tag: ${{ steps.check.outputs.new_tag }}
+      release_url: ${{ steps.check.outputs.release_url }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check pingdotgg/t3os for newer release
+        id: check
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          ARGS=(--check-only --github-output "${GITHUB_OUTPUT}")
+          if [[ -n "${INPUT_TAG}" ]]; then
+            ARGS+=(--tag "${INPUT_TAG}")
+          fi
+          python3 examples/t3os/update_upstream.py "${ARGS[@]}"
+
+      - name: Skip redundant daily check if PR or issue already exists
+        id: gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          UPDATE_AVAILABLE: ${{ steps.check.outputs.update_available }}
+          NEW_TAG: ${{ steps.check.outputs.new_tag }}
+        run: |
+          set -euo pipefail
+          if [[ "${UPDATE_AVAILABLE}" != "true" ]]; then
+            echo "should_run=false" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+          [[ "${NEW_TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Invalid tag: ${NEW_TAG}" >&2; exit 1; }
+
+          if [[ "${GITHUB_EVENT_NAME}" == "schedule" ]]; then
+            BRANCH="chore/t3os-${NEW_TAG}"
+            EXISTING_PR="$(gh pr list --head "${BRANCH}" --base master --state open --json number,isCrossRepository | \
+              python3 -c 'import json, sys; print(next((str(p["number"]) for p in json.load(sys.stdin) if not p.get("isCrossRepository")), ""))')"
+            if [[ -n "${EXISTING_PR}" ]]; then
+              echo "Open PR #${EXISTING_PR} already exists for ${NEW_TAG}; skipping."
+              echo "should_run=false" >> "${GITHUB_OUTPUT}"
+              exit 0
+            fi
+            ISSUE_TITLE="t3os: upstream ${NEW_TAG} requires patch update"
+            EXISTING_ISSUE="$(gh issue list --state all --search "\"${ISSUE_TITLE}\" in:title" --limit 100 --json number,title,author | \
+              ISSUE_TITLE="${ISSUE_TITLE}" python3 -c 'import json, os, sys; want = os.environ["ISSUE_TITLE"]; bots = {"app/github-actions", "github-actions[bot]", "github-actions"}; print(next((str(i["number"]) for i in json.load(sys.stdin) if i.get("title") == want and (i.get("author") or {}).get("login") in bots), ""))')"
+            if [[ -n "${EXISTING_ISSUE}" ]]; then
+              echo "Issue #${EXISTING_ISSUE} already recorded for ${NEW_TAG}; skipping."
+              echo "should_run=false" >> "${GITHUB_OUTPUT}"
+              exit 0
+            fi
+          fi
+
+          echo "should_run=true" >> "${GITHUB_OUTPUT}"
+
+  verify-update:
+    name: Unprivileged Patch & Test Verification
+    needs: [check]
+    if: needs.check.outputs.should_run == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      patch_ok: ${{ steps.update.outputs.patch_ok }}
+      tests_ok: ${{ steps.tests.outputs.tests_ok }}
+      new_commit: ${{ steps.update.outputs.new_commit }}
+      tarball_sha256: ${{ steps.update.outputs.tarball_sha256 }}
+    steps:
+      - name: Checkout repository (read-only)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Fetch release tarball, verify patches (--fuzz=0), and update VERSIONS.env
+        id: update
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          NEW_TAG: ${{ needs.check.outputs.new_tag }}
+        run: |
+          set -euo pipefail
+          [[ "${NEW_TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Invalid tag: ${NEW_TAG}" >&2; exit 1; }
+          python3 examples/t3os/update_upstream.py \
+            --tag "${NEW_TAG}" \
+            --verify-patches \
+            --github-output "${GITHUB_OUTPUT}" \
+            --json > "${RUNNER_TEMP}/t3os-update.json"
+          cat "${RUNNER_TEMP}/t3os-update.json"
+
+      - name: Run t3os recipe unit tests
+        id: tests
+        if: steps.update.outputs.patch_ok == 'true'
+        run: |
+          set -euo pipefail
+          if python3 -m unittest tests/test_t3os_recipe.py -v; then
+            echo "tests_ok=true" >> "${GITHUB_OUTPUT}"
+          else
+            echo "tests_ok=false" >> "${GITHUB_OUTPUT}"
+          fi
+
+  open-pr-or-issue:
+    name: Open Update PR or Patch-Rebase Issue
+    needs: [check, verify-update]
+    if: needs.check.outputs.should_run == 'true' && inputs.dry_run != true
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Open PR when patches and tests pass, else open issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_TOKEN: ${{ github.token }}
+          OLD_VER: ${{ needs.check.outputs.old_version }}
+          NEW_VER: ${{ needs.check.outputs.new_version }}
+          NEW_TAG: ${{ needs.check.outputs.new_tag }}
+          RELEASE_URL: ${{ needs.check.outputs.release_url }}
+          PATCH_OK: ${{ needs.verify-update.outputs.patch_ok }}
+          TESTS_OK: ${{ needs.verify-update.outputs.tests_ok }}
+        run: |
+          set -euo pipefail
+          [[ "${NEW_TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Invalid tag: ${NEW_TAG}" >&2; exit 1; }
+
+          if [[ "${PATCH_OK}" == "true" && "${TESTS_OK}" == "true" ]]; then
+            BRANCH="chore/t3os-${NEW_TAG}"
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git checkout -B "${BRANCH}"
+            python3 examples/t3os/update_upstream.py --tag "${NEW_TAG}" --verify-patches
+            git add examples/t3os/VERSIONS.env
+            if git diff --cached --quiet; then
+              echo "No changes to commit."
+              exit 0
+            fi
+            git commit -m "chore(t3os): bump pinned upstream pingdotgg/t3os to ${NEW_TAG}"
+            git push --force-with-lease origin "${BRANCH}"
+            EXISTING_PR="$(gh pr list --head "${BRANCH}" --base master --state open --json number -q '.[0].number // empty')"
+            if [[ -z "${EXISTING_PR}" ]]; then
+              gh pr create \
+                --base master \
+                --head "${BRANCH}" \
+                --title "chore(t3os): bump upstream pingdotgg/t3os to ${NEW_TAG}" \
+                --body "Updates pinned upstream \`pingdotgg/t3os\` from \`v${OLD_VER}\` to \`${NEW_TAG}\` (${RELEASE_URL}).\n\nAll MIT patches under \`examples/t3os/patches/\` applied cleanly with \`--fuzz=0\` and \`tests/test_t3os_recipe.py\` passed."
+            fi
+          else
+            ISSUE_TITLE="t3os: upstream ${NEW_TAG} requires patch update"
+            EXISTING_ISSUE="$(gh issue list --state all --search "\"${ISSUE_TITLE}\" in:title" --limit 50 --json number,title -q ".[] | select(.title == \"${ISSUE_TITLE}\") | .number" | head -n 1)"
+            if [[ -z "${EXISTING_ISSUE}" ]]; then
+              gh issue create \
+                --title "${ISSUE_TITLE}" \
+                --body "Upstream \`pingdotgg/t3os\` released \`${NEW_TAG}\` (${RELEASE_URL}), but automated patch/test verification failed (\`patch_ok=${PATCH_OK}\`, \`tests_ok=${TESTS_OK}\`).\n\nRebase \`examples/t3os/patches/*.patch\` against \`${NEW_TAG}\` and run \`python3 examples/t3os/update_upstream.py --tag ${NEW_TAG} --verify-patches\`."
+            fi
+          fi

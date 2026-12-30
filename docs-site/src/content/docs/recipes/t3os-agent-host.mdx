@@ -1,0 +1,87 @@
+---
+title: t3os Agent Host (Unofficial arm64 Port)
+description: Turn a headless-phone Debian 13 or Arch Linux ARM device into a dedicated AI coding-agent host with isolated virtual X11 displays, desktop MCP, nftables firewall, and native arm64 T3 Code, Claude Code, and Codex.
+---
+
+import { Aside, Steps } from '@astrojs/starlight/components';
+
+<Aside type="note" title="Unofficial Community Port">
+  [`examples/t3os/`](https://github.com/dbech/headless-phone/tree/master/examples/t3os) is an **unofficial community arm64 port** of [`pingdotgg/t3os`](https://github.com/pingdotgg/t3os) (MIT) adapted for **Debian 13 (`trixie`)** and **Arch Linux ARM (`aarch64`)** on `headless-phone`. It is not affiliated with or endorsed by T3 Tools Inc. / Ping Labs.
+</Aside>
+
+Turn any repurposed smartphone running `headless-phone` into an always-on coding-agent box — with per-session isolated X11 screens (`t3os-space` + TigerVNC + Openbox + `desktop_mcp.py`), an `nftables` firewall, `net-watchdog`, Tailscale, and native arm64 **T3 Code**, **Claude Code**, **Codex**, and **Chrome / Chromium** — while keeping `headless-phone`'s kernel, hardware acceleration CLIs (`hw-status`, `tpu-ctl`, `lm-ctl`, `gpu-ctl`, `camera-ctl`, `charge-limit`, `display-off`, `boot-ctl`), networking, and SSH defaults intact.
+
+## Install on the Device
+
+Works on both **Debian 13** and **Arch Linux ARM**:
+
+<Steps>
+
+1. **Clone the repository on the phone**
+
+   ```bash
+   git clone https://github.com/dbech/headless-phone.git
+   cd headless-phone
+   ```
+
+2. **Preview the plan**
+
+   ```bash
+   sudo bash examples/t3os/setup.sh --dry-run
+   ```
+
+3. **Run the setup**
+
+   ```bash
+   sudo bash examples/t3os/setup.sh
+   ```
+
+</Steps>
+
+| Option | What it does |
+|---|---|
+| `--user NAME` | Target non-root user (default: `/etc/headless-phone/factory-user` or `admin`) |
+| `--tarball PATH` | Local `pingdotgg/t3os` release archive (SHA-256 verified against `VERSIONS.env`) |
+| `--key-only` | Disable SSH password auth **only if** `~/.ssh/authorized_keys` already has a valid public key |
+| `--skip-desktop` | Skip virtual X11 agent screens (`Xvnc`, Openbox, Chrome/Chromium, `desktop_mcp.py`) |
+| `--skip-agents` | Skip downloading T3 Code, Claude Code, Codex, and user dev tools |
+| `--skip-firewall` | Skip enabling `t3os-firewall.service` |
+| `--skip-tailscale` | Skip installing Tailscale |
+| `--t3-channel NAME` | T3 Code release channel (default: `stable`) |
+| `--space-memory SIZE` | Per-screen `MemoryMax` cgroup cap (default: auto-scaled from device RAM, 1–6 GB) |
+| `--vnc-password PASS` | Initial VNC password (default: generated randomly in `~/.config/t3os/vnc-password`) |
+| `--dry-run` | Print the plan without changing the system |
+| `--uninstall` | Remove `t3os` services, scripts, and configs (installed packages and home data stay) |
+
+## Install from the WebUSB Installer
+
+You can also deploy the recipe automatically on first boot from the [WebUSB Installer](/getting-started/web-installer/):
+
+1. Select any supported device and choose **Debian 13 (trixie)** or **Arch Linux ARM**.
+2. Configure Wi-Fi (or connect wired Ethernet) so the phone can download packages and arm64 agent binaries on first boot.
+3. Under **More options → Recipes**, enable **Set up t3os Agent Host (unofficial arm64 port)**.
+
+Follow first-boot progress over SSH:
+
+```bash
+tail -f /var/log/t3os-bootstrap.log
+# or:
+journalctl -fu t3os-bootstrap.service
+```
+
+## How It Integrates With `headless-phone`
+
+- **Networking & SSH stay owned by `headless-phone`:** Your cloud-init Netplan (Debian) or NetworkManager (Arch) Wi-Fi/Ethernet setup and per-device SSH host keys are untouched. Password auth stays enabled for first-boot fallback unless you pass `--key-only` (and already have SSH keys installed) or configure key-only SSH in the WebUSB installer.
+- **Kernel, charging & display stay owned by `headless-phone`:** Keeps `headless-phone-kernel-<device>`, `boot-ctl`, `charge-limit.service`, `display-off`, and resized ext4 `userdata`.
+- **Phone-safe memory & recovery:** Each `t3os-space-N.slice` cgroup automatically caps memory at half of device RAM (up to `6G`), and `/etc/t3os/firewall.nft` allows `usb0` so USB-C gadget recovery SSH always stays reachable.
+- **Native arm64 browser & agents:** Downloads official native arm64 Google Chrome `.deb` on Debian (with Debian `chromium` fallback), native `chromium` on Arch Linux ARM, and native arm64 T3 Code, Claude Code, and Codex directly from their upstream installers.
+
+## Upstream Tracking & MIT License
+
+Everything under `examples/t3os/` (including [`patches/`](https://github.com/dbech/headless-phone/tree/master/examples/t3os/patches), `setup.sh`, and `update_upstream.py`) is licensed under the **MIT License** rather than `AGPL-3.0-only`, so `pingdotgg/t3os` can adopt any arm64 or multi-distro improvements upstream without copyleft obligations. A scheduled GitHub Actions workflow (`t3os-upstream-update.yml`) checks `pingdotgg/t3os` for new releases and verifies patch application (`--fuzz=0`) automatically.
+
+## Uninstall
+
+```bash
+sudo bash examples/t3os/setup.sh --uninstall
+```
