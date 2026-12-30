@@ -317,8 +317,22 @@ stop_user_units_for_uninstall() {
           echo "ERROR: cannot talk to systemd --user bus" >&2
           exit 1
         fi
-        # Stop t3os-spaced first so it cannot spawn new space slices while we tear them down.
+        # Stop t3os-spaced first and confirm inactivity so it cannot spawn new space slices while we tear them down.
         systemctl --user disable --now t3os-spaced.service 2>/dev/null || true
+        sp_state="$(systemctl --user is-active t3os-spaced.service 2>/dev/null || true)"
+        if [[ "$sp_state" != "inactive" && "$sp_state" != "failed" ]]; then
+          systemctl --user kill t3os-spaced.service 2>/dev/null || true
+          for _ in 1 2 3 4 5 6 7 8 9 10; do
+            sp_state="$(systemctl --user is-active t3os-spaced.service 2>/dev/null || true)"
+            [[ "$sp_state" == "inactive" || "$sp_state" == "failed" ]] && break
+            sleep 0.2
+          done
+        fi
+        sp_state="$(systemctl --user is-active t3os-spaced.service 2>/dev/null || true)"
+        if [[ "$sp_state" != "inactive" && "$sp_state" != "failed" ]]; then
+          echo "ERROR: t3os-spaced.service did not reach inactive state before slice teardown (state=${sp_state:-unknown})" >&2
+          exit 1
+        fi
         slices="$(systemctl --user list-units --type=slice --plain --no-legend "t3os-space-*.slice")" || {
           echo "ERROR: failed to enumerate t3os-space-*.slice units" >&2
           exit 1
@@ -348,8 +362,12 @@ stop_user_units_for_uninstall() {
       ' _ "${units[@]}"; then
       die "failed to stop active recipe user units for ${user}; refusing to remove firewall while services may still be running"
     fi
-  elif systemctl is-active --quiet "user@${uid}.service" 2>/dev/null; then
-    die "user@${uid}.service is active for ${user} but ${xdg_dir}/bus is unavailable; refusing to remove firewall while user services may still be running"
+  else
+    local um_state
+    um_state="$(systemctl is-active "user@${uid}.service" 2>/dev/null || true)"
+    if [[ "${um_state}" != "inactive" && "${um_state}" != "failed" ]]; then
+      die "user@${uid}.service is not inactive (state=${um_state:-unknown}) and ${xdg_dir}/bus is unavailable; refusing to remove firewall while user services may still be running"
+    fi
   fi
   # Clean any dangling per-user symlinks if user bus wasn't running
   local uhome
@@ -386,9 +404,12 @@ except Exception:
     raise SystemExit(0)
 if not isinstance(doc, dict):
     raise SystemExit(0)
+tcp_map = doc.get("TCP")
+if not isinstance(tcp_map, dict):
+    raise SystemExit(0)
 t3os_ports = {5999, *range(5911, 5951)}
 failed = []
-for port_str, spec in (doc.get("TCP") or {}).items():
+for port_str, spec in tcp_map.items():
     try:
         port = int(port_str)
     except ValueError:
