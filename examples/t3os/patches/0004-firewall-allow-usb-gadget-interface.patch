@@ -1,13 +1,41 @@
 SPDX-License-Identifier: MIT
 From: headless-phone contributors
-Subject: [PATCH 4/4] firewall.nft: allow USB gadget recovery interface (usb0)
+Subject: [PATCH 4/4] firewall: allow usb0 recovery and support Linux 6.1 nftables
 
-Ensure USB-C gadget networking (usb0) stays reachable for recovery SSH on
-headless single-board / smartphone hardware even on link-local addresses.
+- Allow USB-C gadget networking (usb0) in /etc/t3os/firewall.nft so headless
+  smartphone USB recovery SSH stays reachable even on link-local addresses.
+- Replace `destroy table inet t3os` (which requires Linux >= 6.3) with the
+  portable `table inet t3os` + `delete table inet t3os` atomic pattern so the
+  firewall works identically on Linux 6.1 LTS kernels as well as 6.18+/7.x.
 
+diff --git a/stick/root/etc/systemd/system/t3os-firewall.service b/stick/root/etc/systemd/system/t3os-firewall.service
+index bf1f49b..86b62b2 100644
+--- a/stick/root/etc/systemd/system/t3os-firewall.service
++++ b/stick/root/etc/systemd/system/t3os-firewall.service
+@@ -10,7 +10,7 @@ Type=oneshot
+ RemainAfterExit=yes
+ ExecStart=/usr/sbin/nft -f /etc/t3os/firewall.nft
+ ExecReload=/usr/sbin/nft -f /etc/t3os/firewall.nft
+-ExecStop=/usr/sbin/nft destroy table inet t3os
++ExecStop=/bin/sh -c '/usr/sbin/nft delete table inet t3os 2>/dev/null || true'
+ 
+ [Install]
+ WantedBy=sysinit.target
+diff --git a/stick/root/etc/t3os/firewall.nft b/stick/root/etc/t3os/firewall.nft
+index 21917f9..e445123 100644
 --- a/stick/root/etc/t3os/firewall.nft
 +++ b/stick/root/etc/t3os/firewall.nft
-@@ -18,7 +18,7 @@ table inet t3os {
+@@ -8,7 +8,8 @@
+ # To see how much it refused: sudo nft list table inet t3os
+ #
+ # ufw stays off. It does not cover the ports that Docker publishes.
+-destroy table inet t3os
++table inet t3os
++delete table inet t3os
+ table inet t3os {
+   set public_tcp { type inet_service; flags interval; elements = { 22 } }     # SSH, keys only
+   set public_udp { type inet_service; flags interval; elements = { 41641 } }  # Tailscale
+@@ -18,7 +19,7 @@ table inet t3os {
  
    chain guard {
      ct state established,related accept

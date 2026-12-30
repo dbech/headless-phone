@@ -197,7 +197,7 @@ uninstall_t3os() {
     run systemctl --global disable "${usvc}" || true
   done
   if [[ "${DRY_RUN}" == "0" ]] && command -v nft >/dev/null 2>&1; then
-    nft destroy table inet t3os 2>/dev/null || true
+    nft delete table inet t3os 2>/dev/null || true
   fi
   run rm -rf \
     /usr/local/bin/t3os \
@@ -399,7 +399,7 @@ deploy_t3os_files() {
     install -m 0644 "${root}/etc/security/limits.d/90-t3os.conf" /etc/security/limits.d/90-t3os.conf
     install -m 0644 "${root}/etc/systemd/user.conf.d/90-t3os.conf" /etc/systemd/user.conf.d/90-t3os.conf
     install -m 0644 "${root}/etc/tmpfiles.d/t3os-spaces.conf" /etc/tmpfiles.d/t3os-spaces.conf
-    if [[ ! -e /etc/tmux.conf ]]; then
+    if [[ -f "${root}/etc/tmux.conf" && ! -e /etc/tmux.conf ]]; then
       install -m 0644 "${root}/etc/tmux.conf" /etc/tmux.conf
     fi
 
@@ -422,9 +422,11 @@ deploy_t3os_files() {
         "${root}/usr/local/share/applications/com.google.Chrome.desktop" \
         "${root}/usr/local/share/applications/t3os-chrome.desktop" \
         /usr/local/share/applications/
-      install -m 0644 \
-        "${root}/usr/local/share/dbus-1/services/org.freedesktop.portal.Desktop.service" \
-        /usr/local/share/dbus-1/services/
+      if [[ -f "${root}/usr/local/share/dbus-1/services/org.freedesktop.portal.Desktop.service" ]]; then
+        install -m 0644 \
+          "${root}/usr/local/share/dbus-1/services/org.freedesktop.portal.Desktop.service" \
+          /usr/local/share/dbus-1/services/
+      fi
       install -m 0644 \
         "${root}/etc/xdg/t3os/Xresources" \
         "${root}/etc/xdg/t3os/openbox-menu.xml" \
