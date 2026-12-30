@@ -36,6 +36,8 @@ pkg-config
 libsecret-1-dev
 patch
 ca-certificates
+libpam-systemd
+dbus-user-session
 
 # Agent screen & virtual X11 desktop (skipped with --skip-desktop):
 # [desktop]

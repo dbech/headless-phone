@@ -37,6 +37,7 @@ sudo bash examples/t3os/setup.sh
 - **Kernel, Power & Storage:** Keeps `headless-phone-kernel-<device>`, `boot-ctl`, `charge-limit.service`, `display-off`, and the resized ext4 `userdata` partition (no Ubuntu HWE kernel, GRUB, LVM/XFS partitioning, laptop battery sysfs, or forced `performance` CPU governor).
 - **Phone-safe memory & USB recovery:** Scales `t3os-space-.slice` `MemoryMax` automatically to half of device RAM (capped at `6G`), and allows `usb0` in `/etc/t3os/firewall.nft` so USB-C gadget recovery SSH stays reachable.
 - **Browser:** Installs official native arm64 Google Chrome `.deb` on Debian (falling back to Debian `chromium`) and native `chromium` on Arch Linux ARM.
+- **Hardware verification:** Tested live across cold reboots on Pixel 6 Pro (`raven`, Arch Linux ARM with Chromium) and Pixel 4 (`flame`, Debian 13 with native arm64 Google Chrome) — verifying isolated `t3os-space` displays, `desktop_mcp.py` browser/screenshot control, `t3os-firewall`, native arm64 T3 Code / Claude Code / Codex, `--uninstall`, and intact `headless-phone` hardware CLIs.
 
 ## Upstream Tracking & MIT Licensing
 

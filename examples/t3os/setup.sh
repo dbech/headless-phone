@@ -672,7 +672,7 @@ configure_user_environment() {
   as_target_user() {
     env -i -C "${TARGET_HOME}" HOME="${TARGET_HOME}" USER="${TARGET_USER}" LOGNAME="${TARGET_USER}" \
       SHELL=/bin/bash PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
-      XDG_RUNTIME_DIR="${xdg_dir}" \
+      XDG_RUNTIME_DIR="${xdg_dir}" DBUS_SESSION_BUS_ADDRESS="unix:path=${xdg_dir}/bus" \
       runuser -u "${TARGET_USER}" -- bash -lc "set -o pipefail; ${tool_path}; $1"
   }
 
@@ -682,9 +682,12 @@ configure_user_environment() {
     runuser -u "${TARGET_USER}" -- sed -i "1i ${tool_path}" "${TARGET_HOME}/.bashrc"
   fi
 
-  # Wait for lingering user manager
+  # Ensure lingering systemd user manager + D-Bus session bus are running (needed after installing libpam-systemd/dbus-user-session)
+  if [[ ! -S "${xdg_dir}/bus" ]]; then
+    systemctl restart "user@${uid}.service" 2>/dev/null || systemctl start "user@${uid}.service" 2>/dev/null || true
+  fi
   for _ in $(seq 30); do
-    [[ -d "${xdg_dir}" ]] && break
+    [[ -S "${xdg_dir}/bus" ]] && break
     sleep 1
   done
 

@@ -56,7 +56,10 @@ class TestT3osFiles(unittest.TestCase):
 
     def test_package_lists_valid_and_no_duplicates(self) -> None:
         for fname, must_have in (
-            ("packages-debian.txt", ("git", "nftables", "tigervnc-standalone-server", "openbox", "xdotool")),
+            (
+                "packages-debian.txt",
+                ("git", "nftables", "libpam-systemd", "dbus-user-session", "tigervnc-standalone-server", "openbox", "xdotool"),
+            ),
             ("packages-arch.txt", ("git", "nftables", "tigervnc", "openbox", "xdotool", "chromium")),
         ):
             with self.subTest(file=fname):
