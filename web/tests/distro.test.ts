@@ -22,7 +22,7 @@ describe("per-OS device verification", () => {
       PANEL_DTBS: "huaxing=qcom/sm6225-xiaomi-xun.dtb boe=qcom/sm6225-xiaomi-xun-boe.dtb",
     }, { enforceGate: true });
     expect(device.supportedDistros).toEqual(["debian", "arch"]);
-    expect(device.distroVerificationStatus).toEqual({ debian: "experimental", arch: "experimental" });
+    expect(device.distroVerificationStatus).toMatchObject({ debian: "experimental", arch: "experimental" });
     expect(device.supportsKdeDesktop).toBe(true);
     expect(device.panelVariants).toEqual({ huaxing: "qcom/sm6225-xiaomi-xun.dtb", boe: "qcom/sm6225-xiaomi-xun-boe.dtb" });
     for (const value of ["", "arch", "arch debian", "arch linux", "debian,arch", "arch arch", "debian\u00a0arch"]) {
@@ -180,7 +180,7 @@ describe("per-OS device verification", () => {
     for (const dev of [raven, flame]) {
       expect(dev.verificationStatus).toBe("verified");
       expect(dev.supportedDistros).toEqual(["debian", "arch"]);
-      expect(dev.distroVerificationStatus).toEqual({ debian: "verified", arch: "verified" });
+      expect(dev.distroVerificationStatus).toMatchObject({ debian: "verified", arch: "verified" });
       expect(dev.supportsKdeDesktop).toBe(false);
       expect(getEffectiveVerificationStatus(dev, "debian")).toBe("verified");
       expect(getEffectiveVerificationStatus(dev, "arch")).toBe("verified");
@@ -192,7 +192,11 @@ describe("per-OS device verification", () => {
     // Synthetic mixed-status profile (verified Debian, experimental Arch) retains full safety gates
     const mixedRaven = {
       ...raven,
-      distroVerificationStatus: { debian: "verified" as const, arch: "experimental" as const },
+      distroVerificationStatus: {
+        ...raven.distroVerificationStatus,
+        debian: "verified" as const,
+        arch: "experimental" as const,
+      },
     };
     expect(getEffectiveVerificationStatus(mixedRaven, "debian")).toBe("verified");
     expect(getEffectiveVerificationStatus(mixedRaven, "arch")).toBe("experimental");

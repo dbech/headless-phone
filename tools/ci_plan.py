@@ -1111,7 +1111,12 @@ def plan_dispatch_ci(
             raise ValueError(f"panel='{panel}' needs a single device, not {json.dumps(kernel_devices, separators=(',', ':'))}")
         panel_dev = kernel_devices[0]
         env_path = repo_root / "devices" / panel_dev / "device.env"
-        parsed = vdp.parse_env_file(env_path.read_text(encoding="utf-8"), source_label=str(env_path), strict=True)
+        parsed = vdp.parse_env_file(
+            env_path.read_text(encoding="utf-8"),
+            source_label=str(env_path),
+            strict=True,
+            registry=reg,
+        )
         panel_dtbs = parsed.get("PANEL_DTBS", "")
         panel_names = {
             entry.split("=", 1)[0]

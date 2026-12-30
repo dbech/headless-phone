@@ -991,9 +991,11 @@ export function buildNoCloudSeed(
     runcmd.push(`systemctl daemon-reload && systemctl enable --now --no-block ${enabledTimers.join(" ")}`);
   }
 
-  ud.push("runcmd:");
-  for (const cmd of runcmd) {
-    ud.push(`  - ${yamlScalar(cmd)}`);
+  if (runcmd.length > 0) {
+    ud.push("runcmd:");
+    for (const cmd of runcmd) {
+      ud.push(`  - ${yamlScalar(cmd)}`);
+    }
   }
 
   const files: NoCloudSeedFiles = {

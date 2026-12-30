@@ -41,10 +41,11 @@ class ArchWorkflowTests(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertIn("jobs", yaml.safe_load(path.read_text(encoding="utf-8")))
         # PyYAML treats the unquoted key "on" as True.
+        from tools import distros as distro_registry
         inputs = WORKFLOW[True]["workflow_dispatch"]["inputs"]
         self.assertEqual(inputs["distro"]["type"], "choice")
-        self.assertEqual(inputs["distro"]["options"], ["debian", "arch", "all"])
-        self.assertEqual(inputs["distro"]["default"], "debian")
+        self.assertEqual(inputs["distro"]["options"], [*distro_registry.DISTRO_ORDER, "all"])
+        self.assertEqual(inputs["distro"]["default"], distro_registry.DEFAULT_DISTRO)
         self.assertEqual(inputs["panel"]["type"], "string")
         self.assertEqual(inputs["panel"]["default"], "")
         self.assertEqual(JOBS["kernel"]["env"]["INPUT_PANEL"], "${{ inputs.panel }}")

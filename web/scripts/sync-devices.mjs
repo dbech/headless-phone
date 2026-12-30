@@ -36,6 +36,8 @@ const RESERVED_DISTRO_IDS = new Set(["auto", "all"]);
 const GROUP_NAME_RE = /^[a-z_][a-z0-9_-]{0,31}$/;
 const SSH_SERVICE_RE = /^[A-Za-z0-9@_.-]{1,64}$/;
 const PKG_MANAGER_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
+const ENV_VAR_RE = /^[A-Z][A-Z0-9_]*$/;
+const REL_PATH_RE = /^[A-Za-z0-9._/-]+$/;
 const SUPPORTED_NETWORK_BACKENDS = new Set(["netplan", "networkmanager"]);
 const SUPPORTED_WORKLOADS = new Set(["frigate", "kismet", "kde-desktop"]);
 const SUPPORTED_SERIAL_WIFI_HINT_KINDS = new Set(["netplan", "nmcli"]);
@@ -67,6 +69,7 @@ export function loadDistroRegistry(repoRoot = REPO_ROOT) {
     throw new Error(`${manifestPath}: default_distro '${defaultDistro}' must be listed first in distros`);
   }
   const distros = {};
+  const seenMatrixVars = new Set();
   for (const key of order) {
     const entry = rawDistros[key];
     if (!DISTRO_ID_RE.test(key) || RESERVED_DISTRO_IDS.has(key) || !entry || typeof entry !== "object" || Array.isArray(entry)) {
@@ -84,6 +87,12 @@ export function loadDistroRegistry(repoRoot = REPO_ROOT) {
     if (entry.rootfs_subdir !== expectedSubdir) {
       throw new Error(`${manifestPath}: distros.${key}.rootfs_subdir must be ${JSON.stringify(expectedSubdir)}`);
     }
+    const expectedAttest = isDefault ? "top_level" : "distros";
+    if (entry.attestation_location !== expectedAttest) {
+      throw new Error(
+        `${manifestPath}: distros.${key}.attestation_location must be ${JSON.stringify(expectedAttest)}`
+      );
+    }
     const expectedVerVar = isDefault
       ? "DEVICE_VERIFICATION_STATUS"
       : `${key.toUpperCase().replace(/-/g, "_")}_VERIFICATION_STATUS`;
@@ -92,8 +101,24 @@ export function loadDistroRegistry(repoRoot = REPO_ROOT) {
         `${manifestPath}: distros.${key}.verification_env_var must be canonical ${JSON.stringify(expectedVerVar)}`
       );
     }
+    if (typeof entry.ci_matrix_var !== "string" || !ENV_VAR_RE.test(entry.ci_matrix_var)) {
+      throw new Error(`${manifestPath}: distros.${key}.ci_matrix_var is invalid (${JSON.stringify(entry.ci_matrix_var)})`);
+    }
+    if (seenMatrixVars.has(entry.ci_matrix_var)) {
+      throw new Error(`${manifestPath}: duplicate ci_matrix_var ${JSON.stringify(entry.ci_matrix_var)}`);
+    }
+    seenMatrixVars.add(entry.ci_matrix_var);
+    for (const pathField of ["builder", "ci_action"]) {
+      const p = entry[pathField];
+      if (typeof p !== "string" || !p || p.startsWith("/") || p.split("/").includes("..") || !REL_PATH_RE.test(p)) {
+        throw new Error(`${manifestPath}: distros.${key}.${pathField} is invalid (${JSON.stringify(p)})`);
+      }
+    }
     if (typeof entry.label !== "string" || !entry.label.trim() || typeof entry.short_label !== "string" || !entry.short_label.trim()) {
       throw new Error(`${manifestPath}: distros.${key} must provide non-empty label and short_label`);
+    }
+    if (typeof entry.docs_table_label !== "string" || !entry.docs_table_label.trim()) {
+      throw new Error(`${manifestPath}: distros.${key}.docs_table_label must be a non-empty string`);
     }
     if (!SUPPORTED_NETWORK_BACKENDS.has(entry.network_backend)) {
       throw new Error(`${manifestPath}: distros.${key}.network_backend is unsupported (${entry.network_backend})`);
@@ -123,6 +148,9 @@ export function loadDistroRegistry(repoRoot = REPO_ROOT) {
     ) {
       throw new Error(`${manifestPath}: distros.${key}.optional_groups must contain valid Linux group names`);
     }
+    if (typeof entry.has_legacy_factory_user !== "boolean" || typeof entry.ap_band_shows_channel !== "boolean") {
+      throw new Error(`${manifestPath}: distros.${key} boolean flags must be JSON booleans`);
+    }
     distros[key] = {
       id: entry.id,
       label: entry.label,
@@ -136,8 +164,8 @@ export function loadDistroRegistry(repoRoot = REPO_ROOT) {
       optionalGroups: [...entry.optional_groups],
       packageManager: entry.package_manager,
       supportedWorkloads: [...entry.supported_workloads],
-      hasLegacyFactoryUser: Boolean(entry.has_legacy_factory_user),
-      apBandShowsChannel: Boolean(entry.ap_band_shows_channel),
+      hasLegacyFactoryUser: entry.has_legacy_factory_user,
+      apBandShowsChannel: entry.ap_band_shows_channel,
       serialWifiHintKind: entry.serial_wifi_hint_kind,
     };
   }

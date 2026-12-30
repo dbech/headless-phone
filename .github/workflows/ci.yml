@@ -138,13 +138,14 @@ jobs:
               --ref "${GITHUB_REF:-}")"
           else
             # Assemble verified per-distro matrices from static literal assignments above.
+            DISTRO_LIST="$(python3 tools/distros.py list)"
             while IFS= read -r d; do
               [[ -n "${d}" ]] || continue
               var="$(python3 tools/distros.py field "${d}" ci_matrix_var)"
               if [[ -v "${var}" ]]; then
                 export "${var}"
               fi
-            done < <(python3 tools/distros.py list)
+            done <<< "${DISTRO_LIST}"
             VERIFIED_DISTRO_JSON="$(python3 - <<'PY'
           import json, os
           from tools import distros
@@ -193,9 +194,7 @@ jobs:
             if [[ "${KERNEL_DEVICES_JSON}" != "[]" ]]; then
               VERIFY_ARGS+=(--check-ci-devices "${KERNEL_DEVICES_JSON}")
             fi
-            while IFS= read -r spec; do
-              [[ -n "${spec}" ]] && VERIFY_ARGS+=(--check-ci-distro-devices "${spec}")
-            done < <(python3 - "${VERIFIED_DISTRO_JSON}" "${DISTRO_DEVICES_JSON}" <<'PY'
+            VERIFY_SPECS="$(python3 - "${VERIFIED_DISTRO_JSON}" "${DISTRO_DEVICES_JSON}" <<'PY'
           import json, sys
           from tools import distros
 
@@ -209,7 +208,10 @@ jobs:
                       continue
                   print(f"{d}={json.dumps(devs, separators=(',', ':'))}")
           PY
-            )
+            )"
+            while IFS= read -r spec; do
+              [[ -n "${spec}" ]] && VERIFY_ARGS+=(--check-ci-distro-devices "${spec}")
+            done <<< "${VERIFY_SPECS}"
             python3 tools/verify_device_profiles.py "${VERIFY_ARGS[@]}"
           fi
 
@@ -1549,11 +1551,21 @@ jobs:
           LIVE_SHA="$(sha256sum "${LIVE_DEB}" | awk '{print $1}')"
 
           shopt -s nullglob
+          DISTRO_LIST="$(python3 tools/distros.py list)"
           non_default_rootfs_subdirs=()
           while IFS= read -r d; do
             [[ -n "${d}" && "${d}" != "debian" ]] || continue
             non_default_rootfs_subdirs+=("$(python3 tools/distros.py field "${d}" rootfs_subdir)")
-          done < <(python3 tools/distros.py list)
+          done <<< "${DISTRO_LIST}"
+          matches_longer_distro_subdir() {
+            local base_dir="$1" own_subdir="$2" other
+            for other in "${non_default_rootfs_subdirs[@]}"; do
+              if (( ${#other} > ${#own_subdir} )) && [[ "${base_dir}" == "${other}-"* ]]; then
+                return 0
+              fi
+            done
+            return 1
+          }
           rootfs_dirs=(release-artifacts/rootfs-*)
           checked_debian_rootfs=0
           for dir in "${rootfs_dirs[@]}"; do
@@ -1632,6 +1644,9 @@ jobs:
           checked_arch_rootfs=0
           for dir in release-artifacts/rootfs-arch-*; do
             [[ -d "${dir}" ]] || continue
+            if matches_longer_distro_subdir "$(basename "${dir}")" "rootfs-arch"; then
+              continue
+            fi
             DIGEST_FILE="${dir}/btop-pkg.sha256"
             if [[ ! -s "${DIGEST_FILE}" ]]; then
               echo "ERROR: missing ${DIGEST_FILE} in Arch rootfs artifact" >&2
@@ -1717,11 +1732,21 @@ jobs:
             debian_src_sums+=("${src_sha}  $(basename "${src_tar}")")
           done
           checked_debian_notices=0
+          DISTRO_LIST="$(python3 tools/distros.py list)"
           non_default_rootfs_subdirs=()
           while IFS= read -r d; do
             [[ -n "${d}" && "${d}" != "debian" ]] || continue
             non_default_rootfs_subdirs+=("$(python3 tools/distros.py field "${d}" rootfs_subdir)")
-          done < <(python3 tools/distros.py list)
+          done <<< "${DISTRO_LIST}"
+          matches_longer_distro_subdir() {
+            local base_dir="$1" own_subdir="$2" other
+            for other in "${non_default_rootfs_subdirs[@]}"; do
+              if (( ${#other} > ${#own_subdir} )) && [[ "${base_dir}" == "${other}-"* ]]; then
+                return 0
+              fi
+            done
+            return 1
+          }
           for dir in release-artifacts/rootfs-*; do
             [[ -d "${dir}" ]] || continue
             base_dir="$(basename "${dir}")"
@@ -1755,12 +1780,18 @@ jobs:
             [[ -n "${d}" && "${d}" != "debian" ]] || continue
             nd_subdir="$(python3 tools/distros.py field "${d}" rootfs_subdir)"
             nd_suffix="$(python3 tools/distros.py field "${d}" image_suffix)"
-            nd_dirs=(release-artifacts/"${nd_subdir}"-*)
+            nd_dirs=()
+            for cand in release-artifacts/"${nd_subdir}"-*; do
+              [[ -d "${cand}" ]] || continue
+              if matches_longer_distro_subdir "$(basename "${cand}")" "${nd_subdir}"; then
+                continue
+              fi
+              nd_dirs+=("${cand}")
+            done
             if [[ "${d}" == "arch" ]]; then
               test "${#nd_dirs[@]}" -gt 0
             fi
             for dir in "${nd_dirs[@]}"; do
-              [[ -d "${dir}" ]] || continue
               dev="${dir##*/${nd_subdir}-}"
               test -s "${dir}/userdata-${dev}${nd_suffix}.simg.zst"
               test ! -e "${dir}/headless-phone-system-${dev}${nd_suffix}.tar.zst"
@@ -1789,7 +1820,7 @@ jobs:
               non_default_rootfs_src_tars+=("${dev_src_tars[@]}")
               non_default_rootfs_license_docs+=("${notice}")
             done
-          done < <(python3 tools/distros.py list)
+          done <<< "${DISTRO_LIST}"
 
           boot_tars=(release-artifacts/boot-bundle-*/headless-phone-boot-*.tar.zst)
           kernel_src_tars=(release-artifacts/boot-bundle-*/kernel-source-*.tar.zst)
@@ -1849,12 +1880,13 @@ jobs:
             # Inspect existing remote assets BEFORE uploading with --clobber so we never
             # overwrite or remove shared/legacy Debian sources for a retained Debian device.
             remote_assets="$(gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" --json assets --jq '.assets[].name')"
+            DISTRO_LIST="$(python3 tools/distros.py list)"
             non_default_image_suffixes=()
             while IFS= read -r d; do
               [[ -n "${d}" && "${d}" != "debian" ]] || continue
               sfx="$(python3 tools/distros.py field "${d}" image_suffix)"
               [[ -n "${sfx}" ]] && non_default_image_suffixes+=("${sfx}")
-            done < <(python3 tools/distros.py list)
+            done <<< "${DISTRO_LIST}"
             while IFS= read -r remote_asset; do
               [[ -n "${remote_asset}" ]] || continue
               if [[ "${remote_asset}" =~ ^userdata-([a-z0-9_-]+)\.simg\.zst$ ]]; then
@@ -1963,11 +1995,12 @@ jobs:
 
           # Collect unique .deb packages across per-device Debian rootfs artifacts (verifying SHA-256
           # identity whenever the same package like headless-phone-system or btop appears twice).
+          DISTRO_LIST="$(python3 tools/distros.py list)"
           non_default_rootfs_subdirs=()
           while IFS= read -r d; do
             [[ -n "${d}" && "${d}" != "debian" ]] || continue
             non_default_rootfs_subdirs+=("$(python3 tools/distros.py field "${d}" rootfs_subdir)")
-          done < <(python3 tools/distros.py list)
+          done <<< "${DISTRO_LIST}"
           for dir in release-artifacts/rootfs-*; do
             [[ -d "${dir}/debs" ]] || continue
             base_dir="$(basename "${dir}")"

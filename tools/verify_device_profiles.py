@@ -1520,7 +1520,11 @@ def collect_distro_statuses(
     result: dict[str, str] = {}
     for env_path in sorted((repo_root / "devices").glob("*/device.env")):
         try:
-            parsed = parse_env_file(env_path.read_text(encoding="utf-8"), source_label=str(env_path))
+            parsed = parse_env_file(
+                env_path.read_text(encoding="utf-8"),
+                source_label=str(env_path),
+                registry=reg,
+            )
             supported = parse_supported_distros(
                 parsed.get("SUPPORTED_DISTROS"),
                 known_distros=reg.known_distros,
@@ -1611,17 +1615,51 @@ def validate_ci_default_matrices(
                 )
     # Verify workflow_dispatch.inputs.distro.options includes every registered distro when present.
     for idx, line in enumerate(lines):
-        if re.fullmatch(r"\s+distro:\s*", line):
-            block = "\n".join(lines[idx : idx + 15])
-            m_opt = re.search(r"options:\s*\[([^\]]+)\]", block)
-            if m_opt:
-                opts = {tok.strip().strip("'\"") for tok in m_opt.group(1).split(",") if tok.strip()}
-                for d in reg.order:
-                    if d not in opts:
-                        errors.append(
-                            f"{ci_path}:{idx + 1}: workflow_dispatch.inputs.distro.options is missing registered distro {d!r}"
-                        )
-            break
+        m_distro_key = re.fullmatch(r"(\s+)distro:\s*", line)
+        if not m_distro_key:
+            continue
+        distro_indent = len(m_distro_key.group(1))
+        opts: set[str] | None = None
+        scan = idx + 1
+        while scan < len(lines):
+            sub = lines[scan]
+            stripped_sub = sub.strip()
+            if not stripped_sub or stripped_sub.startswith("#"):
+                scan += 1
+                continue
+            sub_indent = len(sub) - len(sub.lstrip(" "))
+            if sub_indent <= distro_indent:
+                break
+            m_flow = re.fullmatch(r"options:\s*\[([^\]]*)\]", stripped_sub)
+            if m_flow:
+                opts = {tok.strip().strip("'\"") for tok in m_flow.group(1).split(",") if tok.strip()}
+                break
+            if re.fullmatch(r"options:\s*", stripped_sub):
+                opts = set()
+                opt_indent = sub_indent
+                scan += 1
+                while scan < len(lines):
+                    item_line = lines[scan]
+                    item_stripped = item_line.strip()
+                    if not item_stripped or item_stripped.startswith("#"):
+                        scan += 1
+                        continue
+                    item_indent = len(item_line) - len(item_line.lstrip(" "))
+                    if item_indent <= opt_indent:
+                        break
+                    m_item = re.fullmatch(r"-\s*(['\"]?)([^'\"]+)\1", item_stripped)
+                    if m_item:
+                        opts.add(m_item.group(2).strip())
+                    scan += 1
+                break
+            scan += 1
+        if opts is not None:
+            for d in reg.order:
+                if d not in opts:
+                    errors.append(
+                        f"{ci_path}:{idx + 1}: workflow_dispatch.inputs.distro.options is missing registered distro {d!r}"
+                    )
+        break
     return errors
 
 
@@ -1780,7 +1818,7 @@ def main(argv: list[str] | None = None) -> int:
     for codename, status in summary:
         extra_notes = [
             f"{d}={all_distro_statuses[d][codename]}"
-            for d in reg.non_default_distros
+            for d in (reg.non_default_distros if reg is not None else ())
             if codename in all_distro_statuses.get(d, {})
         ]
         note_str = f" ({', '.join(extra_notes)})" if extra_notes else ""

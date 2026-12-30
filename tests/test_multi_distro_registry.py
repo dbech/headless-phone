@@ -101,8 +101,8 @@ class TestMultiDistroRegistry(unittest.TestCase):
     def test_manifest_validation_rejects_invalid_entries(self) -> None:
         base = _make_three_distro_manifest()
         reg = distro_registry.parse_distro_registry(base)
-        self.assertEqual(reg.order, ("debian", "arch", "alpine"))
-        self.assertEqual(reg.non_default_distros, ("arch", "alpine"))
+        self.assertEqual(reg.order, (*distro_registry.DISTRO_ORDER, "alpine"))
+        self.assertEqual(reg.non_default_distros, (*distro_registry.NON_DEFAULT_DISTROS, "alpine"))
 
         bad_suffix = copy.deepcopy(base)
         bad_suffix["distros"]["alpine"]["image_suffix"] = "-alp"

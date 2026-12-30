@@ -59,7 +59,11 @@ it("selects Arch separately from verified Debian, resets KDE and requires consen
     name: "Test tablet",
     fastbootProducts: ["fixture"],
     supportedDistros: ["debian", "arch"] as const,
-    distroVerificationStatus: { debian: "verified" as const, arch: "experimental" as const },
+    distroVerificationStatus: {
+      ...DEVICE_CATALOG.devices[0]!.distroVerificationStatus,
+      debian: "verified" as const,
+      arch: "experimental" as const,
+    },
     supportsKdeDesktop: true,
     allowedBootloaders: ["fixture"],
   };
