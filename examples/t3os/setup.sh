@@ -317,20 +317,29 @@ stop_user_units_for_uninstall() {
           echo "ERROR: cannot talk to systemd --user bus" >&2
           exit 1
         fi
-        for s in $(systemctl --user list-units --type=slice --plain --no-legend "t3os-space-*.slice" 2>/dev/null | awk "{print \$1}"); do
+        # Stop t3os-spaced first so it cannot spawn new space slices while we tear them down.
+        systemctl --user disable --now t3os-spaced.service 2>/dev/null || true
+        slices="$(systemctl --user list-units --type=slice --plain --no-legend "t3os-space-*.slice")" || {
+          echo "ERROR: failed to enumerate t3os-space-*.slice units" >&2
+          exit 1
+        }
+        for s in $(awk "{print \$1}" <<<"$slices"); do
           systemctl --user stop "$s" || rc=1
         done
         for u in "$@"; do
           systemctl --user disable --now "$u" 2>/dev/null || true
-          if systemctl --user is-active --quiet "$u" 2>/dev/null; then
+          state="$(systemctl --user is-active "$u" 2>/dev/null || true)"
+          if [[ "$state" == "active" || "$state" == "activating" || "$state" == "deactivating" || "$state" == "reloading" ]]; then
             systemctl --user kill "$u" 2>/dev/null || true
             for _ in 1 2 3 4 5 6 7 8 9 10; do
-              systemctl --user is-active --quiet "$u" 2>/dev/null || break
+              state="$(systemctl --user is-active "$u" 2>/dev/null || true)"
+              [[ "$state" == "inactive" || "$state" == "failed" ]] && break
               sleep 0.2
             done
           fi
-          if systemctl --user is-active --quiet "$u" 2>/dev/null; then
-            echo "ERROR: user unit $u is still active after stop/kill" >&2
+          state="$(systemctl --user is-active "$u" 2>/dev/null || true)"
+          if [[ "$state" != "inactive" && "$state" != "failed" ]]; then
+            echo "ERROR: user unit $u did not reach inactive state (state=${state:-unknown})" >&2
             rc=1
           fi
         done
@@ -339,6 +348,8 @@ stop_user_units_for_uninstall() {
       ' _ "${units[@]}"; then
       die "failed to stop active recipe user units for ${user}; refusing to remove firewall while services may still be running"
     fi
+  elif systemctl is-active --quiet "user@${uid}.service" 2>/dev/null; then
+    die "user@${uid}.service is active for ${user} but ${xdg_dir}/bus is unavailable; refusing to remove firewall while user services may still be running"
   fi
   # Clean any dangling per-user symlinks if user bus wasn't running
   local uhome
@@ -357,26 +368,46 @@ stop_user_units_for_uninstall() {
 }
 
 clear_t3os_tailscale_forwards() {
+  local desktop_owned="$1"
   if [[ "${DRY_RUN}" == "1" ]]; then
-    printf '[dry-run] clear recipe-owned tailscale serve TCP forwards (ports 5999, 5911-5950)\n'
+    printf '[dry-run] clear recipe-owned tailscale serve TCP forwards (ports 5999, 5911-5950) when desktop was installed\n'
     return 0
   fi
+  [[ "${desktop_owned}" == "1" ]] || return 0
   command -v tailscale >/dev/null 2>&1 || return 0
-  python3 - <<'PY' || true
-import json, subprocess
+  python3 - <<'PY'
+import json, subprocess, sys
 try:
-    out = subprocess.run(["tailscale", "serve", "status", "--json"], capture_output=True, text=True, timeout=5, check=False).stdout
-    doc = json.loads(out) if out.strip() else {}
+    res = subprocess.run(["tailscale", "serve", "status", "--json"], capture_output=True, text=True, timeout=5, check=False)
+    if res.returncode != 0 or not res.stdout.strip():
+        raise SystemExit(0)
+    doc = json.loads(res.stdout)
 except Exception:
     raise SystemExit(0)
+if not isinstance(doc, dict):
+    raise SystemExit(0)
 t3os_ports = {5999, *range(5911, 5951)}
+failed = []
 for port_str, spec in (doc.get("TCP") or {}).items():
     try:
         port = int(port_str)
     except ValueError:
         continue
     if port in t3os_ports and isinstance(spec, dict) and spec.get("TCPForward") == f"localhost:{port}":
-        subprocess.run(["tailscale", "serve", f"--tcp={port}", "off"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5, check=False)
+        try:
+            r = subprocess.run(
+                ["tailscale", "serve", f"--tcp={port}", "off"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=5,
+                check=False,
+            )
+            if r.returncode != 0:
+                failed.append(port)
+        except subprocess.TimeoutExpired:
+            failed.append(port)
+if failed:
+    print(f"WARN: failed to clear tailscale serve TCP forwards on ports {failed}", file=sys.stderr)
 PY
 }
 
@@ -407,12 +438,16 @@ uninstall_t3os() {
   fi
 
   # Read recorded operator account and state BEFORE removing /etc/t3os or manifest
-  local recorded_user="" stop_t3code="0" linger_added="0" key_only_was_owned="0"
+  local recorded_user="" stop_t3code="0" linger_added="0" key_only_was_owned="0" desktop_owned="0"
   if [[ -f "${MANIFEST_FILE}" ]]; then
     recorded_user="$(awk -F: '/^T3OS_USER:/{print $2; exit}' "${MANIFEST_FILE}" || true)"
     grep -Fxq "STARTED_T3CODE:1" "${MANIFEST_FILE}" && stop_t3code="1"
     grep -Fxq "LINGER_ADDED:1" "${MANIFEST_FILE}" && linger_added="1"
+    grep -Fxq "DESKTOP_ENABLED:1" "${MANIFEST_FILE}" && desktop_owned="1"
     grep -Fxq "OWNED_FILE:/etc/ssh/sshd_config.d/40-t3os-key-only.conf" "${MANIFEST_FILE}" && key_only_was_owned="1"
+  fi
+  if [[ "${desktop_owned}" == "0" && -r /etc/t3os/headless-phone-port.json ]]; then
+    grep -Eq '"desktop_enabled"[[:space:]]*:[[:space:]]*true' /etc/t3os/headless-phone-port.json && desktop_owned="1"
   fi
   if [[ -z "${recorded_user}" && -r /etc/t3os/settings ]]; then
     recorded_user="$(awk -F= '/^T3OS_USER=/{print $2; exit}' /etc/t3os/settings || true)"
@@ -421,7 +456,7 @@ uninstall_t3os() {
 
   # 1. Stop & disable user services, agent screens, and recipe Tailscale forwards FIRST (while firewall is still up!)
   stop_user_units_for_uninstall "${recorded_user}" "${stop_t3code}"
-  clear_t3os_tailscale_forwards
+  clear_t3os_tailscale_forwards "${desktop_owned}"
   # Clean any legacy global symlinks from earlier installs without erroring
   run systemctl --global disable \
     t3os-display.service t3os-wm.service t3os-panel.service t3os-spaced.service \
@@ -544,7 +579,8 @@ if [[ "${DRY_RUN}" == "0" ]]; then
   prev_user=""
   if [[ -f "${MANIFEST_FILE}" ]]; then
     prev_user="$(awk -F: '/^T3OS_USER:/{print $2; exit}' "${MANIFEST_FILE}" || true)"
-  elif [[ -r /etc/t3os/settings ]]; then
+  fi
+  if [[ -z "${prev_user}" && -r /etc/t3os/settings ]]; then
     prev_user="$(awk -F= '/^T3OS_USER=/{print $2; exit}' /etc/t3os/settings || true)"
   fi
   if [[ -n "${prev_user}" && "${prev_user}" != "${TARGET_USER}" ]]; then
@@ -718,6 +754,9 @@ prepare_upstream_tree() {
 deploy_t3os_files() {
   log "Deploying patched t3os userspace scripts, systemd units, and configs"
   manifest_record "T3OS_USER:${TARGET_USER}"
+  if [[ "${INCLUDE_DESKTOP}" == "1" ]]; then
+    manifest_record "DESKTOP_ENABLED:1"
+  fi
 
   if [[ "${DRY_RUN}" == "1" ]]; then
     printf '[dry-run] install /usr/local/bin/{t3os,t3os-space,t3os-update-agents,t3os-doctor,google-chrome}\n'
