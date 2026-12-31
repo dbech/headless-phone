@@ -279,8 +279,6 @@ class TestKismetConfig(unittest.TestCase):
             cfg_mod.render_kismet_site_conf(bind_address="not an ip")
         with self.assertRaises(ValueError):
             cfg_mod.render_kismet_site_conf(port=70000)
-        with self.assertRaises(ValueError):
-            cfg_mod.render_kismet_site_conf(admin_user="admin", admin_password=None)
 
     def test_validate_strict_passive_catches_raw_packet_logging(self) -> None:
         conf = "log_types=kismet,pcapng\nkis_log_packets=true\ndot11_keep_eapol=true\n"

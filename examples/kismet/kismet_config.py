@@ -628,10 +628,8 @@ def render_kismet_site_conf(
     sdr_count: int = 0,
     gps_mode: str = "off",
     gnss_port: int = DEFAULT_GNSS_PORT,
-    admin_user: str | None = None,
-    admin_password: str | None = None,
 ) -> str:
-    """Render a metadata/WIDS-only /etc/kismet/kismet_site.conf."""
+    """Render a metadata/WIDS-only /etc/kismet/kismet_site.conf (credentials live in 0600 kismet_httpd.conf)."""
     codename = re.sub(r"[^A-Za-z0-9._-]+", "-", sanitize_conf_value(device_codename, "device_codename"))
     dev_desc = sanitize_conf_value(device_name, "device_name")
     bind = validate_bind_address(bind_address)
@@ -643,8 +641,6 @@ def render_kismet_site_conf(
         raise ValueError(f"unsupported sdr_mode: {sdr_mode!r}")
     if gps_mode not in VALID_GPS_MODES:
         raise ValueError(f"unsupported gps_mode: {gps_mode!r}")
-    if (admin_user is None) != (admin_password is None):
-        raise ValueError("admin_user and admin_password must either both be set or both omitted")
 
     bt_list: list[str] = []
     for hci in bluetooth_ifaces:
@@ -674,14 +670,6 @@ def render_kismet_site_conf(
         f"httpd_bind_address={bind}",
         f"httpd_port={httpd_port}",
     ]
-
-    if admin_user is not None and admin_password is not None:
-        lines.extend(
-            [
-                f"httpd_username={sanitize_conf_value(admin_user, 'admin_user')}",
-                f"httpd_password={sanitize_conf_value(admin_password, 'admin_password')}",
-            ]
-        )
 
     lines.extend(
         [
