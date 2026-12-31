@@ -75,7 +75,8 @@ _MD5_HEX_RE = re.compile(r"^[0-9a-f]{32}$")
 
 _MAX_META_BYTES = 16 * 1024 * 1024
 _MAX_PKG_BYTES = 128 * 1024 * 1024
-_MAX_UNCOMPRESSED_PKG_BYTES = 256 * 1024 * 1024
+# Mainline kernel module packages unpack to ~285+ MiB of .ko files + tar headers.
+_MAX_UNCOMPRESSED_PKG_BYTES = 512 * 1024 * 1024
 
 _PKG_META_FILES = frozenset({".PKGINFO", ".BUILDINFO", ".MTREE", ".INSTALL", ".CHANGELOG"})
 _PKGINFO_MULTI_KEYS = frozenset(

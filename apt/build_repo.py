@@ -64,7 +64,8 @@ _SHA256_HEX_RE = repo_common.SHA256_HEX_RE
 _SHA512_HEX_RE = re.compile(r"^[0-9a-f]{128}$")
 _MAX_INDEX_BLOB_BYTES = 16 * 1024 * 1024
 _MAX_DEB_BYTES = 128 * 1024 * 1024
-_MAX_UNCOMPRESSED_DEB_BYTES = 256 * 1024 * 1024
+# Mainline kernel module packages (e.g., pdx223 7.3.8) unpack to ~285 MiB of .ko files + tar headers.
+_MAX_UNCOMPRESSED_DEB_BYTES = 512 * 1024 * 1024
 
 compress_gzip_deterministic = repo_common.compress_gzip_deterministic
 
