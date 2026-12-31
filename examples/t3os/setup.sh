@@ -451,7 +451,7 @@ unregister_t3os_desktop_mcp() {
   env -i HOME="${uhome}" USER="${user}" LOGNAME="${user}" \
     PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
     runuser -u "${user}" -- python3 - <<'PY' || warn "Could not clean recipe desktop MCP registrations for ${user}"
-import json, os, re, tempfile, tomllib
+import copy, json, os, re, tempfile, tomllib
 from pathlib import Path
 
 CMD = "/usr/bin/python3"
@@ -495,25 +495,37 @@ if codex_cfg.is_file():
         doc = {}
     desktop = (doc.get("mcp_servers") or {}).get("desktop") if isinstance(doc, dict) else None
     if isinstance(desktop, dict) and desktop.get("command") == CMD and desktop.get("args") == ARGS:
-        header_re = re.compile(
-            r"""^[ \t]*\[[ \t]*(["']?)mcp_servers\1[ \t]*\.[ \t]*(["']?)desktop\2[ \t]*\][ \t]*(#.*)?$"""
+        desktop_table_re = re.compile(
+            r"""^[ \t]*\[{1,2}[ \t]*(["']?)mcp_servers\1[ \t]*\.[ \t]*(["']?)desktop\2(?:[ \t]*\.|[ \t]*\])"""
         )
         any_table_re = re.compile(r"^[ \t]*\[")
         out_lines = []
         skipping = False
         for line in raw.splitlines(keepends=True):
+            stripped = line.rstrip("\r\n")
+            if desktop_table_re.match(stripped):
+                skipping = True
+                continue
             if skipping:
                 if any_table_re.match(line):
                     skipping = False
                     out_lines.append(line)
                 continue
-            if header_re.match(line.rstrip("\r\n")):
-                skipping = True
-                continue
             out_lines.append(line)
         updated = "".join(out_lines)
         updated = re.sub(r"\n{3,}", "\n\n", updated).lstrip("\n")
-        tomllib.loads(updated) if updated.strip() else {}
+        parsed = tomllib.loads(updated) if updated.strip() else {}
+        norm_parsed = copy.deepcopy(parsed)
+        if norm_parsed.get("mcp_servers") == {}:
+            norm_parsed.pop("mcp_servers", None)
+        expected = copy.deepcopy(doc)
+        exp_servers = expected.get("mcp_servers")
+        if isinstance(exp_servers, dict):
+            exp_servers.pop("desktop", None)
+            if not exp_servers:
+                expected.pop("mcp_servers", None)
+        if norm_parsed != expected:
+            raise RuntimeError("Codex config removal would alter unrelated keys; refusing to overwrite")
         atomic_write(codex_cfg, updated)
 PY
 }
@@ -1022,11 +1034,12 @@ MemoryMax=${SPACE_MEM_CAP}
 MemorySwapMax=${SPACE_SWAP_CAP}
 EOF
 
-  # Phone-tuned sysctl (preserves headless-phone's kernel.pid_max=32768 & vm.max_map_count=1048576)
+  # Phone-tuned sysctl (preserves headless-phone's kernel.pid_max=32768 & vm.max_map_count=1048576;
+  # intentionally omits kernel.panic_on_oops so non-fatal vendor/mainline driver oopses do not
+  # reboot the phone or exhaust A/B boot tries before mark-boot-ok)
   write_file /etc/sysctl.d/95-t3os-headless.conf 0644 <<'EOF'
 # Managed by headless-phone examples/t3os/setup.sh
 kernel.panic = 10
-kernel.panic_on_oops = 1
 fs.inotify.max_user_watches = 524288
 fs.inotify.max_user_instances = 1024
 EOF

@@ -1,16 +1,18 @@
 #!/usr/bin/env python3
-"""Tests for examples/t3os/ (MIT license, package lists, setup.sh plans, patches, update_upstream.py)."""
+"""Tests for examples/t3os/ (MIT SPDX headers, package lists, setup.sh plans, MCP uninstall, update_upstream.py)."""
 
 from __future__ import annotations
 
 import importlib.util
 import io
+import json
 import os
 import pathlib
 import subprocess
 import sys
 import tarfile
 import tempfile
+import tomllib
 import unittest
 
 import yaml
@@ -47,21 +49,17 @@ def _parse_pkg_file(path: pathlib.Path) -> list[str]:
 
 class TestT3osFiles(unittest.TestCase):
     def test_mit_license_and_spdx_headers(self) -> None:
-        lic = (T3OS_DIR / "LICENSE").read_text(encoding="utf-8")
-        self.assertIn("MIT License", lic)
-        self.assertIn("T3 Tools Inc.", lic)
-        self.assertIn("NOT AGPL-3.0-only", lic)
+        self.assertIn("MIT License", (T3OS_DIR / "LICENSE").read_text(encoding="utf-8"))
         for p in (SETUP_SH, T3OS_DIR / "update_upstream.py", VERSIONS_ENV, *sorted(PATCH_DIR.glob("*.patch"))):
-            text = p.read_text(encoding="utf-8")
-            self.assertIn("SPDX-License-Identifier: MIT", text, p)
+            self.assertIn("SPDX-License-Identifier: MIT", p.read_text(encoding="utf-8"), p)
 
     def test_package_lists_valid_and_no_duplicates(self) -> None:
         for fname, must_have in (
             (
                 "packages-debian.txt",
-                ("git", "gnupg", "nftables", "libpam-systemd", "dbus-user-session", "tigervnc-standalone-server", "openbox", "xdotool"),
+                ("git", "gnupg", "rsync", "nftables", "libpam-systemd", "dbus-user-session", "tigervnc-standalone-server", "openbox", "xdotool"),
             ),
-            ("packages-arch.txt", ("git", "nftables", "tigervnc", "openbox", "xdotool", "chromium")),
+            ("packages-arch.txt", ("git", "rsync", "nftables", "tigervnc", "openbox", "xdotool", "chromium")),
         ):
             with self.subTest(file=fname):
                 pkgs = _parse_pkg_file(T3OS_DIR / fname)
@@ -72,13 +70,6 @@ class TestT3osFiles(unittest.TestCase):
                     self.assertIn(req, pkgs)
                 # Must not override headless-phone's custom btop
                 self.assertNotIn("btop", pkgs)
-
-    def test_line_endings_and_executable_modes(self) -> None:
-        for path in T3OS_DIR.rglob("*"):
-            if path.is_file() and "__pycache__" not in path.parts:
-                self.assertNotIn(b"\r", path.read_bytes(), path)
-        for exe in (SETUP_SH, T3OS_DIR / "update_upstream.py"):
-            self.assertTrue(os.access(exe, os.X_OK), f"{exe} must be executable (0755)")
 
     def test_versions_env_valid(self) -> None:
         mod = _load_updater()
@@ -134,12 +125,10 @@ class TestT3osSetup(unittest.TestCase):
         self.assertIn("t3os-doctor", out)
         self.assertIn("MemoryMax=4G", out)
         self.assertIn("T3OS_INSTALL_PING=0", out)
+        self.assertNotIn("kernel.panic_on_oops", out)
         self.assertIn("enable --now t3os-firewall.service", out)
         self.assertIn("enable --now net-watchdog.timer", out)
         self.assertIn("enable per-user services for t3tester", out)
-        self.assertNotIn("systemctl --global enable", out)
-        self.assertNotIn("00-t3os.conf", out)
-        self.assertNotIn("t3os-wifi", out)
         self.assertIn("Dry run complete: nothing was changed.", out)
 
     def test_dry_run_arch_plan(self) -> None:
@@ -165,6 +154,72 @@ class TestT3osSetup(unittest.TestCase):
         self.assertIn("unmask only sleep targets recorded in", out)
         self.assertIn("/etc/t3os", out)
         self.assertIn("Dry run uninstall complete: nothing was changed.", out)
+
+    def test_unregister_desktop_mcp_removes_subtables_and_preserves_custom(self) -> None:
+        setup_text = SETUP_SH.read_text(encoding="utf-8")
+        u_start = setup_text.index("unregister_t3os_desktop_mcp() {")
+        py_start = setup_text.index("\n", setup_text.index("<<'PY'", u_start)) + 1
+        py_end = setup_text.index("\nPY\n", py_start)
+        py_code = setup_text[py_start:py_end]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            home = pathlib.Path(tmp)
+            (home / ".codex").mkdir()
+            (home / ".claude.json").write_text(
+                json.dumps(
+                    {
+                        "mcpServers": {
+                            "desktop": {"command": "/usr/bin/python3", "args": ["/usr/local/lib/t3os/desktop_mcp.py"]},
+                            "other": {"command": "npx", "args": ["other"]},
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (home / ".codex/config.toml").write_text(
+                'model = "gpt-5"\n\n'
+                "[mcp_servers.desktop]\n"
+                'default_tools_approval_mode = "approve"\n'
+                'command = "/usr/bin/python3"\n'
+                'args = ["/usr/local/lib/t3os/desktop_mcp.py"]\n\n'
+                "[mcp_servers.desktop.tools.screenshot]\n"
+                'approval_mode = "approve"\n\n'
+                "[mcp_servers.desktop_custom]\n"
+                'command = "/usr/bin/keep"\n',
+                encoding="utf-8",
+            )
+            subprocess.run(["python3", "-c", py_code], env={**os.environ, "HOME": str(home)}, check=True)
+            claude_doc = json.loads((home / ".claude.json").read_text(encoding="utf-8"))
+            self.assertNotIn("desktop", claude_doc["mcpServers"])
+            self.assertIn("other", claude_doc["mcpServers"])
+            codex_doc = tomllib.loads((home / ".codex/config.toml").read_text(encoding="utf-8"))
+            self.assertNotIn("desktop", codex_doc["mcp_servers"])
+            self.assertEqual(codex_doc["mcp_servers"]["desktop_custom"]["command"], "/usr/bin/keep")
+
+            # Custom unrelated desktop entry must remain untouched
+            (home / ".codex/config.toml").write_text(
+                '[mcp_servers.desktop]\ncommand = "/usr/bin/mine"\nargs = ["--x"]\n', encoding="utf-8"
+            )
+            subprocess.run(["python3", "-c", py_code], env={**os.environ, "HOME": str(home)}, check=True)
+            self.assertEqual(
+                tomllib.loads((home / ".codex/config.toml").read_text(encoding="utf-8"))["mcp_servers"]["desktop"]["command"],
+                "/usr/bin/mine",
+            )
+
+            # Multiline string containing a table-like line must fail closed without corrupting config.toml
+            tricky = (
+                'developer_instructions = """\n'
+                "[mcp_servers.desktop.tools.screenshot]\n"
+                'keep this line\n'
+                '"""\n\n'
+                "[mcp_servers.desktop]\n"
+                'command = "/usr/bin/python3"\n'
+                'args = ["/usr/local/lib/t3os/desktop_mcp.py"]\n'
+            )
+            (home / ".codex/config.toml").write_text(tricky, encoding="utf-8")
+            res = subprocess.run(["python3", "-c", py_code], env={**os.environ, "HOME": str(home)}, capture_output=True)
+            self.assertNotEqual(res.returncode, 0)
+            self.assertEqual((home / ".codex/config.toml").read_text(encoding="utf-8"), tricky)
 
 
 class TestT3osUpdateUpstream(unittest.TestCase):

@@ -438,19 +438,12 @@ export function isKnownKismetIncompatibleRef(ref: string): boolean {
 }
 
 /**
- * Return true if a release tag is known to predate examples/t3os/ (v0.1.0 through v0.8.0).
- * Tags >= v0.8.1 (such as v0.9.0) and 40-char commit SHAs are allowed; on-device bootstrap also
- * verifies examples/t3os/setup.sh exists inside the SHA-256-verified archive.
+ * Return true if a release tag is known to predate examples/t3os/ (< v0.9.0, i.e. v0.1.0 through v0.8.x).
+ * Tags >= v0.9.0 and 40-char commit SHAs are allowed; on-device bootstrap also verifies
+ * examples/t3os/setup.sh exists inside the SHA-256-verified archive.
  */
 export function isKnownT3osIncompatibleRef(ref: string): boolean {
-  const trimmed = ref.trim();
-  const m = /^v(\d+)\.(\d+)(?:\.(\d+))?(?:[-+].*)?$/.exec(trimmed);
-  if (!m) return false;
-  const major = Number.parseInt(m[1]!, 10);
-  const minor = Number.parseInt(m[2]!, 10);
-  const patch = m[3] !== undefined ? Number.parseInt(m[3], 10) : 0;
-  if (major !== 0) return false;
-  return minor < 8 || (minor === 8 && patch === 0);
+  return isSemverAtLeast(ref, 0, 9, 0) === false;
 }
 
 const AUTO_BOOTCTRL_MIN_RELEASE: Partial<Record<string, { minor: number; label: string }>> = {
@@ -1040,7 +1033,7 @@ export function validateHeadlessConfig(
       errors.push("t3os recipe bootstrap requires a pinned release tag or 40-char commit SHA.");
     } else if (isKnownT3osIncompatibleRef(pinnedRef)) {
       errors.push(
-        `Pinned t3os archive '${pinnedRef}' predates examples/t3os/ (added after v0.8.0). Pin a release tag >= v0.9.0 or a 40-char commit SHA containing examples/t3os/setup.sh.`
+        `Pinned t3os archive '${pinnedRef}' predates examples/t3os/ (added in v0.9.0). Pin a release tag >= v0.9.0 or a 40-char commit SHA containing examples/t3os/setup.sh.`
       );
     }
     if (!SHA256_HEX_RE.test(cfg.t3os.pinnedArchiveSha256.trim())) {
