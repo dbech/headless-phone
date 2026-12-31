@@ -495,25 +495,28 @@ if codex_cfg.is_file():
         doc = {}
     desktop = (doc.get("mcp_servers") or {}).get("desktop") if isinstance(doc, dict) else None
     if isinstance(desktop, dict) and desktop.get("command") == CMD and desktop.get("args") == ARGS:
-        header_re = re.compile(
-            r"""^[ \t]*\[[ \t]*(["']?)mcp_servers\1[ \t]*\.[ \t]*(["']?)desktop\2[ \t]*\][ \t]*(#.*)?$"""
+        desktop_table_re = re.compile(
+            r"""^[ \t]*\[{1,2}[ \t]*(["']?)mcp_servers\1[ \t]*\.[ \t]*(["']?)desktop\2(?:\[|\s*\.|\s*\])"""
         )
         any_table_re = re.compile(r"^[ \t]*\[")
         out_lines = []
         skipping = False
         for line in raw.splitlines(keepends=True):
+            stripped = line.rstrip("\r\n")
+            if desktop_table_re.match(stripped):
+                skipping = True
+                continue
             if skipping:
                 if any_table_re.match(line):
                     skipping = False
                     out_lines.append(line)
                 continue
-            if header_re.match(line.rstrip("\r\n")):
-                skipping = True
-                continue
             out_lines.append(line)
         updated = "".join(out_lines)
         updated = re.sub(r"\n{3,}", "\n\n", updated).lstrip("\n")
-        tomllib.loads(updated) if updated.strip() else {}
+        parsed = tomllib.loads(updated) if updated.strip() else {}
+        if isinstance(parsed.get("mcp_servers"), dict) and "desktop" in parsed["mcp_servers"]:
+            raise RuntimeError("residual [mcp_servers.desktop] entry remained after removal")
         atomic_write(codex_cfg, updated)
 PY
 }
@@ -1022,11 +1025,12 @@ MemoryMax=${SPACE_MEM_CAP}
 MemorySwapMax=${SPACE_SWAP_CAP}
 EOF
 
-  # Phone-tuned sysctl (preserves headless-phone's kernel.pid_max=32768 & vm.max_map_count=1048576)
+  # Phone-tuned sysctl (preserves headless-phone's kernel.pid_max=32768 & vm.max_map_count=1048576;
+  # intentionally omits kernel.panic_on_oops so non-fatal vendor/mainline driver oopses do not
+  # reboot the phone or exhaust A/B boot tries before mark-boot-ok)
   write_file /etc/sysctl.d/95-t3os-headless.conf 0644 <<'EOF'
 # Managed by headless-phone examples/t3os/setup.sh
 kernel.panic = 10
-kernel.panic_on_oops = 1
 fs.inotify.max_user_watches = 524288
 fs.inotify.max_user_instances = 1024
 EOF

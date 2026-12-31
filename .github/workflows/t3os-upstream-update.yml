@@ -231,9 +231,10 @@ jobs:
               cat > "${PR_BODY}" <<EOF
           Updates pinned upstream \`pingdotgg/t3os\` from \`v${OLD_VER}\` to \`${NEW_TAG}\` (${RELEASE_URL}).
 
+          - Upstream diff: https://github.com/pingdotgg/t3os/compare/v${OLD_VER}...${NEW_TAG}
           - Verified commit: \`${VERIFIED_COMMIT}\`
           - Verified tarball SHA-256: \`${VERIFIED_TARBALL_SHA256}\`
-          - All MIT patches under \`examples/t3os/patches/\` applied cleanly with \`--fuzz=0\` and \`tests/test_t3os_recipe.py\` passed.
+          - All MIT patches under \`examples/t3os/patches/\` applied cleanly with \`--fuzz=0\`, all required upstream files were verified present, and \`tests/test_t3os_recipe.py\` passed.
           EOF
               gh pr create \
                 --base master \

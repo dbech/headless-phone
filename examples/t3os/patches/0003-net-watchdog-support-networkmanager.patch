@@ -1,17 +1,30 @@
 SPDX-License-Identifier: MIT
 From: headless-phone contributors
-Subject: [PATCH 3/4] net-watchdog: support NetworkManager when netplan is absent
+Subject: [PATCH 3/4] net-watchdog: support NetworkManager and skip offline/AP phones
 
-Fall back to NetworkManager (nmcli / systemctl) on distributions without
-netplan (such as Arch Linux ARM), and guard against missing tailscale binary.
+- Fall back to NetworkManager (nmcli / systemctl) on distributions without
+  netplan (such as Arch Linux ARM), and guard against missing tailscale binary.
+- Skip network restarts when headless-wifi-ap.service is active or no default
+  route exists (offline / LAN-only / AP-mode phones) so live SSH/AP sessions
+  are not dropped.
 
+diff --git a/stick/root/usr/local/sbin/net-watchdog b/stick/root/usr/local/sbin/net-watchdog
+index 7485dc6..5ffe192 100755
 --- a/stick/root/usr/local/sbin/net-watchdog
 +++ b/stick/root/usr/local/sbin/net-watchdog
-@@ -4,13 +4,21 @@
+@@ -4,6 +4,21 @@
  # Try HTTPS when the network filters ping. Never reboot on a network outage.
  count_file=/run/net-watchdog.count
  restart_tailscale() { ! systemctl -q is-enabled tailscaled || systemctl restart tailscaled; }
 +recover_network() {
++  # Offline / LAN-island / Wi-Fi AP phones intentionally have no internet default route;
++  # do not disrupt live SSH or AP clients when no default route or AP mode is active.
++  if systemctl -q is-active headless-wifi-ap.service 2>/dev/null; then
++    return 0
++  fi
++  if [ -z "$(ip route show default 2>/dev/null)" ]; then
++    return 0
++  fi
 +  if command -v netplan >/dev/null 2>&1 && ls /etc/netplan/*.yaml >/dev/null 2>&1; then
 +    netplan apply
 +  elif command -v nmcli >/dev/null 2>&1 && systemctl -q is-enabled NetworkManager; then
@@ -21,7 +34,7 @@ netplan (such as Arch Linux ARM), and guard against missing tailscale binary.
  gw=$(ip route show default | awk '{print $3; exit}')
  if { [ -n "$gw" ] && ping -c1 -W3 "$gw" >/dev/null 2>&1; } ||
     ping -c1 -W3 1.1.1.1 >/dev/null 2>&1 ||
-    curl -s --max-time 8 -o /dev/null https://pkgs.tailscale.com; then
+@@ -11,6 +26,7 @@ if { [ -n "$gw" ] && ping -c1 -W3 "$gw" >/dev/null 2>&1; } ||
    echo 0 >"$count_file"
    # NeedsLogin is a box built without a Tailscale key. NeedsMachineAuth waits for an
    # admin of the tailnet, and Stopped is `tailscale down`. A restart helps none of them.
@@ -29,7 +42,7 @@ netplan (such as Arch Linux ARM), and guard against missing tailscale binary.
    tailscale status --json 2>/dev/null | grep -Eq '"BackendState": "(Running|NeedsLogin|NeedsMachineAuth|Stopped)"' ||
      restart_tailscale
    exit 0
-@@ -20,6 +28,6 @@ echo "$n" >"$count_file"
+@@ -20,6 +36,6 @@ echo "$n" >"$count_file"
  logger -t net-watchdog "network check failed ($n)"
  # Repeat the repairs during a long outage.
  case $((n % 8)) in

@@ -438,9 +438,9 @@ export function isKnownKismetIncompatibleRef(ref: string): boolean {
 }
 
 /**
- * Return true if a release tag is known to predate examples/t3os/ (v0.1.0 through v0.8.0).
- * Tags >= v0.8.1 (such as v0.9.0) and 40-char commit SHAs are allowed; on-device bootstrap also
- * verifies examples/t3os/setup.sh exists inside the SHA-256-verified archive.
+ * Return true if a release tag is known to predate examples/t3os/ (< v0.9.0, i.e. v0.1.0 through v0.8.x).
+ * Tags >= v0.9.0 and 40-char commit SHAs are allowed; on-device bootstrap also verifies
+ * examples/t3os/setup.sh exists inside the SHA-256-verified archive.
  */
 export function isKnownT3osIncompatibleRef(ref: string): boolean {
   const trimmed = ref.trim();
@@ -448,9 +448,8 @@ export function isKnownT3osIncompatibleRef(ref: string): boolean {
   if (!m) return false;
   const major = Number.parseInt(m[1]!, 10);
   const minor = Number.parseInt(m[2]!, 10);
-  const patch = m[3] !== undefined ? Number.parseInt(m[3], 10) : 0;
   if (major !== 0) return false;
-  return minor < 8 || (minor === 8 && patch === 0);
+  return minor < 9;
 }
 
 const AUTO_BOOTCTRL_MIN_RELEASE: Partial<Record<string, { minor: number; label: string }>> = {

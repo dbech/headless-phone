@@ -278,6 +278,46 @@ def _safe_extract_tarball(tarball: pathlib.Path, dest: pathlib.Path) -> pathlib.
     return dest_resolved / next(iter(top_dirs))
 
 
+# Source paths required by examples/t3os/setup.sh inside the patched upstream tree.
+REQUIRED_UPSTREAM_PATHS: tuple[str, ...] = (
+    "stick/install-linux-user.sh",
+    "stick/root/usr/local/bin/t3os",
+    "stick/root/usr/local/bin/t3os-space",
+    "stick/root/usr/local/bin/t3os-update-agents",
+    "stick/root/usr/local/bin/google-chrome",
+    "stick/root/usr/local/lib/t3os/panel",
+    "stick/root/usr/local/lib/t3os/release",
+    "stick/root/usr/local/lib/t3os/agent-shell.sh",
+    "stick/root/usr/local/lib/t3os/desktop_mcp.py",
+    "stick/root/usr/local/lib/t3os/wait_button.py",
+    "stick/root/usr/local/sbin/net-watchdog",
+    "stick/root/etc/t3os/firewall.nft",
+    "stick/root/etc/systemd/system/t3os-firewall.service",
+    "stick/root/etc/systemd/system/net-watchdog.service",
+    "stick/root/etc/systemd/system/net-watchdog.timer",
+    "stick/root/etc/security/limits.d/90-t3os.conf",
+    "stick/root/etc/systemd/user.conf.d/90-t3os.conf",
+    "stick/root/etc/tmpfiles.d/t3os-spaces.conf",
+    "stick/root/etc/systemd/user/t3os-display.service",
+    "stick/root/etc/systemd/user/t3os-wm.service",
+    "stick/root/etc/systemd/user/t3os-panel.service",
+    "stick/root/etc/systemd/user/t3os-spaced.service",
+    "stick/root/etc/systemd/user/t3os-update-agents.service",
+    "stick/root/etc/systemd/user/t3os-update-agents.timer",
+    "stick/root/usr/local/share/t3os",
+    "stick/root/usr/local/share/fonts/t3os",
+    "stick/root/usr/local/share/themes/t3os",
+    "stick/root/usr/local/share/applications/com.google.Chrome.desktop",
+    "stick/root/usr/local/share/applications/t3os-chrome.desktop",
+    "stick/root/etc/xdg/t3os/Xresources",
+    "stick/root/etc/xdg/t3os/openbox-menu.xml",
+    "stick/root/etc/xdg/t3os/tint2rc",
+    "stick/root/etc/gtk-3.0/settings.ini",
+    "stick/root/etc/gtk-4.0/settings.ini",
+    "stick/root/usr/share/glib-2.0/schemas/90_t3os.gschema.override",
+)
+
+
 def verify_patches_against_tarball(tarball: pathlib.Path, patch_dir: pathlib.Path) -> tuple[bool, str]:
     patches = sorted(patch_dir.glob("*.patch"))
     if not patches:
@@ -297,7 +337,10 @@ def verify_patches_against_tarball(tarball: pathlib.Path, patch_dir: pathlib.Pat
             if proc.returncode != 0:
                 msg = (proc.stderr or proc.stdout).decode("utf-8", errors="replace").strip()
                 return False, f"patch {p.name} failed (--fuzz=0):\n{msg[:_MAX_ERROR_CHARS]}"
-    return True, f"all {len(patches)} patches applied cleanly (--fuzz=0)"
+        missing = [rel for rel in REQUIRED_UPSTREAM_PATHS if not (src_dir / rel).exists()]
+        if missing:
+            return False, f"patched upstream tree missing required path(s): {', '.join(missing[:10])}"
+    return True, f"all {len(patches)} patches applied cleanly (--fuzz=0) and all {len(REQUIRED_UPSTREAM_PATHS)} required paths present"
 
 
 def _write_github_output(path: pathlib.Path, items: dict[str, str]) -> None:
