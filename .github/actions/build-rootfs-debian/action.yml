@@ -37,62 +37,7 @@ runs:
 
     - name: Verify boot bundle or prepare verification modules archive
       id: modules
-      shell: bash
-      run: |
-        set -euo pipefail
-
-        mkdir -p "out/${DEVICE}/boot"
-        if [[ "${PACKAGE_SOURCES:-false}" == "true" ]]; then
-          BUNDLE_DIR="out/ci/boot-bundle-${DEVICE}"
-          BUNDLE_TAR="${BUNDLE_DIR}/headless-phone-boot-${DEVICE}.tar.zst"
-
-          (cd "${BUNDLE_DIR}" && sha256sum -c SHA256SUMS.txt)
-          tar --zstd -xf "${BUNDLE_TAR}" -C "out/${DEVICE}/boot"
-          (cd "out/${DEVICE}/boot" && sha256sum -c SHA256SUMS.txt)
-          MODULES_SOURCE="fresh-kernel-build"
-        elif [[ "${GITHUB_REF:-}" == refs/tags/v* ]]; then
-          echo "ERROR: release tag builds require PACKAGE_SOURCES=true and a real boot-bundle artifact." >&2
-          exit 1
-        else
-          # Verification-only CI builds (PRs, non-tag master pushes, or manual package_sources=false)
-          # do not upload downloadable rootfs images or store GPL kernel modules in cross-run caches.
-          echo "Preparing minimal verification-only boot & modules stub (no binary rootfs artifact will be uploaded)."
-          TMP_MOD="$(mktemp -d /tmp/ci-verify-mod-XXXXXX)"
-          trap 'rm -rf "${TMP_MOD}"' EXIT
-          mkdir -p "${TMP_MOD}/lib/modules/0.0.0-ci-verify"
-          : > "${TMP_MOD}/lib/modules/0.0.0-ci-verify/modules.dep"
-          : > "${TMP_MOD}/lib/modules/0.0.0-ci-verify/modules.order"
-          : > "${TMP_MOD}/lib/modules/0.0.0-ci-verify/modules.builtin"
-          tar --zstd -cf "out/${DEVICE}/boot/modules-0.0.0-ci-verify.tar.zst" -C "${TMP_MOD}" lib
-          truncate -s 4096 "out/${DEVICE}/boot/boot.img"
-          python3 - "out/${DEVICE}/boot/boot-manifest.json" "${DEVICE}" <<'PY'
-        import json, pathlib, sys
-        pathlib.Path(sys.argv[1]).write_text(
-            json.dumps(
-                {
-                    "schema_version": 1,
-                    "device": sys.argv[2],
-                    "kernel_release": "0.0.0-ci-verify",
-                    "images": [{"partition": "boot", "file": "boot.img", "size": 4096}],
-                },
-                indent=2,
-            ) + "\n",
-            encoding="utf-8",
-        )
-        PY
-          (
-            cd "out/${DEVICE}/boot"
-            LC_ALL=C sha256sum boot.img boot-manifest.json modules-0.0.0-ci-verify.tar.zst > SHA256SUMS.txt
-          )
-          MODULES_SOURCE="ci-verify-stub"
-        fi
-
-        MOD_FOUND="$(find "out/${DEVICE}/boot" -maxdepth 1 -name 'modules-*.tar.zst' -print -quit)"
-        test -s "${MOD_FOUND}"
-        test -f "out/${DEVICE}/boot/boot-manifest.json"
-        test -f "out/${DEVICE}/boot/SHA256SUMS.txt"
-        ls -lh "out/${DEVICE}/boot"
-        echo "source=${MODULES_SOURCE}" | tee -a "${GITHUB_OUTPUT}"
+      uses: ./.github/actions/prepare-boot-bundle
 
     - name: Build Debian arm64 rootfs natively
       shell: bash
@@ -103,69 +48,27 @@ runs:
 
         # shellcheck source=/dev/null
         source packages/VERSIONS.env
-        # shellcheck source=/dev/null
-        source packages/btop/VERSIONS.env
 
+        REPO_ROOT="${GITHUB_WORKSPACE:-${PWD}}"
+        ACTIONS_DIR="${GITHUB_ACTION_PATH:+${GITHUB_ACTION_PATH}/..}"
+        ACTIONS_DIR="${ACTIONS_DIR:-${REPO_ROOT}/.github/actions}"
         INSTALL_DOCKER="${INPUT_INSTALL_DOCKER:-1}"
         APT_REPO_URL="${APT_REPO_URL_VAR:-${APT_REPO_URL_DEFAULT}}"
+        APT_REPO_URL="${APT_REPO_URL%/}"
         HEADLESS_VERSION=""
-        BTOP_DEB_PATH=""
-        LIVE_APT_TMP=""
-        trap 'rm -rf "${LIVE_APT_TMP}"' EXIT
+        BTOP_STAGE_TMP="$(mktemp -d /tmp/ci-live-apt-XXXXXX)"
+        trap 'rm -rf "${BTOP_STAGE_TMP}"' EXIT
+        chmod 0700 "${BTOP_STAGE_TMP}"
 
+        FETCH_ARGS=(--distro debian --repo-url "${APT_REPO_URL}" --dest-dir "${BTOP_STAGE_TMP}")
         if [[ "${GITHUB_REF:-}" == refs/tags/v* ]]; then
           HEADLESS_VERSION="${GITHUB_REF_NAME}"
-          # On release tags, consume the exact GPG-verified btop .deb from the live
-          # signed APT repository so released rootfs images and the APT repo always
-          # ship byte-for-byte identical package bytes.
-          LIVE_APT_TMP="$(mktemp -d /tmp/ci-live-apt-XXXXXX)"
-          chmod 0700 "${LIVE_APT_TMP}"
-          python3 apt/build_repo.py \
-            --fetch-live-url "${APT_REPO_URL}" \
-            --public-key "${PWD}/rootfs/overlay/etc/headless-phone/apt/headless-phone.asc" \
-            --output-dir "${LIVE_APT_TMP}" \
-            --suite trixie \
-            --component main \
-            --arch arm64 \
-            --require-unexpired \
-            --package "btop=${BTOP_DEB_VERSION}"
-          BTOP_DEB_PATH="${LIVE_APT_TMP}/debs/btop_${BTOP_DEB_VERSION}_arm64.deb"
-          if [[ ! -s "${BTOP_DEB_PATH}" ]]; then
-            echo "ERROR: live signed APT repo (${APT_REPO_URL}) does not contain btop_${BTOP_DEB_VERSION}_arm64.deb; publish APT repo before tagging release." >&2
-            exit 1
-          fi
-        else
-          if [[ -n "${GITHUB_SHA:-}" ]]; then
-            HEADLESS_VERSION="git-${GITHUB_SHA:0:12}"
-          fi
-          # Reuse GPG-verified live R2 btop .deb on non-tag runs when InRelease-signed
-          # recipe-manifest.json matches so PR/push rootfs jobs skip redundant C++23
-          # compilation; fall back cleanly to building from source on any change or miss.
-          LOCAL_BTOP_RECIPE="$(python3 packages/btop/recipe_digest.py debian)"
-          LIVE_APT_TMP="$(mktemp -d /tmp/ci-live-apt-XXXXXX)"
-          chmod 0700 "${LIVE_APT_TMP}"
-          if python3 apt/build_repo.py \
-            --fetch-live-url "${APT_REPO_URL}" \
-            --public-key "${PWD}/rootfs/overlay/etc/headless-phone/apt/headless-phone.asc" \
-            --output-dir "${LIVE_APT_TMP}" \
-            --suite trixie \
-            --component main \
-            --arch arm64 \
-            --require-unexpired \
-            --recover-from-by-hash \
-            --package "btop=${BTOP_DEB_VERSION}" \
-            --require-recipe-digest "btop=${LOCAL_BTOP_RECIPE}" && \
-            python3 packages/btop/recipe_digest.py match-apt-manifest \
-              --manifest "${LIVE_APT_TMP}/dists/trixie/main/binary-arm64/recipe-manifest.json" \
-              --version "${BTOP_DEB_VERSION}" \
-              --recipe-sha256 "${LOCAL_BTOP_RECIPE}" \
-              --deb-path "${LIVE_APT_TMP}/debs/btop_${BTOP_DEB_VERSION}_arm64.deb" >/dev/null; then
-            BTOP_DEB_PATH="${LIVE_APT_TMP}/debs/btop_${BTOP_DEB_VERSION}_arm64.deb"
-            echo "Reusing GPG-verified live APT btop_${BTOP_DEB_VERSION}_arm64.deb (InRelease-signed recipe ${LOCAL_BTOP_RECIPE} unchanged)."
-          else
-            echo "Live APT btop reuse unavailable or recipe changed; building btop from source."
-          fi
+          FETCH_ARGS+=(--strict-release)
+        elif [[ -n "${GITHUB_SHA:-}" ]]; then
+          HEADLESS_VERSION="git-${GITHUB_SHA:0:12}"
         fi
+        BTOP_DEB_PATH="$(bash "${ACTIONS_DIR}/scripts/fetch-live-btop.sh" "${FETCH_ARGS[@]}")"
+
         sudo env \
           OUT_DIR="${PWD}/out/${DEVICE}" \
           BOOTSTRAP_MODE=root \
@@ -190,16 +93,16 @@ runs:
         # shellcheck source=/dev/null
         source "packages/VERSIONS.env"
         # shellcheck source=/dev/null
-        source "packages/btop/VERSIONS.env"
-        # shellcheck source=/dev/null
         source "devices/${DEVICE}/device.env"
 
+        REPO_ROOT="${GITHUB_WORKSPACE:-${PWD}}"
+        ACTIONS_DIR="${GITHUB_ACTION_PATH:+${GITHUB_ACTION_PATH}/..}"
+        ACTIONS_DIR="${ACTIONS_DIR:-${REPO_ROOT}/.github/actions}"
         APT_REPO_URL="${APT_REPO_URL_VAR:-${APT_REPO_URL_DEFAULT}}"
-        DEFAULT_GS101_RUNTIME="0"
+        APT_REPO_URL="${APT_REPO_URL%/}"
         DEFAULT_PIXEL_ACCEL_RUNTIME="0"
         DEFAULT_LGA_RUNTIME="0"
         if [[ "${DEVICE_SOC:-}" == "gs101" ]]; then
-          DEFAULT_GS101_RUNTIME="1"
           DEFAULT_PIXEL_ACCEL_RUNTIME="1"
         elif [[ "${DEVICE_SOC:-}" == "lga" ]]; then
           DEFAULT_PIXEL_ACCEL_RUNTIME="1"
@@ -223,80 +126,32 @@ runs:
         test -s "${DEBS_DIR}/SHA256SUMS.txt"
         (cd "${DEBS_DIR}" && sha256sum -c SHA256SUMS.txt)
 
-        echo "--- Running e2fsck -fn ---"
-        e2fsck -fn "${RAW_IMG}"
+        bash "${ACTIONS_DIR}/scripts/verify-rootfs-image.sh" \
+          --distro debian \
+          --raw-img "${RAW_IMG}" \
+          --device "${DEVICE}" \
+          --modules-source "${MODULES_SOURCE:-fresh-kernel-build}" \
+          --repo-root "${REPO_ROOT}"
 
-        if [[ "${MODULES_SOURCE:-fresh-kernel-build}" == "ci-verify-stub" ]]; then
-          echo "--- Checking ext4 free-space headroom for real kernel modules (>= 128 MiB) ---"
-          DUMPE2FS_HDR="$(dumpe2fs -h "${RAW_IMG}" 2>/dev/null)"
-          FREE_BLOCKS="$(awk -F: '/^Free blocks:/ {gsub(/[[:space:]]/, "", $2); print $2}' <<<"${DUMPE2FS_HDR}")"
-          BLOCK_SIZE="$(awk -F: '/^Block size:/ {gsub(/[[:space:]]/, "", $2); print $2}' <<<"${DUMPE2FS_HDR}")"
-          FREE_BYTES=$(( FREE_BLOCKS * BLOCK_SIZE ))
-          FREE_MIB=$(( FREE_BYTES / 1048576 ))
-          echo "ext4 free headroom: ${FREE_MIB} MiB (${FREE_BLOCKS} x ${BLOCK_SIZE} B)"
-          if (( FREE_BYTES < 134217728 )); then
-            echo "ERROR: ext4 free headroom (${FREE_MIB} MiB) is below 128 MiB reserve needed for real kernel modules; bump ROOTFS_SIZE for ${DEVICE}" >&2
-            exit 1
-          fi
-        fi
+        image_stat() {
+          echo "Checking $1" >&2
+          debugfs -R "stat $1" "${RAW_IMG}"
+        }
+        check_file() {
+          image_stat "$1" | grep -Eq "Type:[[:space:]]+regular[[:space:]]+Mode:[[:space:]]+$2([[:space:]]|$)"
+        }
 
-        echo "--- Checking /etc/headless-phone/factory-user and home ownership (1000:1000) ---"
-        FACTORY_USER="$(debugfs -R 'cat /etc/headless-phone/factory-user' "${RAW_IMG}" | tr -d '[:space:]')"
-        echo "factory_user=${FACTORY_USER}"
-        test "${FACTORY_USER}" = "admin"
-        HOME_STAT="$(debugfs -R "stat /home/${FACTORY_USER}" "${RAW_IMG}")"
-        echo "${HOME_STAT}"
-        grep -Eq 'User:[[:space:]]+1000[[:space:]]+Group:[[:space:]]+1000' <<<"${HOME_STAT}"
-
-        echo "--- Checking /etc/headless-phone/device ---"
-        DEV_CONTENT="$(debugfs -R 'cat /etc/headless-phone/device' "${RAW_IMG}")"
-        echo "device=${DEV_CONTENT}"
-        test "${DEV_CONTENT}" = "${DEVICE}"
-
-        echo "--- Checking FHS hardware acceleration, radio, sensor, and compute tools ---"
-        tool_paths=(
-          /usr/bin/audio-ctl
-          /usr/bin/bt-ctl
-          /usr/bin/camera-ctl
-          /usr/bin/display-ctl
-          /usr/bin/flashlight
-          /usr/bin/gnss-ctl
-          /usr/bin/gpu-ctl
-          /usr/bin/gxp-ctl
-          /usr/bin/haptics-ctl
-          /usr/bin/hw-buttons
-          /usr/bin/hw-jpeg
-          /usr/bin/hw-status
-          /usr/bin/lm-ctl
-          /usr/bin/mfc-decode
-          /usr/bin/mfc-encode
-          /usr/bin/nfc-ctl
-          /usr/bin/sensors-ctl
-          /usr/bin/tof-range
-          /usr/bin/tpu-ctl
-          /usr/bin/uwb-ctl
-          /usr/bin/wireless-power
-          /usr/sbin/boot-ctl
-          /usr/sbin/brownout-guard
-          /usr/sbin/charge-limit
-          /usr/sbin/cloud-init-lite
-          /usr/sbin/display-off
-          /usr/sbin/firstboot-setup
-          /usr/sbin/headless-migrate-apt
-          /usr/sbin/mark-boot-ok
-          /usr/sbin/mount-vendor
-          /usr/sbin/power-metrics
-          /usr/sbin/usb-role
-        )
+        echo "--- Checking native hardware runtime workers/shims ---"
+        runtime_paths=()
         if [[ "${BUILD_CAMERA_RUNTIME}" == "1" ]]; then
-          tool_paths+=(
+          runtime_paths+=(
             /usr/lib/headless-phone/camera/headless-camera-worker
             /usr/lib/headless-phone/camera/shim/usf_spectral_api.so
             /usr/lib/headless-phone/camera/shim/libheadless_catpipe_shim.so
           )
         fi
         if [[ "${BUILD_TPU_RUNTIME}" == "1" ]]; then
-          tool_paths+=(
+          runtime_paths+=(
             /usr/lib/headless-phone/tpu/headless-tpu-worker
             /usr/lib/headless-phone/tpu/shim/libedgetpu_client.google.so
             /usr/lib/headless-phone/tpu/shim/libmetrics_logger.so
@@ -304,7 +159,7 @@ runs:
           )
         fi
         if [[ "${BUILD_LM_RUNTIME}" == "1" ]]; then
-          tool_paths+=(
+          runtime_paths+=(
             /usr/lib/headless-phone/lm/headless-lm-worker
             /usr/lib/headless-phone/lm/shim/libedgetpu_client.google.so
             /usr/lib/headless-phone/lm/shim/libbinder_ndk.so
@@ -318,50 +173,37 @@ runs:
           )
         fi
         if [[ "${BUILD_VPU_RUNTIME}" == "1" ]]; then
-          tool_paths+=(
-            /usr/lib/headless-phone/vpu/headless-vpu-worker
-          )
+          runtime_paths+=(/usr/lib/headless-phone/vpu/headless-vpu-worker)
         fi
         if [[ "${BUILD_GXP_RUNTIME}" == "1" ]]; then
-          tool_paths+=(
+          runtime_paths+=(
             /usr/lib/headless-phone/gxp/headless-gxp-worker
             /usr/lib/headless-phone/gxp/shim/libheadless_gxp_props.so
             /usr/lib/headless-phone/gxp/shim/gxp_metrics_logger.so
           )
         fi
         if [[ "${BUILD_GPU_RUNTIME}" == "1" ]]; then
-          tool_paths+=(
-            /usr/lib/headless-phone/gpu/headless-gpu-worker
-          )
+          runtime_paths+=(/usr/lib/headless-phone/gpu/headless-gpu-worker)
         fi
         if [[ "${BUILD_SENSORS_RUNTIME}" == "1" ]]; then
-          tool_paths+=(
+          runtime_paths+=(
             /usr/lib/headless-phone/sensors/headless-sensors-worker
             /usr/lib/headless-phone/sensors/shim/libheadless_nobinder.so
           )
         fi
         if [[ "${BUILD_GNSS_RUNTIME}" == "1" ]]; then
-          tool_paths+=(
+          runtime_paths+=(
             /usr/lib/headless-phone/gnss/shim/libheadless_gnss_stubs.so
             /usr/lib/headless-phone/gnss/shim/libcom.android.tethering.connectivity_native.so
             /usr/lib/headless-phone/gnss/shim/libcustomgnss.so
             /usr/lib/headless-phone/gnss/shim/libsitril-gps.so
           )
         fi
-        for tool_path in "${tool_paths[@]}"; do
-          TOOL_STAT="$(debugfs -R "stat ${tool_path}" "${RAW_IMG}")"
-          echo "${tool_path}: $(grep -E 'Type:|Mode:' <<<"${TOOL_STAT}" | tr '\n' ' ')"
-          grep -Eq 'Type:[[:space:]]+regular' <<<"${TOOL_STAT}"
-          grep -Eq 'Mode:[[:space:]]+0755' <<<"${TOOL_STAT}"
+        for rt_path in "${runtime_paths[@]}"; do
+          check_file "${rt_path}" 0755
         done
-        for retired in /usr/sbin/os-upgrade /usr/local/sbin/os-upgrade /usr/sbin/apt-repo-sync; do
-          if debugfs -R "stat ${retired}" "${RAW_IMG}" 2>&1 | grep -Eq 'Type:[[:space:]]+'; then
-            echo "ERROR: retired Debian tool ${retired} should not exist" >&2
-            exit 1
-          fi
-        done
-        CLOUD_INIT_LINK_STAT="$(debugfs -R 'stat /usr/bin/cloud-init' "${RAW_IMG}")"
-        echo "/usr/bin/cloud-init: $(grep -E 'Type:|Fast link dest:' <<<"${CLOUD_INIT_LINK_STAT}" | tr '\n' ' ')"
+
+        CLOUD_INIT_LINK_STAT="$(image_stat /usr/bin/cloud-init)"
         grep -Eq 'Type:[[:space:]]+symlink' <<<"${CLOUD_INIT_LINK_STAT}"
         grep -Fq '/usr/sbin/cloud-init-lite' <<<"${CLOUD_INIT_LINK_STAT}"
         for cfg_path in \
@@ -375,60 +217,32 @@ runs:
           /usr/lib/systemd/system/mark-boot-ok.service \
           /usr/lib/systemd/system/mount-vendor.service \
           /usr/lib/systemd/system/usb-role.service \
-          /usr/lib/systemd/journald.conf.d/90-headless-phone.conf \
-          /usr/lib/systemd/logind.conf.d/90-headless-phone.conf; do
-          CFG_STAT="$(debugfs -R "stat ${cfg_path}" "${RAW_IMG}")"
-          echo "${cfg_path}: $(grep -E 'Type:|Mode:' <<<"${CFG_STAT}" | tr '\n' ' ')"
-          grep -Eq 'Type:[[:space:]]+regular' <<<"${CFG_STAT}"
-          grep -Eq 'Mode:[[:space:]]+0644' <<<"${CFG_STAT}"
-        done
-        for py_lib in \
-          /usr/lib/headless-phone/headless_bionic.py \
-          /usr/lib/headless-phone/headless_bootctrl.py \
-          /usr/lib/headless-phone/headless_bootimg.py \
-          /usr/lib/headless-phone/headless_apt_migrate.py; do
-          PY_LIB_STAT="$(debugfs -R "stat ${py_lib}" "${RAW_IMG}")"
-          grep -Eq 'Type:[[:space:]]+regular' <<<"${PY_LIB_STAT}"
-          grep -Eq 'Mode:[[:space:]]+0644' <<<"${PY_LIB_STAT}"
+          /usr/lib/sysctl.d/90-headless-phone.conf \
+          /usr/share/keyrings/headless-phone.asc \
+          /etc/apt/sources.list.d/headless-phone.sources \
+          /etc/apt/preferences.d/90-headless-phone; do
+          check_file "${cfg_path}" 0644
         done
 
         echo "--- Checking /usr/lib/sysctl.d/90-headless-phone.conf ---"
-        SYSCTL_STAT="$(debugfs -R 'stat /usr/lib/sysctl.d/90-headless-phone.conf' "${RAW_IMG}")"
-        grep -Eq 'Type:[[:space:]]+regular' <<<"${SYSCTL_STAT}"
-        grep -Eq 'Mode:[[:space:]]+0644' <<<"${SYSCTL_STAT}"
         SYSCTL_TXT="$(debugfs -R 'cat /usr/lib/sysctl.d/90-headless-phone.conf' "${RAW_IMG}")"
         grep -Fqx 'net.ipv4.ping_group_range = 0 2147483647' <<<"${SYSCTL_TXT}"
         grep -Fqx 'kernel.pid_max = 32768' <<<"${SYSCTL_TXT}"
         grep -Fqx 'vm.max_map_count = 1048576' <<<"${SYSCTL_TXT}"
-        ZSTD_STAT="$(debugfs -R 'stat /usr/bin/zstd' "${RAW_IMG}")"
-        grep -Eq 'Type:[[:space:]]+regular' <<<"${ZSTD_STAT}"
+        image_stat /usr/bin/zstd | grep -Eq 'Type:[[:space:]]+regular'
+        check_file /usr/bin/btop 0755
 
         if [[ -n "${DISABLE_SERVICES:-}" ]]; then
           echo "--- Checking profile-disabled services (${DISABLE_SERVICES}) ---"
           for dsvc in ${DISABLE_SERVICES}; do
-            if debugfs -R "stat /etc/systemd/system/multi-user.target.wants/${dsvc}" "${RAW_IMG}" 2>&1 | grep -Eq 'Type:[[:space:]]+(symlink|regular)'; then
+            if image_stat "/etc/systemd/system/multi-user.target.wants/${dsvc}" | grep -Eq 'Type:[[:space:]]+(symlink|regular)'; then
               echo "ERROR: disabled service ${dsvc} is still enabled in multi-user.target.wants" >&2
               exit 1
             fi
-            echo "  disabled OK: ${dsvc}"
           done
         fi
 
-        echo "--- Checking Pixel-aware btop binary and headless-phone APT repo config ---"
-        BTOP_STAT="$(debugfs -R 'stat /usr/bin/btop' "${RAW_IMG}")"
-        echo "${BTOP_STAT}"
-        grep -Eq 'Type:[[:space:]]+regular' <<<"${BTOP_STAT}"
-        grep -Eq 'Mode:[[:space:]]+0755' <<<"${BTOP_STAT}"
-
-        for apt_path in \
-          /usr/share/keyrings/headless-phone.asc \
-          /etc/apt/sources.list.d/headless-phone.sources \
-          /etc/apt/preferences.d/90-headless-phone; do
-          APT_STAT="$(debugfs -R "stat ${apt_path}" "${RAW_IMG}")"
-          echo "${apt_path}: $(grep -E 'Type:|Mode:' <<<"${APT_STAT}" | tr '\n' ' ')"
-          grep -Eq 'Type:[[:space:]]+regular' <<<"${APT_STAT}"
-          grep -Eq 'Mode:[[:space:]]+0644' <<<"${APT_STAT}"
-        done
+        echo "--- Checking headless-phone APT repo config ---"
         HP_APT_SRC="$(debugfs -R 'cat /etc/apt/sources.list.d/headless-phone.sources' "${RAW_IMG}")"
         echo "${HP_APT_SRC}"
         grep -Fq "${APT_REPO_URL}" <<<"${HP_APT_SRC}"
@@ -527,7 +341,11 @@ runs:
         source "packages/btop/VERSIONS.env"
         # shellcheck source=/dev/null
         source "devices/${DEVICE}/device.env"
+        REPO_ROOT="${GITHUB_WORKSPACE:-${PWD}}"
+        ACTIONS_DIR="${GITHUB_ACTION_PATH:+${GITHUB_ACTION_PATH}/..}"
+        ACTIONS_DIR="${ACTIONS_DIR:-${REPO_ROOT}/.github/actions}"
         APT_REPO_URL="${APT_REPO_URL_VAR:-${APT_REPO_URL_DEFAULT}}"
+        APT_REPO_URL="${APT_REPO_URL%/}"
 
         TMP_DPKG="$(mktemp -d /tmp/rootfs-dpkg-XXXXXX)"
         trap 'rm -rf "${TMP_DPKG}"' EXIT
@@ -615,16 +433,8 @@ runs:
           # Fetch exact Debian deb-src packages using a fully isolated temporary APT configuration.
           SRC_APT="${TMP_DPKG}/apt"
           SRC_DL="${TMP_DPKG}/debian-sources"
-          mkdir -p \
-            "${SRC_APT}/etc/apt/apt.conf.d" \
-            "${SRC_APT}/etc/apt/preferences.d" \
-            "${SRC_APT}/etc/apt/sources.list.d" \
-            "${SRC_APT}/state/lists/partial" \
-            "${SRC_APT}/cache/archives/partial" \
-            "${SRC_APT}/log" \
-            "${SRC_DL}"
-          : > "${SRC_APT}/etc/apt/apt.conf"
-          : > "${SRC_APT}/status"
+          mkdir -p "${SRC_DL}"
+          bash "${ACTIONS_DIR}/scripts/isolated-apt.sh" init "${SRC_APT}"
 
           cat > "${SRC_APT}/etc/apt/sources.list.d/debian-src.sources" <<EOF
         Types: deb-src
@@ -640,20 +450,7 @@ runs:
         Signed-By: /usr/share/keyrings/debian-archive-keyring.gpg
         EOF
 
-          cat > "${SRC_APT}/apt.conf" <<EOF
-        Acquire::Languages "none";
-        Dir::Etc "${SRC_APT}/etc/apt";
-        Dir::Etc::main "${SRC_APT}/etc/apt/apt.conf";
-        Dir::Etc::parts "${SRC_APT}/etc/apt/apt.conf.d";
-        Dir::Etc::sourcelist "/dev/null";
-        Dir::Etc::sourceparts "${SRC_APT}/etc/apt/sources.list.d";
-        Dir::State "${SRC_APT}/state";
-        Dir::State::status "${SRC_APT}/status";
-        Dir::Cache "${SRC_APT}/cache";
-        Dir::Log "${SRC_APT}/log";
-        EOF
-
-          APT_CONFIG="${SRC_APT}/apt.conf" apt-get -o Acquire::Retries=3 update -qq
+          APT_CONFIG="${SRC_APT}/apt.conf" apt-get update -qq
 
           mapfile -t SRC_ARGS < <(awk -F'\t' '{print $1 "=" $2}' "${TMP_DPKG}/debian-source-specs.tsv")
           (
@@ -741,21 +538,47 @@ runs:
         fi
 
         NONFREE_FW_PKGS="$(awk -F'\t' '$4 ~ /non-free/ {out = (out ? out ", " : "") $1} END {print out}' "${TMP_DPKG}/manifest.tsv")"
-        NONFREE_FW_PKGS="${NONFREE_FW_PKGS:-firmware-realtek}"
-        if [[ "${KERNEL_BACKEND:-grapheneos-6.1}" == "mainline" ]]; then
-          ROOTFS_KMOD_DESC="Linux kernel modules (/lib/modules/*, GPL-2.0-only)"
+        DEFAULT_PIXEL_ACCEL_RUNTIME="0"
+        DEFAULT_LGA_RUNTIME="0"
+        if [[ "${DEVICE_SOC:-}" == "gs101" ]]; then
+          DEFAULT_PIXEL_ACCEL_RUNTIME="1"
+        elif [[ "${DEVICE_SOC:-}" == "lga" ]]; then
+          DEFAULT_PIXEL_ACCEL_RUNTIME="1"
+          DEFAULT_LGA_RUNTIME="1"
+        fi
+        BUILT_RUNTIMES=()
+        for rt_pair in \
+          "camera:${BUILD_CAMERA_RUNTIME:-${DEFAULT_PIXEL_ACCEL_RUNTIME}}" \
+          "tpu:${BUILD_TPU_RUNTIME:-${DEFAULT_PIXEL_ACCEL_RUNTIME}}" \
+          "lm:${BUILD_LM_RUNTIME:-${DEFAULT_LGA_RUNTIME}}" \
+          "vpu:${BUILD_VPU_RUNTIME:-${DEFAULT_LGA_RUNTIME}}" \
+          "gxp:${BUILD_GXP_RUNTIME:-${DEFAULT_LGA_RUNTIME}}" \
+          "gpu:${BUILD_GPU_RUNTIME:-${DEFAULT_PIXEL_ACCEL_RUNTIME}}" \
+          "sensors:${BUILD_SENSORS_RUNTIME:-${DEFAULT_PIXEL_ACCEL_RUNTIME}}" \
+          "gnss:${BUILD_GNSS_RUNTIME:-${DEFAULT_PIXEL_ACCEL_RUNTIME}}"; do
+          if [[ "${rt_pair#*:}" == "1" ]]; then
+            BUILT_RUNTIMES+=("${rt_pair%%:*}")
+          fi
+        done
+        if [[ "${#BUILT_RUNTIMES[@]}" -gt 0 ]]; then
+          RT_CSV="$(IFS=,; echo "${BUILT_RUNTIMES[*]}")"
+          ROOTFS_OVERLAY_DESC="Original headless-phone overlay scripts, systemd units, configs, and pure-C
+          hardware runtime shims/workers under /usr/lib/headless-phone/{${RT_CSV}}/
+          (compiled from tools/{${RT_CSV}}/ and tools/_bionic_common.{h,sh} in this
+          repository) are licensed under the GNU Affero General Public License, version 3
+          only (AGPL-3.0-only; see LICENSE in the headless-phone repository)."
+        else
           ROOTFS_OVERLAY_DESC="Original headless-phone overlay scripts, systemd units, and configs are licensed
           under the GNU Affero General Public License, version 3 only (AGPL-3.0-only; see
           LICENSE in the headless-phone repository)."
+        fi
+        if [[ "${KERNEL_BACKEND:-grapheneos-6.1}" == "mainline" ]]; then
+          ROOTFS_KMOD_DESC="Linux kernel modules (/lib/modules/*, GPL-2.0-only)"
           ROOTFS_PROPRIETARY_DESC="No proprietary Android, Qualcomm, or Sony partition blobs are redistributed in
           this image; stock /vendor, modem, and bluetooth firmware files are read at runtime
           from the device's own read-only partitions."
         else
           ROOTFS_KMOD_DESC="Signed Linux kernel modules (/lib/modules/*, GPL-2.0-only)"
-          ROOTFS_OVERLAY_DESC="Original headless-phone overlay scripts, systemd units, configs, and the pure-C
-          Edge TPU runtime shims/worker under /usr/local/lib/headless-tpu/ (compiled from
-          tools/tpu/ in this repository) are licensed under the GNU Affero General Public
-          License, version 3 only (AGPL-3.0-only; see LICENSE in the headless-phone repository)."
           ROOTFS_PROPRIETARY_DESC="No proprietary Android /vendor or super binaries are redistributed in this image;
           stock /vendor and bionic runtime files are read at runtime from the device's own
           read-only super partition."

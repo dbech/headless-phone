@@ -15,18 +15,31 @@ Supports two kernel backends with automatic hardware detection:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import errno
 import json
 import os
 import pathlib
 import select
 import shutil
-import socket
-import struct
 import subprocess
 import sys
 import time
+from collections.abc import Iterator
 from typing import Any
+
+for _lib_dir in (
+    pathlib.Path(__file__).resolve().parent.parent / "lib" / "headless-phone",
+    pathlib.Path(__file__).resolve().parent.parent / "lib",
+    pathlib.Path("/usr/lib/headless-phone"),
+    pathlib.Path("/usr/local/lib"),
+):
+    if (_lib_dir / "headless_sysfs.py").is_file():
+        if str(_lib_dir) not in sys.path:
+            sys.path.insert(0, str(_lib_dir))
+        break
+
+import headless_sysfs as _hsys
 
 
 UWB_CALIB_DIR = pathlib.Path("/vendor/etc/uwb")
@@ -44,7 +57,6 @@ UWB_CHANNELS: dict[int, float] = {
 }
 
 # FiRa UCI (UWB Command Interface) Generic Specification Core framing constants
-UCI_MT_DATA = 0x00
 UCI_MT_CMD = 0x01
 UCI_MT_RSP = 0x02
 UCI_MT_NTF = 0x03
@@ -53,7 +65,6 @@ UCI_GID_CORE = 0x00
 UCI_OID_CORE_RESET = 0x00
 UCI_OID_CORE_DEVICE_STATUS = 0x01
 UCI_OID_CORE_GET_DEVICE_INFO = 0x02
-UCI_OID_CORE_GET_CAPS_INFO = 0x03
 
 UCI_RESET_UWBS = 0x00
 UCI_CORE_RESET_CMD = bytes([0x20, 0x00, 0x00, 0x01, 0x00])
@@ -241,38 +252,7 @@ def parse_uci_device_info_rsp(raw: bytes) -> dict[str, Any]:
     }
 
 
-def resolve_genl_family_id(family_name: str) -> int | None:
-    """Resolve a Linux generic netlink family ID by name (e.g. `mcps802154` or `nl802154`)."""
-    if not hasattr(socket, "AF_NETLINK"):
-        return None
-    s = socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, 16)  # NETLINK_GENERIC
-    try:
-        s.settimeout(1.0)
-        s.bind((0, 0))
-        payload = family_name.encode("ascii") + b"\x00"
-        pad = (4 - (len(payload) % 4)) % 4
-        attr = struct.pack("=HH", 4 + len(payload), 2) + payload + b"\x00" * pad  # CTRL_ATTR_FAMILY_NAME
-        hdr = struct.pack("=IHHIIBBH", 20 + len(attr), 16, 1, 1, 0, 3, 1, 0)  # CTRL_CMD_GETFAMILY
-        s.send(hdr + attr)
-        resp = s.recv(4096)
-        if len(resp) < 20:
-            return None
-        _mlen, mtype = struct.unpack_from("=IH", resp, 0)
-        if mtype == 2:  # NLMSG_ERROR
-            return None
-        pos = 20
-        while pos + 4 <= len(resp):
-            alen, atype = struct.unpack_from("=HH", resp, pos)
-            if alen < 4:
-                break
-            if atype == 1 and alen >= 6:  # CTRL_ATTR_FAMILY_ID
-                return int(struct.unpack_from("=H", resp, pos + 4)[0])
-            pos += (alen + 3) & ~3
-        return None
-    except OSError:
-        return None
-    finally:
-        s.close()
+resolve_genl_family_id = _hsys.resolve_genl_family_id
 
 
 def _run(cmd: list[str], *, check: bool = True) -> subprocess.CompletedProcess[str]:
@@ -282,13 +262,7 @@ def _run(cmd: list[str], *, check: bool = True) -> subprocess.CompletedProcess[s
     return proc
 
 
-def _read_text_opt(path: pathlib.Path) -> str | None:
-    try:
-        if path.is_file():
-            return path.read_text(encoding="utf-8", errors="replace").strip()
-    except OSError:
-        pass
-    return None
+_read_text_opt = _hsys.read_sysfs_text
 
 
 def _read_uwb_modules(proc_modules: pathlib.Path = DEFAULT_PROC_MODULES) -> list[str]:
@@ -501,10 +475,40 @@ def read_uwb_status(
     }
 
 
-def _uci_read_packet(fd: int, timeout_s: float) -> bytes:
+def _uci_write_all(fd: int, data: bytes, timeout_s: float) -> None:
+    """Write all bytes to a non-blocking `/dev/uci` descriptor, retrying EAGAIN."""
+    view = memoryview(data)
+    written = 0
+    deadline = time.monotonic() + max(0.1, timeout_s)
+    while written < len(data):
+        try:
+            n = os.write(fd, view[written:])
+        except BlockingIOError:
+            n = 0
+        except OSError as exc:
+            if exc.errno == errno.EAGAIN:
+                n = 0
+            else:
+                raise
+        if n > 0:
+            written += n
+            continue
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            raise TimeoutError(f"timed out writing UCI command ({written}/{len(data)} bytes sent)")
+        select.select([], [fd], [], min(rem, 0.2))
+
+
+def _uci_read_packet(fd: int, timeout_s: float, *, rx_buf: bytearray | None = None) -> bytes:
     """Read one complete FiRa UCI packet from a non-blocking `/dev/uci` descriptor."""
+    buf = rx_buf if rx_buf is not None else bytearray()
+    if len(buf) >= 4:
+        expected = 4 + buf[3]
+        if len(buf) >= expected:
+            pkt = bytes(buf[:expected])
+            del buf[:expected]
+            return pkt
     deadline = time.monotonic() + max(0.05, timeout_s)
-    buf = bytearray()
     while True:
         rem = deadline - time.monotonic()
         if rem <= 0:
@@ -526,7 +530,9 @@ def _uci_read_packet(fd: int, timeout_s: float) -> bytes:
         if len(buf) >= 4:
             expected = 4 + buf[3]
             if len(buf) >= expected:
-                return bytes(buf[:expected])
+                pkt = bytes(buf[:expected])
+                del buf[:expected]
+                return pkt
 
 
 def _uci_send_and_recv(
@@ -536,11 +542,11 @@ def _uci_send_and_recv(
     expect_gid: int,
     expect_oid: int,
     timeout_s: float,
+    rx_buf: bytearray | None = None,
 ) -> tuple[bytes, list[dict[str, Any]]]:
     """Write a UCI command and wait for its matching response, recording any interleaved NTFs."""
-    written = os.write(fd, cmd_bytes)
-    if written != len(cmd_bytes):
-        raise RuntimeError(f"short write to UCI device ({written}/{len(cmd_bytes)} bytes)")
+    _uci_write_all(fd, cmd_bytes, timeout_s)
+    buf = rx_buf if rx_buf is not None else bytearray()
     deadline = time.monotonic() + max(0.1, timeout_s)
     ntfs: list[dict[str, Any]] = []
     while True:
@@ -549,12 +555,25 @@ def _uci_send_and_recv(
             raise TimeoutError(
                 f"timed out waiting for UCI RSP (gid=0x{expect_gid:x}, oid=0x{expect_oid:x})"
             )
-        raw = _uci_read_packet(fd, rem)
+        raw = _uci_read_packet(fd, rem, rx_buf=buf)
         pkt = parse_uci_packet(raw)
         if pkt["mt"] == UCI_MT_RSP and pkt["gid"] == expect_gid and pkt["oid"] == expect_oid:
             return raw, ntfs
         if pkt["mt"] == UCI_MT_NTF and pkt["gid"] == UCI_GID_CORE and pkt["oid"] == UCI_OID_CORE_DEVICE_STATUS:
             ntfs.append(parse_uci_device_status_ntf(raw))
+
+
+@contextlib.contextmanager
+def _open_uci_device(device: pathlib.Path) -> Iterator[int]:
+    if not device.exists():
+        raise FileNotFoundError(
+            f"UCI device {device} not found (ensure u100, aoc_uwb_platform_drv, and aoc_uwb_service_dev are loaded)"
+        )
+    fd = os.open(str(device), os.O_RDWR | O_NONBLOCK | O_CLOEXEC)
+    try:
+        yield fd
+    finally:
+        os.close(fd)
 
 
 def uci_reset(
@@ -564,24 +583,21 @@ def uci_reset(
     timeout_s: float = 2.0,
 ) -> dict[str, Any]:
     """Send FiRa UCI `CORE_RESET_CMD` to `/dev/uci` and parse `CORE_RESET_RSP`."""
-    if not device.exists():
-        raise FileNotFoundError(
-            f"UCI device {device} not found (ensure u100, aoc_uwb_platform_drv, and aoc_uwb_service_dev are loaded)"
-        )
     cmd = build_uci_core_reset_cmd(reset_config)
-    fd = os.open(str(device), os.O_RDWR | O_NONBLOCK | O_CLOEXEC)
-    try:
+    rx_buf = bytearray()
+    with _open_uci_device(device) as fd:
         raw_rsp, ntfs = _uci_send_and_recv(
             fd,
             cmd,
             expect_gid=UCI_GID_CORE,
             expect_oid=UCI_OID_CORE_RESET,
             timeout_s=timeout_s,
+            rx_buf=rx_buf,
         )
         rsp = parse_uci_core_reset_rsp(raw_rsp)
         # Best-effort drain of post-reset CORE_DEVICE_STATUS_NTF
         try:
-            ntf_raw = _uci_read_packet(fd, min(0.25, timeout_s))
+            ntf_raw = _uci_read_packet(fd, min(0.25, timeout_s), rx_buf=rx_buf)
             ntf_pkt = parse_uci_packet(ntf_raw)
             if (ntf_pkt["mt"], ntf_pkt["gid"], ntf_pkt["oid"]) == (
                 UCI_MT_NTF,
@@ -597,8 +613,6 @@ def uci_reset(
             "reset": rsp,
             "notifications": ntfs,
         }
-    finally:
-        os.close(fd)
 
 
 def uci_probe(
@@ -608,12 +622,8 @@ def uci_probe(
     timeout_s: float = 2.0,
 ) -> dict[str, Any]:
     """Probe SLSI U100 over `/dev/uci` via optional `CORE_RESET_CMD` + `CORE_GET_DEVICE_INFO_CMD`."""
-    if not device.exists():
-        raise FileNotFoundError(
-            f"UCI device {device} not found (ensure u100, aoc_uwb_platform_drv, and aoc_uwb_service_dev are loaded)"
-        )
-    fd = os.open(str(device), os.O_RDWR | O_NONBLOCK | O_CLOEXEC)
-    try:
+    rx_buf = bytearray()
+    with _open_uci_device(device) as fd:
         ntfs: list[dict[str, Any]] = []
         reset_rsp: dict[str, Any] | None = None
         if do_reset:
@@ -623,6 +633,7 @@ def uci_probe(
                 expect_gid=UCI_GID_CORE,
                 expect_oid=UCI_OID_CORE_RESET,
                 timeout_s=timeout_s,
+                rx_buf=rx_buf,
             )
             reset_rsp = parse_uci_core_reset_rsp(raw_rst)
             ntfs.extend(rst_ntfs)
@@ -632,6 +643,7 @@ def uci_probe(
             expect_gid=UCI_GID_CORE,
             expect_oid=UCI_OID_CORE_GET_DEVICE_INFO,
             timeout_s=timeout_s,
+            rx_buf=rx_buf,
         )
         ntfs.extend(info_ntfs)
         dev_info = parse_uci_device_info_rsp(raw_info)
@@ -641,8 +653,6 @@ def uci_probe(
             "device_info": dev_info,
             "notifications": ntfs,
         }
-    finally:
-        os.close(fd)
 
 
 def _assert_dw3000_mesh_supported(backend_override: str = "auto") -> None:

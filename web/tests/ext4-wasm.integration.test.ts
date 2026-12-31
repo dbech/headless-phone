@@ -36,14 +36,7 @@ function toToolPath(p: string): string {
 }
 
 function hasE2fsTools(): boolean {
-  const chk = IS_WIN
-    ? spawnSync("wsl", ["sh", "-c", "command -v mkfs.ext4 && command -v e2fsck && command -v debugfs"], {
-        encoding: "utf8",
-      })
-    : spawnSync("sh", ["-c", "command -v mkfs.ext4 && command -v e2fsck && command -v debugfs"], {
-        encoding: "utf8",
-      });
-  return chk.status === 0;
+  return runLinuxTool("sh", ["-c", "command -v mkfs.ext4 && command -v e2fsck && command -v debugfs"]).status === 0;
 }
 
 function writeStoreToRawFile(store: SparseBlockStore, outPath: string): void {
@@ -52,28 +45,35 @@ function writeStoreToRawFile(store: SparseBlockStore, outPath: string): void {
   fs.writeFileSync(outPath, out);
 }
 
+function buildExt4StoreFromTree(
+  tmpDir: string,
+  treeDir: string,
+  imgName: string,
+  opts: { sizeMiB?: number; label?: string; extraArgs?: string[] } = {}
+): { store: SparseBlockStore; imgPath: string; rawBytes: Buffer } {
+  const imgPath = path.join(tmpDir, imgName);
+  fs.writeFileSync(imgPath, "");
+  fs.truncateSync(imgPath, (opts.sizeMiB ?? 16) * 1024 * 1024);
+  const args = ["-q", "-F", "-b", String(BLOCK_SIZE)];
+  if (opts.label) args.push("-L", opts.label);
+  if (opts.extraArgs) args.push(...opts.extraArgs);
+  args.push("-d", toToolPath(treeDir), toToolPath(imgPath));
+  const res = runLinuxTool("mkfs.ext4", args);
+  expect(res.status).toBe(0);
+  const rawBytes = fs.readFileSync(imgPath);
+  const store = ingestRawExt4Chunks(rawBytes.byteLength, new MemoryBackingStore(), [rawBytes]);
+  return { store, imgPath, rawBytes };
+}
+
 function buildMarkerStore(tmpDir: string, setup: (etcDir: string) => void, tag: string): SparseBlockStore {
   const mTree = path.join(tmpDir, `fuser-tree-${tag}`);
   const etcDir = path.join(mTree, "etc", "headless-phone");
   fs.mkdirSync(etcDir, { recursive: true });
   setup(etcDir);
-  const mImg = path.join(tmpDir, `fuser-${tag}.ext4`);
-  fs.writeFileSync(mImg, "");
-  fs.truncateSync(mImg, 4 * 1024 * 1024);
-  const res = runLinuxTool("mkfs.ext4", [
-    "-q",
-    "-F",
-    "-b",
-    String(BLOCK_SIZE),
-    "-O",
-    "^has_journal",
-    "-d",
-    toToolPath(mTree),
-    toToolPath(mImg),
-  ]);
-  expect(res.status).toBe(0);
-  const raw = fs.readFileSync(mImg);
-  return ingestRawExt4Chunks(raw.byteLength, new MemoryBackingStore(), [raw]);
+  return buildExt4StoreFromTree(tmpDir, mTree, `fuser-${tag}.ext4`, {
+    sizeMiB: 4,
+    extraArgs: ["-O", "^has_journal"],
+  }).store;
 }
 
 describe("WASM zstd-stream.wasm & ext4-seed.wasm real-world integration", () => {
@@ -81,7 +81,6 @@ describe("WASM zstd-stream.wasm & ext4-seed.wasm real-world integration", () => 
     const wasmBytes = fs.readFileSync(ZSTD_WASM_PATH);
     const dec = await ZstdStreamDecoder.create(wasmBytes);
 
-    // Check if zstd CLI is available (WSL/Linux) to test a live compressed stream, or use a valid Zstd empty/literal frame.
     // Standard Zstd frame for "hello headless-phone!\n" (magic 28 b5 2f fd, FHD=0x20, raw block of 22 bytes):
     const payload = new TextEncoder().encode("hello headless-phone!\n");
     const frame = new Uint8Array(4 + 1 + 1 + 3 + payload.byteLength);
@@ -125,6 +124,13 @@ describe("WASM zstd-stream.wasm & ext4-seed.wasm real-world integration", () => 
       expect(archCaps.distro).toBe("arch");
       expect(() => assertRootfsDistro(archCaps.distro, "debian")).toThrow(/mismatch/i);
       assertRootfsDistro(archCaps.distro, "arch");
+      // Trailing slashes on regular files must be rejected as invalid (ENOTDIR), never accepted as regular files.
+      expect(ext4.readRegularFile(archStore, "/etc/headless-phone/distro", 64).status).toBe("ok");
+      expect(ext4.readRegularFile(archStore, "/etc/headless-phone/distro/", 64).status).toBe("invalid");
+      expect(ext4.readRegularFile(archStore, "/etc/headless-phone/distro///", 64).status).toBe("invalid");
+      expect(ext4.readRegularFile(archStore, "/etc/headless-phone/", 64).status).toBe("invalid");
+      expect(ext4.readRegularFile(archStore, "/", 64).status).toBe("invalid");
+      expect(ext4.readRegularFile(archStore, "/etc/headless-phone/nonexistent/", 64).status).toBe("absent");
       for (const [index, value] of ["", "arch\ndebian", "a".repeat(65), Buffer.from([0xff])].entries()) {
         const bad = buildMarkerStore(tmpDir, (d) => fs.writeFileSync(path.join(d, "distro"), value), `bad-distro-${index}`);
         expect(() => ext4.probeCapabilities(bad)).toThrow(/distro/i);
@@ -143,7 +149,6 @@ describe("WASM zstd-stream.wasm & ext4-seed.wasm real-world integration", () => 
 
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "headless-ext4-wasm-"));
     try {
-      const imgPath = path.join(tmpDir, "rootfs.ext4");
       const treeDir = path.join(tmpDir, "tree");
       fs.mkdirSync(path.join(treeDir, "var", "lib", "cloud", "seed", "nocloud"), { recursive: true });
       fs.mkdirSync(path.join(treeDir, "usr", "local", "bin"), { recursive: true });
@@ -151,27 +156,11 @@ describe("WASM zstd-stream.wasm & ext4-seed.wasm real-world integration", () => 
       fs.mkdirSync(path.join(treeDir, "usr", "libexec", "docker", "cli-plugins"), { recursive: true });
 
       // Build a real 16 MiB ext4 filesystem with metadata_csum, 64bit, extents, dir_index, has_journal (Debian 13 defaults)
-      fs.writeFileSync(imgPath, "");
-      fs.truncateSync(imgPath, 16 * 1024 * 1024);
-      const mkfs = runLinuxTool("mkfs.ext4", [
-        "-q",
-        "-F",
-        "-b",
-        "4096",
-        "-L",
-        "headless-root",
-        "-d",
-        toToolPath(treeDir),
-        toToolPath(imgPath),
-      ]);
-      expect(mkfs.status).toBe(0);
-
+      const { store, rawBytes } = buildExt4StoreFromTree(tmpDir, treeDir, "rootfs.ext4", {
+        label: "headless-root",
+      });
       const wasmBytes = fs.readFileSync(EXT4_WASM_PATH);
       const ext4 = await Ext4SeedWasm.create(wasmBytes);
-
-      // Load ext4 into SparseBlockStore
-      const rawBytes = fs.readFileSync(imgPath);
-      const store = ingestRawExt4Chunks(rawBytes.byteLength, new MemoryBackingStore(), [rawBytes]);
 
       // 1. Capability probe on v0.1.0-like image (no TPU/MFC/camera/Docker helpers)
       const capsBefore = ext4.probeCapabilities(store);
@@ -272,21 +261,7 @@ describe("WASM zstd-stream.wasm & ext4-seed.wasm real-world integration", () => 
       // 5. Capability probe on container-only Docker rootfs (sufficient for Pixel 4 external-RTSP Frigate without TPU/MFC)
       fs.writeFileSync(path.join(treeDir, "usr", "bin", "docker"), "bin");
       fs.writeFileSync(path.join(treeDir, "usr", "libexec", "docker", "cli-plugins", "docker-compose"), "bin");
-      const dockerOnlyImg = path.join(tmpDir, "rootfs-docker-only.ext4");
-      fs.writeFileSync(dockerOnlyImg, "");
-      fs.truncateSync(dockerOnlyImg, 16 * 1024 * 1024);
-      const mkfsDockerOnly = runLinuxTool("mkfs.ext4", [
-        "-q",
-        "-F",
-        "-b",
-        "4096",
-        "-d",
-        toToolPath(treeDir),
-        toToolPath(dockerOnlyImg),
-      ]);
-      expect(mkfsDockerOnly.status).toBe(0);
-      const dockerOnlyBytes = fs.readFileSync(dockerOnlyImg);
-      const dockerOnlyStore = ingestRawExt4Chunks(dockerOnlyBytes.byteLength, new MemoryBackingStore(), [dockerOnlyBytes]);
+      const { store: dockerOnlyStore } = buildExt4StoreFromTree(tmpDir, treeDir, "rootfs-docker-only.ext4");
       const capsDockerOnly = ext4.probeCapabilities(dockerOnlyStore);
       expect(capsDockerOnly.hasDocker).toBe(true);
       expect(capsDockerOnly.hasDockerCompose).toBe(true);
@@ -300,21 +275,7 @@ describe("WASM zstd-stream.wasm & ext4-seed.wasm real-world integration", () => 
       fs.writeFileSync(path.join(treeDir, "usr", "local", "bin", "mfc-encode"), "#!/usr/bin/env python3\n");
       fs.writeFileSync(path.join(treeDir, "usr", "local", "bin", "camera-ctl"), "#!/usr/bin/env python3\n");
 
-      const fullImg = path.join(tmpDir, "rootfs-full.ext4");
-      fs.writeFileSync(fullImg, "");
-      fs.truncateSync(fullImg, 16 * 1024 * 1024);
-      const mkfsFull = runLinuxTool("mkfs.ext4", [
-        "-q",
-        "-F",
-        "-b",
-        "4096",
-        "-d",
-        toToolPath(treeDir),
-        toToolPath(fullImg),
-      ]);
-      expect(mkfsFull.status).toBe(0);
-      const fullBytes = fs.readFileSync(fullImg);
-      const fullStore = ingestRawExt4Chunks(fullBytes.byteLength, new MemoryBackingStore(), [fullBytes]);
+      const { store: fullStore } = buildExt4StoreFromTree(tmpDir, treeDir, "rootfs-full.ext4");
       const capsAfter = ext4.probeCapabilities(fullStore);
       expect(capsAfter.hasTpu).toBe(true);
       expect(capsAfter.hasMfc).toBe(true);
@@ -331,25 +292,50 @@ describe("WASM zstd-stream.wasm & ext4-seed.wasm real-world integration", () => 
       // 5a. Adding /usr/local/lib/headless-vpu/headless-vpu-worker unlocks Tensor G5 (rango) internal-camera preflight
       fs.mkdirSync(path.join(treeDir, "usr", "local", "lib", "headless-vpu"), { recursive: true });
       fs.writeFileSync(path.join(treeDir, "usr", "local", "lib", "headless-vpu", "headless-vpu-worker"), "elf");
-      const rangoImg = path.join(tmpDir, "rootfs-rango.ext4");
-      fs.writeFileSync(rangoImg, "");
-      fs.truncateSync(rangoImg, 16 * 1024 * 1024);
-      const mkfsRango = runLinuxTool("mkfs.ext4", [
-        "-q",
-        "-F",
-        "-b",
-        "4096",
-        "-d",
-        toToolPath(treeDir),
-        toToolPath(rangoImg),
-      ]);
-      expect(mkfsRango.status).toBe(0);
-      const rangoBytes = fs.readFileSync(rangoImg);
-      const rangoStore = ingestRawExt4Chunks(rangoBytes.byteLength, new MemoryBackingStore(), [rangoBytes]);
+      const { store: rangoStore } = buildExt4StoreFromTree(tmpDir, treeDir, "rootfs-rango.ext4");
       const capsRango = ext4.probeCapabilities(rangoStore);
       expect(capsRango.hasWave6VpuWorker).toBe(true);
       expect(capsRango.supportsRangoFrigateInternalCamera).toBe(true);
       rangoStore.close();
+
+      // 5a2. FHS packaged paths (/usr/bin/* + /usr/lib/headless-phone/vpu/headless-vpu-worker) and sparse holes (BUG239/F0788)
+      const fhsTree = path.join(tmpDir, "fhs-tree");
+      fs.mkdirSync(path.join(fhsTree, "usr", "bin"), { recursive: true });
+      fs.mkdirSync(path.join(fhsTree, "usr", "lib", "headless-phone", "vpu"), { recursive: true });
+      fs.mkdirSync(path.join(fhsTree, "usr", "libexec", "docker", "cli-plugins"), { recursive: true });
+      fs.mkdirSync(path.join(fhsTree, "etc", "headless-phone"), { recursive: true });
+      fs.writeFileSync(path.join(fhsTree, "usr", "bin", "tpu-ctl"), "#!/usr/bin/env python3\n");
+      fs.writeFileSync(path.join(fhsTree, "usr", "bin", "mfc-encode"), "#!/usr/bin/env python3\n");
+      fs.writeFileSync(path.join(fhsTree, "usr", "bin", "camera-ctl"), "#!/usr/bin/env python3\n");
+      fs.writeFileSync(path.join(fhsTree, "usr", "bin", "docker"), "bin");
+      fs.writeFileSync(path.join(fhsTree, "usr", "libexec", "docker", "cli-plugins", "docker-compose"), "bin");
+      fs.writeFileSync(path.join(fhsTree, "usr", "lib", "headless-phone", "vpu", "headless-vpu-worker"), "elf");
+      // Create a genuine sparse file with a 4 KiB zero hole in the middle (block 0 = "HEAD", block 1 = hole, block 2 = "TAIL")
+      const sparseFilePath = path.join(fhsTree, "etc", "headless-phone", "sparse-test");
+      const sparseFd = fs.openSync(sparseFilePath, "w");
+      try {
+        fs.writeSync(sparseFd, Buffer.from("HEAD"), 0, 4, 0);
+        fs.writeSync(sparseFd, Buffer.from("TAIL"), 0, 4, 2 * BLOCK_SIZE);
+      } finally {
+        fs.closeSync(sparseFd);
+      }
+      const { store: fhsStore } = buildExt4StoreFromTree(tmpDir, fhsTree, "rootfs-fhs.ext4");
+      const fhsCaps = ext4.probeCapabilities(fhsStore);
+      expect(fhsCaps.hasTpu).toBe(true);
+      expect(fhsCaps.hasMfc).toBe(true);
+      expect(fhsCaps.hasCamera).toBe(true);
+      expect(fhsCaps.hasWave6VpuWorker).toBe(true);
+      expect(fhsCaps.cliLayout).toBe("descriptive");
+      expect(fhsCaps.supportsRangoFrigateInternalCamera).toBe(true);
+      const sparseRead = ext4.readRegularFile(fhsStore, "/etc/headless-phone/sparse-test", 16 * 1024);
+      expect(sparseRead.status).toBe("ok");
+      if (sparseRead.status === "ok") {
+        expect(sparseRead.bytes.byteLength).toBe(2 * BLOCK_SIZE + 4);
+        expect(Buffer.from(sparseRead.bytes.subarray(0, 4)).toString("ascii")).toBe("HEAD");
+        expect(sparseRead.bytes.subarray(4, 2 * BLOCK_SIZE).every((b) => b === 0)).toBe(true);
+        expect(Buffer.from(sparseRead.bytes.subarray(2 * BLOCK_SIZE)).toString("ascii")).toBe("TAIL");
+      }
+      fhsStore.close();
 
       // 5b. Capability probe also recognizes legacy v0.2.0 rootfs CLI names and reports cliLayout="legacy"
       const legacyTree = path.join(tmpDir, "legacy-tree");
@@ -362,21 +348,7 @@ describe("WASM zstd-stream.wasm & ext4-seed.wasm real-world integration", () => 
       fs.writeFileSync(path.join(legacyTree, "usr", "bin", "docker"), "bin");
       fs.writeFileSync(path.join(legacyTree, "usr", "libexec", "docker", "cli-plugins", "docker-compose"), "bin");
 
-      const legacyImg = path.join(tmpDir, "rootfs-legacy.ext4");
-      fs.writeFileSync(legacyImg, "");
-      fs.truncateSync(legacyImg, 16 * 1024 * 1024);
-      const mkfsLegacy = runLinuxTool("mkfs.ext4", [
-        "-q",
-        "-F",
-        "-b",
-        "4096",
-        "-d",
-        toToolPath(legacyTree),
-        toToolPath(legacyImg),
-      ]);
-      expect(mkfsLegacy.status).toBe(0);
-      const legacyBytes = fs.readFileSync(legacyImg);
-      const legacyStore = ingestRawExt4Chunks(legacyBytes.byteLength, new MemoryBackingStore(), [legacyBytes]);
+      const { store: legacyStore } = buildExt4StoreFromTree(tmpDir, legacyTree, "rootfs-legacy.ext4");
       const capsLegacy = ext4.probeCapabilities(legacyStore);
       expect(capsLegacy.cliLayout).toBe("legacy");
       expect(capsLegacy.supportsFrigateInternalCamera).toBe(true);
@@ -394,21 +366,7 @@ describe("WASM zstd-stream.wasm & ext4-seed.wasm real-world integration", () => 
       fs.writeFileSync(path.join(mixedTree, "usr", "local", "bin", "headless-mfc-encode.py"), "#!/usr/bin/env python3\n");
       fs.writeFileSync(path.join(mixedTree, "usr", "bin", "docker"), "bin");
       fs.writeFileSync(path.join(mixedTree, "usr", "libexec", "docker", "cli-plugins", "docker-compose"), "bin");
-      const mixedImg = path.join(tmpDir, "rootfs-mixed.ext4");
-      fs.writeFileSync(mixedImg, "");
-      fs.truncateSync(mixedImg, 16 * 1024 * 1024);
-      const mkfsMixed = runLinuxTool("mkfs.ext4", [
-        "-q",
-        "-F",
-        "-b",
-        "4096",
-        "-d",
-        toToolPath(mixedTree),
-        toToolPath(mixedImg),
-      ]);
-      expect(mkfsMixed.status).toBe(0);
-      const mixedBytes = fs.readFileSync(mixedImg);
-      const mixedStore = ingestRawExt4Chunks(mixedBytes.byteLength, new MemoryBackingStore(), [mixedBytes]);
+      const { store: mixedStore, rawBytes: mixedBytes } = buildExt4StoreFromTree(tmpDir, mixedTree, "rootfs-mixed.ext4");
       const capsMixed = ext4.probeCapabilities(mixedStore);
       expect(capsMixed.deviceCodename).toBe("rango");
       expect(capsMixed.factoryUser).toBe("admin");
@@ -481,27 +439,14 @@ describe("WASM zstd-stream.wasm & ext4-seed.wasm real-world integration", () => 
       symlinkStore.close();
 
       // 6. Full filesystem (ENOSPC) returns structured error without crashing WASM
-      const tinyImg = path.join(tmpDir, "tiny.ext4");
       // 2 MiB ext4 filled almost completely with a filler file
       const tinyTree = path.join(tmpDir, "tiny-tree");
       fs.mkdirSync(path.join(tinyTree, "var", "lib", "cloud", "seed", "nocloud"), { recursive: true });
       fs.writeFileSync(path.join(tinyTree, "filler.bin"), Buffer.alloc(1500 * 1024, 0x33));
-      fs.writeFileSync(tinyImg, "");
-      fs.truncateSync(tinyImg, 2 * 1024 * 1024);
-      const mkfsTiny = runLinuxTool("mkfs.ext4", [
-        "-q",
-        "-F",
-        "-b",
-        String(BLOCK_SIZE),
-        "-O",
-        "^has_journal",
-        "-d",
-        toToolPath(tinyTree),
-        toToolPath(tinyImg),
-      ]);
-      expect(mkfsTiny.status).toBe(0);
-      const tinyBytes = fs.readFileSync(tinyImg);
-      const tinyStore = ingestRawExt4Chunks(tinyBytes.byteLength, new MemoryBackingStore(), [tinyBytes]);
+      const { store: tinyStore } = buildExt4StoreFromTree(tmpDir, tinyTree, "tiny.ext4", {
+        sizeMiB: 2,
+        extraArgs: ["-O", "^has_journal"],
+      });
       // Try writing an oversized 700 KiB user-data file that cannot fit in remaining free space
       expect(() =>
         ext4.injectNoCloudSeed(tinyStore, {

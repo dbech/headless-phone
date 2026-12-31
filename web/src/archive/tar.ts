@@ -16,11 +16,6 @@ export interface TarExtractOptions {
   maxEntries?: number;
 }
 
-export interface ExtractedTarEntry {
-  name: string;
-  data: Uint8Array;
-}
-
 function readAsciiZ(buf: Uint8Array, start: number, len: number): string {
   let end = start;
   const limit = start + len;

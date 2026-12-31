@@ -75,3 +75,44 @@ export function createMinimalWasiImports(getMemory: () => WebAssembly.Memory): W
     poll_oneoff: () => ENOSYS,
   };
 }
+
+/**
+ * Instantiate a standalone wasm32-wasi reactor module from a URL, pre-compiled WebAssembly.Module,
+ * or raw BufferSource, binding minimal WASI preview1 stubs and calling `_initialize()` if exported.
+ */
+export async function instantiateWasiReactor<
+  TExports extends { memory: WebAssembly.Memory; _initialize?: () => void },
+>(
+  wasmSource: BufferSource | WebAssembly.Module | string,
+  label: string,
+  extraImports?: (getMemory: () => WebAssembly.Memory) => WebAssembly.Imports
+): Promise<TExports> {
+  let memRef: WebAssembly.Memory | null = null;
+  const getMemory = (): WebAssembly.Memory => {
+    if (!memRef) throw new Error("WASM memory accessed before instantiation");
+    return memRef;
+  };
+  const imports: WebAssembly.Imports = {
+    wasi_snapshot_preview1: createMinimalWasiImports(getMemory),
+    ...(extraImports ? extraImports(getMemory) : {}),
+  };
+
+  let instance: WebAssembly.Instance;
+  if (typeof wasmSource === "string") {
+    const resp = await fetch(wasmSource);
+    if (!resp.ok) {
+      throw new Error(`Failed to fetch ${label} (HTTP ${resp.status})`);
+    }
+    const bytes = await resp.arrayBuffer();
+    instance = (await WebAssembly.instantiate(bytes, imports)).instance;
+  } else if (wasmSource instanceof WebAssembly.Module) {
+    instance = await WebAssembly.instantiate(wasmSource, imports);
+  } else {
+    instance = (await WebAssembly.instantiate(wasmSource, imports)).instance;
+  }
+
+  const exports = instance.exports as unknown as TExports;
+  memRef = exports.memory;
+  exports._initialize?.();
+  return exports;
+}

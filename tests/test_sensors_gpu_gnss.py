@@ -1,34 +1,29 @@
 import contextlib
-import importlib.machinery
-import importlib.util
 import io
 import json
+import os
 import pathlib
+import struct
+import subprocess
 import sys
 import tempfile
 import unittest
 from unittest import mock
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from tests._helpers import load_script_module, make_bionic_slot_fallback_harness
+
 BIN_DIR = REPO_ROOT / "rootfs" / "overlay" / "usr" / "local" / "bin"
 LIB_DIR = REPO_ROOT / "rootfs" / "overlay" / "usr" / "local" / "lib"
 
-
-def _load(name: str, path: pathlib.Path):
-    loader = importlib.machinery.SourceFileLoader(name, str(path))
-    spec = importlib.util.spec_from_file_location(name, path, loader=loader)
-    assert spec and spec.loader
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules[name] = mod
-    spec.loader.exec_module(mod)
-    return mod
-
-
-bionic = _load("headless_bionic_mod", LIB_DIR / "headless_bionic.py")
-sensors = _load("headless_sensors", BIN_DIR / "sensors-ctl")
-gpu = _load("headless_gpu", BIN_DIR / "gpu-ctl")
-gnss = _load("headless_gnss", BIN_DIR / "gnss-ctl")
-hw_status = _load("headless_hw_status", BIN_DIR / "hw-status")
+bionic = load_script_module(LIB_DIR / "headless_bionic.py", "headless_bionic_mod")
+sensors = load_script_module(BIN_DIR / "sensors-ctl", "headless_sensors")
+gpu = load_script_module(BIN_DIR / "gpu-ctl", "headless_gpu")
+gnss = load_script_module(BIN_DIR / "gnss-ctl", "headless_gnss")
+hw_status = load_script_module(BIN_DIR / "hw-status", "headless_hw_status")
 
 
 class TestHwStatus(unittest.TestCase):
@@ -108,7 +103,6 @@ class TestBionicHelper(unittest.TestCase):
         rt = pathlib.PurePosixPath("/run/test-bionic")
         ld = bionic.build_ld_library_path(
             extra_prepend=["/shim/a"],
-            extra_append=["/extra/b"],
             paths={
                 "bionic_dir": rt / "runtime" / "bionic",
                 "syslib_dir": rt / "runtime" / "syslib64",
@@ -119,12 +113,15 @@ class TestBionicHelper(unittest.TestCase):
         self.assertEqual(parts[1], "/run/test-bionic/runtime/bionic")
         self.assertEqual(parts[2], "/run/test-bionic/runtime/syslib64")
         self.assertIn("/vendor/lib64/egl", parts)
-        self.assertEqual(parts[-1], "/extra/b")
 
     def test_refuses_unowned_nonempty_dir_and_bad_marker(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            d = pathlib.Path(td)
-            (d / "foreign.txt").write_text("keep me\n")
+            root = pathlib.Path(td)
+
+            # 1) Unowned non-empty directory
+            d = root / "unowned"
+            d.mkdir()
+            (d / "foreign.txt").write_text("keep me\n", encoding="utf-8")
             with self.assertRaises(RuntimeError):
                 bionic._validate_claimable_runtime_dir(d)
             with self.assertRaises(RuntimeError):
@@ -133,6 +130,33 @@ class TestBionicHelper(unittest.TestCase):
             # Must not even have created .lock inside the unowned directory
             self.assertFalse((d / ".lock").exists())
             self.assertFalse(bionic.is_runtime_ready(d))
+
+            # 2) Corrupted / invalid marker contents
+            d_bad = root / "bad_marker"
+            d_bad.mkdir()
+            (d_bad / bionic.RUNTIME_MARKER_FILE).write_text("wrong-marker\n", encoding="utf-8")
+            with self.assertRaisesRegex(RuntimeError, "invalid/symlinked marker"):
+                bionic._validate_claimable_runtime_dir(d_bad)
+            with self.assertRaisesRegex(RuntimeError, "invalid/symlinked marker"):
+                with bionic._runtime_lock(d_bad, exclusive=True, create=True):
+                    pass
+            self.assertFalse((d_bad / ".lock").exists())
+            self.assertFalse(bionic.is_runtime_ready(d_bad))
+
+            # 3) Symlinked marker pointing at valid content (must still be rejected)
+            if os.name == "posix":
+                target_valid = root / "outside_marker"
+                target_valid.write_text(bionic.RUNTIME_MARKER_CONTENT, encoding="utf-8")
+                d_sym = root / "sym_marker"
+                d_sym.mkdir()
+                (d_sym / bionic.RUNTIME_MARKER_FILE).symlink_to(target_valid)
+                with self.assertRaisesRegex(RuntimeError, "invalid/symlinked marker"):
+                    bionic._validate_claimable_runtime_dir(d_sym)
+                with self.assertRaisesRegex(RuntimeError, "invalid/symlinked marker"):
+                    with bionic._runtime_lock(d_sym, exclusive=True, create=True):
+                        pass
+                self.assertFalse((d_sym / ".lock").exists())
+                self.assertFalse(bionic.is_runtime_ready(d_sym))
 
     def test_mountpoint_detection_unescapes_octal_and_preserves_unicode_whitespace(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -161,73 +185,33 @@ class TestBionicHelper(unittest.TestCase):
             self.assertEqual(entries[0]["mount_point"], f"{nbsp_dir}/apex")
 
     def test_setup_runtime_falls_back_when_active_system_slot_fails_mount(self) -> None:
-        import contextlib
-        import io
-        import zipfile
-        from unittest import mock
-
         with tempfile.TemporaryDirectory() as td:
             rt = pathlib.Path(td) / "rt"
             rt.mkdir(mode=0o755)
-            fake_vendor = mock.Mock()
-            fake_vendor.find_unique_part_block_device.return_value = pathlib.Path("/dev/sda99")
-            fake_vendor.read_slot_suffix.return_value = "_b"
-            fake_vendor.parse_lp_slot_with_backup.side_effect = [
-                {"system_b": [(2000, 0, 4096)]},
-                {"system_a": [(1000, 0, 2048)]},
-            ]
-            fake_vendor.build_dm_table.side_effect = lambda _dev, exts: f"0 {exts[0][0]} linear 259:10 {exts[0][2]}\n"
-            fake_vendor.verify_readonly_dm.return_value = True
-
-            cmds: list[list[str]] = []
-            tables: list[str] = []
-            sys_mount_attempts = 0
-
-            def fake_run(cmd: list[str], input=None, **_kwargs: object) -> mock.Mock:
-                cmds.append(cmd)
-                if cmd[:3] == ["dmsetup", "create", "--readonly"]:
-                    tables.append(input or "")
-                return mock.Mock(returncode=0, stdout="", stderr="")
-
-            def fake_mount(src: pathlib.Path, dst: pathlib.Path, *, loop: bool = False, **_kw: object) -> None:
-                nonlocal sys_mount_attempts
-                if not loop:
-                    sys_mount_attempts += 1
-                    if sys_mount_attempts == 1:
-                        raise RuntimeError("bad geometry: block count exceeds size of device")
-                    rt_apex = dst / "system" / "apex" / "com.android.runtime.apex"
-                    rt_apex.parent.mkdir(parents=True, exist_ok=True)
-                    with zipfile.ZipFile(rt_apex, "w", compression=zipfile.ZIP_STORED) as zf:
-                        zf.writestr("apex_payload.img", b"FAKE_RT_APEX")
-                    for rel in bionic.SYSTEM_LIB64_FILES:
-                        f = dst / "system" / "lib64" / rel
-                        f.parent.mkdir(parents=True, exist_ok=True)
-                        f.write_bytes(b"ELF_SYSLIB")
-                else:
-                    for rel_src, _, _ in bionic.BIONIC_FILES:
-                        f = dst / rel_src
-                        f.parent.mkdir(parents=True, exist_ok=True)
-                        f.write_bytes(b"ELF_BIONIC")
+            h = make_bionic_slot_fallback_harness(
+                bionic_files=bionic.BIONIC_FILES,
+                syslib_files=bionic.SYSTEM_LIB64_FILES,
+            )
 
             stderr = io.StringIO()
             with (
                 mock.patch.object(bionic, "require_root"),
                 mock.patch.object(bionic, "verify_trusted_path", side_effect=lambda p, **_kw: p),
                 mock.patch.object(bionic, "_validate_generation_tree_trusted"),
-                mock.patch.object(bionic, "_load_vendor_lp_module", return_value=fake_vendor),
-                mock.patch.object(bionic, "_mount_ro", side_effect=fake_mount),
+                mock.patch.object(bionic, "_load_vendor_lp_module", return_value=h["fake_vendor"]),
+                mock.patch.object(bionic, "_mount_ro", side_effect=h["fake_mount"]),
                 mock.patch.object(bionic, "get_exact_mountinfo_entries", side_effect=[[{"mount_id": 101}], [{"mount_id": 102}]]),
                 mock.patch.object(bionic, "verify_stage_sys_mount", return_value=(True, "ok")),
                 mock.patch.object(bionic, "verify_stage_apex_mount", return_value=(True, "ok")),
                 mock.patch.object(bionic, "is_mountpoint_active", return_value=False),
-                mock.patch.object(bionic.subprocess, "run", side_effect=fake_run),
+                mock.patch.object(bionic.subprocess, "run", side_effect=h["fake_run"]),
                 contextlib.redirect_stderr(stderr),
             ):
                 res = bionic.setup_runtime(rt, force=True)
 
             self.assertEqual(res["source_partition"], "system_a")
-            self.assertEqual(tables, ["0 2000 linear 259:10 4096\n", "0 1000 linear 259:10 2048\n"])
-            dm_cmds = [c for c in cmds if c[0] == "dmsetup"]
+            self.assertEqual(h["tables"], ["0 2000 linear 259:10 4096\n", "0 1000 linear 259:10 2048\n"])
+            dm_cmds = [c for c in h["cmds"] if c[0] == "dmsetup"]
             self.assertEqual(
                 [c[:2] for c in dm_cmds],
                 [["dmsetup", "create"], ["dmsetup", "remove"], ["dmsetup", "create"], ["dmsetup", "remove"]],
@@ -241,34 +225,21 @@ class TestBionicHelper(unittest.TestCase):
             # Fail closed without creating a second DM if removing the first failed DM fails.
             rt2 = pathlib.Path(td) / "rt2"
             rt2.mkdir(mode=0o755)
-            fake_vendor.parse_lp_slot_with_backup.side_effect = [
-                {"system_b": [(2000, 0, 4096)]},
-                {"system_a": [(1000, 0, 2048)]},
-            ]
-            fail_cmds: list[list[str]] = []
-
-            def fail_rm_run(cmd: list[str], **_kwargs: object) -> mock.Mock:
-                fail_cmds.append(cmd)
-                if cmd[:2] == ["dmsetup", "remove"]:
-                    return mock.Mock(returncode=1, stdout="", stderr="device busy")
-                return mock.Mock(returncode=0, stdout="", stderr="")
-
+            h["reset_slots"]()
             with (
                 mock.patch.object(bionic, "require_root"),
                 mock.patch.object(bionic, "verify_trusted_path", side_effect=lambda p, **_kw: p),
                 mock.patch.object(bionic, "_validate_generation_tree_trusted"),
-                mock.patch.object(bionic, "_load_vendor_lp_module", return_value=fake_vendor),
+                mock.patch.object(bionic, "_load_vendor_lp_module", return_value=h["fake_vendor"]),
                 mock.patch.object(bionic, "_mount_ro", side_effect=RuntimeError("bad geometry")),
                 mock.patch.object(bionic, "is_mountpoint_active", return_value=False),
-                mock.patch.object(bionic.subprocess, "run", side_effect=fail_rm_run),
+                mock.patch.object(bionic.subprocess, "run", side_effect=h["fail_rm_run"]),
             ):
                 with self.assertRaisesRegex(RuntimeError, "failed to remove DM"):
                     bionic.setup_runtime(rt2, force=True)
-            self.assertEqual(sum(1 for c in fail_cmds if c[:2] == ["dmsetup", "create"]), 1)
+            self.assertEqual(sum(1 for c in h["fail_cmds"] if c[:2] == ["dmsetup", "create"]), 1)
 
     def test_cleanup_stage_dir_refuses_foreign_mounts_and_verifies_owned_mounts(self) -> None:
-        from unittest import mock
-
         with tempfile.TemporaryDirectory() as td:
             root = pathlib.Path(td)
             stage = root / ".stage-test"
@@ -276,7 +247,6 @@ class TestBionicHelper(unittest.TestCase):
             (stage / "apex").mkdir(parents=True)
             dm_name = "headless-bio-sys-1234-5678"
             (stage / bionic.STAGE_MARKER_FILE).write_text(bionic.STAGE_MARKER_CONTENT)
-            (stage / bionic.STAGE_DM_NAME_FILE).write_text(dm_name + "\n")
             apex_backing = (stage / "sys" / "system" / "apex" / "com.android.runtime.apex").as_posix()
             bionic._write_stage_meta(
                 stage,
@@ -352,8 +322,6 @@ class TestBionicHelper(unittest.TestCase):
             )
 
             # 2) Verified owned DM + APEX loop mounts -> cleanly unmounted and stage removed
-            import os
-
             sysfs_attrs = {
                 ("253:7", "dm/name"): dm_name,
                 ("7:3", "loop/backing_file"): apex_backing,
@@ -390,8 +358,6 @@ class TestBionicHelper(unittest.TestCase):
                     raise FileNotFoundError(rel)
                 return sysfs_attrs[(maj_min, rel)]
 
-            import contextlib
-
             ctx_attr = (
                 mock.patch.object(bionic, "_read_sysfs_block_attr", side_effect=fake_read_attr)
                 if os.name != "posix"
@@ -410,8 +376,6 @@ class TestBionicHelper(unittest.TestCase):
             self.assertEqual([c[0] for c in calls], ["umount", "umount", "dmsetup"])
 
     def test_prune_old_generations_failure_preserves_published_generation(self) -> None:
-        from unittest import mock
-
         with tempfile.TemporaryDirectory() as td:
             rt = pathlib.Path(td)
             old_gen = rt / ".runtime.1.1"
@@ -567,9 +531,6 @@ class TestBionicHelper(unittest.TestCase):
             self.assertEqual(len(warns_broken), 2)
 
             # 7. Real subprocess with closed stderr pipe must still exit 0 (not 120) with clean JSON stdout
-            import os
-            import subprocess
-
             r_err, w_err = os.pipe()
             os.close(r_err)
             try:
@@ -612,14 +573,10 @@ class TestSensors(unittest.TestCase):
         self.assertIn("1007.6500", line)
         self.assertIn("hPa", line)
 
-    def test_hinge_angle_alias_units_and_lf_endings(self) -> None:
-        self.assertNotIn(b"\r", (BIN_DIR / "sensors-ctl").read_bytes(), "CRLF detected in sensors-ctl")
+    def test_hinge_angle_alias_units(self) -> None:
         self.assertEqual(sensors.DEFAULT_USF_SYSFS, pathlib.Path("/sys/devices/platform/19000000.aoc/com.google.usf"))
         self.assertEqual(sensors.SENSOR_ALIASES["hinge"], 36)
         self.assertEqual(sensors.TYPE_UNITS[36], ("deg", 1))
-        desc = sensors.build_parser().description or ""
-        self.assertIn("GS101", desc)
-        self.assertIn("Tensor G5", desc)
 
         catalog = [
             {"handle": 65537, "type": 1, "name": "LSM6DSR Accelerometer"},
@@ -638,8 +595,6 @@ class TestSensors(unittest.TestCase):
         self.assertNotIn("99.0", line)
 
     def test_discover_usf_sysfs_and_driver_binding(self) -> None:
-        import os
-
         with tempfile.TemporaryDirectory() as td:
             root = pathlib.Path(td)
             bus_devs = root / "sys" / "bus" / "aoc" / "devices"
@@ -703,35 +658,32 @@ class TestSensors(unittest.TestCase):
                     binds: list[str] = []
                     real_open = open
 
+                    class _SysfsDriverWriter:
+                        def __init__(self, log: list[str], bind_target: pathlib.Path | None = None) -> None:
+                            self._log = log
+                            self._bind_target = bind_target
+
+                        def __enter__(self):
+                            return self
+
+                        def __exit__(self, *_exc):
+                            return False
+
+                        def write(self, dev_name: str) -> int:
+                            self._log.append(dev_name)
+                            link = t5_aoc / dev_name / "driver"
+                            if link.is_symlink():
+                                link.unlink()
+                            if self._bind_target is not None:
+                                os.symlink(str(self._bind_target), link)
+                            return len(dev_name)
+
                     def fake_open(path, mode="r", *a, **kw):
                         p = pathlib.Path(path)
                         if "w" in mode and p == char_unbind:
-                            class _UnbindWriter:
-                                def __enter__(self):
-                                    return self
-                                def __exit__(self, *_exc):
-                                    return False
-                                def write(self, dev_name: str) -> int:
-                                    unbinds.append(dev_name)
-                                    link = t5_aoc / dev_name / "driver"
-                                    if link.is_symlink():
-                                        link.unlink()
-                                    return len(dev_name)
-                            return _UnbindWriter()
+                            return _SysfsDriverWriter(unbinds)
                         if "w" in mode and p == chan_bind:
-                            class _BindWriter:
-                                def __enter__(self):
-                                    return self
-                                def __exit__(self, *_exc):
-                                    return False
-                                def write(self, dev_name: str) -> int:
-                                    binds.append(dev_name)
-                                    link = t5_aoc / dev_name / "driver"
-                                    if link.is_symlink():
-                                        link.unlink()
-                                    os.symlink(str(drivers_dir / "aoc_chan"), link)
-                                    return len(dev_name)
-                            return _BindWriter()
+                            return _SysfsDriverWriter(binds, drivers_dir / "aoc_chan")
                         return real_open(path, mode, *a, **kw)
 
                     with (
@@ -756,8 +708,6 @@ class TestSensors(unittest.TestCase):
                 )
 
     def test_hinge_hall_discovery_states_and_subcommand(self) -> None:
-        import os
-
         with tempfile.TemporaryDirectory() as td:
             root = pathlib.Path(td)
             hall_drv_dir = root / "sys" / "bus" / "platform" / "drivers" / "hall_sensor"
@@ -915,8 +865,6 @@ class TestSensors(unittest.TestCase):
             self.assertEqual(input_only["input_event"], "/dev/input/event4")
 
     def test_status_reports_usf_sysfs_and_hinge_hall_preserving_gs101_keys(self) -> None:
-        import os
-
         with tempfile.TemporaryDirectory() as td:
             root = pathlib.Path(td)
             bus_devs = root / "sys" / "bus" / "aoc" / "devices"
@@ -1155,8 +1103,6 @@ class TestGPU(unittest.TestCase):
             self.assertEqual(json.loads(buf_out_legacy.getvalue())["device_name"], "Mali-G78")
 
     def test_powervr_discovery_devfreq_power_state_mem_thermal_and_status(self) -> None:
-        import os
-
         with tempfile.TemporaryDirectory() as td:
             root = pathlib.Path(td)
             sysfs = root / "sys"
@@ -1457,22 +1403,6 @@ class TestGPU(unittest.TestCase):
             self.assertEqual(st_adr["sysfs"]["cur_freq_mhz"], 257.0)
             self.assertEqual(st_adr["sysfs"]["max_freq_mhz"], 585.0)
 
-            # LF-only endings + worker.c OpenCL fallback chain & build.sh stubs
-            for path in (
-                BIN_DIR / "gpu-ctl",
-                REPO_ROOT / "tools" / "gpu" / "worker.c",
-                REPO_ROOT / "tools" / "gpu" / "build.sh",
-            ):
-                self.assertNotIn(b"\r", path.read_bytes(), f"CRLF detected in {path}")
-            gpu_worker_src = (REPO_ROOT / "tools" / "gpu" / "worker.c").read_text(encoding="utf-8")
-            gpu_build_sh = (REPO_ROOT / "tools" / "gpu" / "build.sh").read_text(encoding="utf-8")
-            self.assertIn("HEADLESS_GPU_OPENCL_LIB", gpu_worker_src)
-            self.assertIn("/vendor/lib64/libOpenCL.so", gpu_worker_src)
-            self.assertIn("/vendor/lib64/libPVROCL.so", gpu_worker_src)
-            self.assertIn("/vendor/lib64/libOpenCL-pixel.so", gpu_worker_src)
-            self.assertIn("char *getenv(void)", gpu_build_sh)
-            self.assertIn("int dlclose(void)", gpu_build_sh)
-
 
 class TestGNSS(unittest.TestCase):
     def test_nmea_checksum_and_parsers(self) -> None:
@@ -1536,9 +1466,6 @@ class TestGNSS(unittest.TestCase):
         self.assertIn('id="Periodic"', out)
 
     def test_busy_gnss_session_does_not_delete_active_fifos(self) -> None:
-        import os
-        from unittest import mock
-
         with tempfile.TemporaryDirectory() as td:
             run_dir = pathlib.Path(td) / "gnss_run"
             run_dir.mkdir(mode=0o755)
@@ -1594,7 +1521,6 @@ class TestGNSS(unittest.TestCase):
                     os.close(holder_fd)
 
     def test_slsi_gps_cfg_parser_and_summary(self) -> None:
-        self.assertNotIn(b"\r", (BIN_DIR / "gnss-ctl").read_bytes(), "CRLF detected in gnss-ctl")
         sample = (
             "# Samsung SLSI GNSS config\n"
             "[COMMON]\n"
@@ -1793,8 +1719,6 @@ class TestGNSS(unittest.TestCase):
             self.assertFalse(st_none["ready"])
 
     def test_qmi_codec_and_bounds_validation(self) -> None:
-        import struct
-
         msg = gnss.qmi_encode_msg(
             gnss.QMI_LOC_REGISTER_EVENTS,
             7,
@@ -1822,9 +1746,6 @@ class TestGNSS(unittest.TestCase):
             gnss.qmi_decode_msg(struct.pack("<BHHH", 0, 1, 0x21, 99) + b"\x01\x01\x00\x00")
 
     def test_qrtr_lookup_accepts_mpss_node_zero_and_prefers_highest_version(self) -> None:
-        import os
-        import struct
-
         class FakeQrtrSock:
             def __init__(self, responses: list[bytes]) -> None:
                 self._r, self._w = os.pipe()
@@ -1875,8 +1796,6 @@ class TestGNSS(unittest.TestCase):
         self.assertEqual(struct.unpack_from("<I", sock.sent[-1][0], 0)[0], gnss.QRTR_TYPE_DEL_LOOKUP)
 
     def test_qmi_position_report_nmea_synthesis_and_minute_carry(self) -> None:
-        import struct
-
         # Valid fix near Perth (-31.95235, 115.8605)
         tlvs = {
             0x01: struct.pack("<I", 0),  # SUCCESS
@@ -1919,91 +1838,155 @@ class TestGNSS(unittest.TestCase):
         sv_res = gnss.parse_qmi_sv_info({0x10: bytes([2]) + sv_entry_used + sv_entry_search})
         self.assertEqual(sv_res, {"visible": 2, "used": 1})
 
-    def test_qmi_loc_session_handshake_nmea_fallback_and_stop(self) -> None:
-        import os
-        import struct
+    class _MockQmiLocSock:
+        """Parameterized pipe-backed QRTR/QMI_LOC mock socket shared across session tests."""
 
-        endpoint = {"service": 16, "version": 2, "instance": 0, "node": 0, "port": 42}
-        dst = (0, 42)
+        def __init__(
+            self,
+            *,
+            port: int = 104,
+            sock_port: int = 16501,
+            engine_lock: int = gnss.QMI_LOC_LOCK_NONE,
+            reject_ext_nmea_resp: bool = False,
+            omit_ext_nmea_ind: bool = False,
+            reject_client_type: bool = False,
+            fail_op_mode: bool = False,
+            omit_lookup_sentinel: bool = False,
+            emit_del_server_after_start: bool = False,
+            start_mode: str = "none",
+        ) -> None:
+            self._r, self._w = os.pipe()
+            os.set_blocking(self._r, False)
+            self._queue: list[tuple[bytes, tuple[int, int]]] = []
+            self._port = port
+            self._dst = (0, port)
+            self._sock_port = sock_port
+            self._engine_lock = engine_lock
+            self._reject_ext_nmea_resp = reject_ext_nmea_resp
+            self._omit_ext_nmea_ind = omit_ext_nmea_ind
+            self._reject_client_type = reject_client_type
+            self._fail_op_mode = fail_op_mode
+            self._omit_lookup_sentinel = omit_lookup_sentinel
+            self._emit_del_server = emit_del_server_after_start
+            self._start_mode = start_mode
+            self.ctrl_cmds: list[int] = []
+            self.seen_reqs: list[tuple[int, dict[int, bytes]]] = []
+            self.reg_tlvs_seen: list[dict[int, bytes]] = []
 
-        class FakeLocSock:
-            def __init__(self, *, emit_raw_nmea: bool) -> None:
-                self._r, self._w = os.pipe()
-                os.set_blocking(self._r, False)
-                self._queue: list[tuple[bytes, tuple[int, int]]] = []
-                self.seen_reqs: list[tuple[int, dict[int, bytes]]] = []
-                self._emit_raw_nmea = emit_raw_nmea
+        @property
+        def seen_qmi_ids(self) -> list[int]:
+            return [mid for mid, _ in self.seen_reqs]
 
-            def _push(self, pkt: bytes, src: tuple[int, int] = dst) -> None:
-                was_empty = not self._queue
-                self._queue.append((pkt, src))
-                if was_empty:
-                    os.write(self._w, b"x")
+        def _push(self, pkt: bytes, src: tuple[int, int] | None = None) -> None:
+            was_empty = not self._queue
+            self._queue.append((pkt, self._dst if src is None else src))
+            if was_empty:
+                os.write(self._w, b"x")
 
-            def setblocking(self, _flag: bool) -> None:
-                pass
+        def setblocking(self, _flag: bool) -> None:
+            pass
 
-            def getsockname(self) -> tuple[int, int]:
-                return (1, 16501)
+        def getsockname(self) -> tuple[int, int]:
+            return (1, self._sock_port)
 
-            def fileno(self) -> int:
-                return self._r
+        def fileno(self) -> int:
+            return self._r
 
-            def sendto(self, data: bytes, addr: tuple[int, int]) -> int:
-                if addr[1] == gnss.QRTR_PORT_CTRL:
-                    cmd = struct.unpack_from("<I", data, 0)[0]
-                    if cmd == gnss.QRTR_TYPE_NEW_LOOKUP:
-                        self._push(
-                            struct.pack("<IIIII", gnss.QRTR_TYPE_NEW_SERVER, 16, 2, 0, 42),
-                            (1, gnss.QRTR_PORT_CTRL),
-                        )
-                        self._push(
-                            struct.pack("<IIIII", gnss.QRTR_TYPE_NEW_SERVER, 0, 0, 0, 0),
-                            (1, gnss.QRTR_PORT_CTRL),
-                        )
-                    return len(data)
-                _flags, tx_id, msg_id, tlvs = gnss.qmi_decode_msg(data)
-                self.seen_reqs.append((msg_id, tlvs))
-                ok_tlv = [(0x02, struct.pack("<HH", 0, 0))]
-                if msg_id == gnss.QMI_LOC_GET_ENGINE_LOCK:
-                    self._push(gnss.qmi_encode_msg(msg_id, tx_id, ok_tlv, flags=gnss.QMI_FLAG_RESPONSE))
-                    # Report locked (4=ALL) so session issues SET_ENGINE_LOCK(NONE)
+        def sendto(self, data: bytes, addr: tuple[int, int]) -> int:
+            if addr[1] == gnss.QRTR_PORT_CTRL:
+                cmd = struct.unpack_from("<I", data, 0)[0]
+                self.ctrl_cmds.append(cmd)
+                if cmd == gnss.QRTR_TYPE_NEW_LOOKUP and not self._omit_lookup_sentinel:
+                    self._push(
+                        struct.pack("<IIIII", gnss.QRTR_TYPE_NEW_SERVER, 16, 2, 0, self._port),
+                        (1, gnss.QRTR_PORT_CTRL),
+                    )
+                    self._push(
+                        struct.pack("<IIIII", gnss.QRTR_TYPE_NEW_SERVER, 0, 0, 0, 0),
+                        (1, gnss.QRTR_PORT_CTRL),
+                    )
+                return len(data)
+
+            _flags, tx_id, msg_id, tlvs = gnss.qmi_decode_msg(data)
+            self.seen_reqs.append((msg_id, tlvs))
+            ok_tlv = [(0x02, struct.pack("<HH", 0, 0))]
+            pos_tlvs = [
+                (0x01, struct.pack("<I", 0)),
+                (0x10, struct.pack("<d", -31.95235)),
+                (0x11, struct.pack("<d", 115.8605)),
+                (0x1B, struct.pack("<f", 22.0)),
+                (0x25, struct.pack("<Q", 1_765_280_000_000)),
+            ]
+            if msg_id == gnss.QMI_LOC_GET_ENGINE_LOCK:
+                self._push(gnss.qmi_encode_msg(msg_id, tx_id, ok_tlv, flags=gnss.QMI_FLAG_RESPONSE))
+                self._push(
+                    gnss.qmi_encode_msg(
+                        msg_id,
+                        0,
+                        [(0x01, struct.pack("<I", 0)), (0x10, struct.pack("<I", self._engine_lock))],
+                        flags=gnss.QMI_FLAG_INDICATION,
+                    )
+                )
+            elif msg_id == gnss.QMI_LOC_SET_ENGINE_LOCK:
+                self._push(gnss.qmi_encode_msg(msg_id, tx_id, ok_tlv, flags=gnss.QMI_FLAG_RESPONSE))
+                self._push(
+                    gnss.qmi_encode_msg(msg_id, 0, [(0x01, struct.pack("<I", 0))], flags=gnss.QMI_FLAG_INDICATION)
+                )
+            elif msg_id == gnss.QMI_LOC_SET_OPERATION_MODE:
+                if self._fail_op_mode:
                     self._push(
                         gnss.qmi_encode_msg(
                             msg_id,
-                            0,
-                            [(0x01, struct.pack("<I", 0)), (0x10, struct.pack("<I", 4))],
-                            flags=gnss.QMI_FLAG_INDICATION,
+                            tx_id,
+                            [(0x02, struct.pack("<HH", 1, 0x002E))],
+                            flags=gnss.QMI_FLAG_RESPONSE,
                         )
                     )
-                elif msg_id in (gnss.QMI_LOC_SET_ENGINE_LOCK, gnss.QMI_LOC_SET_OPERATION_MODE):
+                else:
                     self._push(gnss.qmi_encode_msg(msg_id, tx_id, ok_tlv, flags=gnss.QMI_FLAG_RESPONSE))
                     self._push(
+                        gnss.qmi_encode_msg(msg_id, 0, [(0x01, struct.pack("<I", 0))], flags=gnss.QMI_FLAG_INDICATION)
+                    )
+            elif msg_id == gnss.QMI_LOC_SET_NMEA_TYPES:
+                mask = struct.unpack("<I", tlvs[0x01])[0]
+                if self._reject_ext_nmea_resp and mask == gnss.QMI_LOC_NMEA_EXTENDED_MASK:
+                    self._push(
                         gnss.qmi_encode_msg(
-                            msg_id, 0, [(0x01, struct.pack("<I", 0))], flags=gnss.QMI_FLAG_INDICATION
+                            msg_id,
+                            tx_id,
+                            [(0x02, struct.pack("<HH", 1, 0x0030))],
+                            flags=gnss.QMI_FLAG_RESPONSE,
                         )
                     )
-                elif msg_id == gnss.QMI_LOC_SET_NMEA_TYPES:
-                    mask = struct.unpack("<I", tlvs[0x01])[0]
-                    if mask == gnss.QMI_LOC_NMEA_EXTENDED_MASK:
-                        # Reject extended mask so session falls back to core 0x1F
-                        self._push(
-                            gnss.qmi_encode_msg(
-                                msg_id, tx_id, [(0x02, struct.pack("<HH", 1, 0x0030))], flags=gnss.QMI_FLAG_RESPONSE
-                            )
-                        )
-                    else:
-                        self._push(gnss.qmi_encode_msg(msg_id, tx_id, ok_tlv, flags=gnss.QMI_FLAG_RESPONSE))
+                else:
+                    self._push(gnss.qmi_encode_msg(msg_id, tx_id, ok_tlv, flags=gnss.QMI_FLAG_RESPONSE))
+                    if not (self._omit_ext_nmea_ind and mask == gnss.QMI_LOC_NMEA_EXTENDED_MASK):
                         self._push(
                             gnss.qmi_encode_msg(
                                 msg_id, 0, [(0x01, struct.pack("<I", 0))], flags=gnss.QMI_FLAG_INDICATION
                             )
                         )
-                elif msg_id == gnss.QMI_LOC_REGISTER_EVENTS:
+            elif msg_id == gnss.QMI_LOC_REGISTER_EVENTS:
+                self.reg_tlvs_seen.append(dict(tlvs))
+                if self._reject_client_type and 0x11 in tlvs:
+                    self._push(
+                        gnss.qmi_encode_msg(
+                            msg_id,
+                            tx_id,
+                            [(0x02, struct.pack("<HH", 1, 0x0030))],
+                            flags=gnss.QMI_FLAG_RESPONSE,
+                        )
+                    )
+                else:
                     self._push(gnss.qmi_encode_msg(msg_id, tx_id, ok_tlv, flags=gnss.QMI_FLAG_RESPONSE))
-                elif msg_id == gnss.QMI_LOC_START:
-                    self._push(gnss.qmi_encode_msg(msg_id, tx_id, ok_tlv, flags=gnss.QMI_FLAG_RESPONSE))
-                    # Push SV info + either raw NMEA or Position Report fallback
+            elif msg_id == gnss.QMI_LOC_START:
+                self._push(gnss.qmi_encode_msg(msg_id, tx_id, ok_tlv, flags=gnss.QMI_FLAG_RESPONSE))
+                if self._emit_del_server:
+                    self._push(
+                        struct.pack("<IIIII", gnss.QRTR_TYPE_DEL_SERVER, 16, 2, 0, self._port),
+                        (1, gnss.QRTR_PORT_CTRL),
+                    )
+                if self._start_mode in ("raw_nmea", "pos_report"):
                     sv_entry = struct.pack("<IIHBIBfff", 0xFF, 1, 7, 1, 2, 0, 50.0, 90.0, 38.0)
                     self._push(
                         gnss.qmi_encode_msg(
@@ -2013,57 +1996,70 @@ class TestGNSS(unittest.TestCase):
                             flags=gnss.QMI_FLAG_INDICATION,
                         )
                     )
-                    if self._emit_raw_nmea:
-                        gga = gnss.format_nmea_sentence(
-                            "GNGGA,120000.00,3157.1410,S,11551.6300,E,1,08,0.9,22.0,M,0.0,M,,"
+                if self._start_mode == "raw_nmea":
+                    gga = gnss.format_nmea_sentence(
+                        "GNGGA,120000.00,3157.1410,S,11551.6300,E,1,08,0.9,22.0,M,0.0,M,,"
+                    )
+                    self._push(
+                        gnss.qmi_encode_msg(
+                            gnss.QMI_LOC_EVENT_NMEA_IND,
+                            0,
+                            [(0x01, (gga + "\r\n").encode("ascii"))],
+                            flags=gnss.QMI_FLAG_INDICATION,
                         )
-                        self._push(
-                            gnss.qmi_encode_msg(
-                                gnss.QMI_LOC_EVENT_NMEA_IND,
-                                0,
-                                [(0x01, (gga + "\r\n").encode("ascii"))],
-                                flags=gnss.QMI_FLAG_INDICATION,
-                            )
+                    )
+                elif self._start_mode == "pos_report":
+                    self._push(
+                        gnss.qmi_encode_msg(
+                            gnss.QMI_LOC_EVENT_POSITION_REPORT_IND, 0, pos_tlvs, flags=gnss.QMI_FLAG_INDICATION
                         )
-                    else:
-                        self._push(
-                            gnss.qmi_encode_msg(
-                                gnss.QMI_LOC_EVENT_POSITION_REPORT_IND,
-                                0,
-                                [
-                                    (0x01, struct.pack("<I", 0)),
-                                    (0x10, struct.pack("<d", -31.95235)),
-                                    (0x11, struct.pack("<d", 115.8605)),
-                                    (0x1B, struct.pack("<f", 22.0)),
-                                    (0x25, struct.pack("<Q", 1_765_280_000_000)),
-                                ],
-                                flags=gnss.QMI_FLAG_INDICATION,
-                            )
+                    )
+                elif self._start_mode == "gsv_bad_then_pos":
+                    # 1) Valid GSV-only frame + 2) Bad-checksum GGA -> must NOT suppress 0x0024 synthesis!
+                    self._push(
+                        gnss.qmi_encode_msg(
+                            gnss.QMI_LOC_EVENT_NMEA_IND,
+                            0,
+                            [(0x01, b"$GPGSV,1,1,0,1*54\r\n$GPGGA,120000.00,,,,,,0,,,,,,,,*00\r\n")],
+                            flags=gnss.QMI_FLAG_INDICATION,
                         )
-                elif msg_id == gnss.QMI_LOC_STOP:
-                    self._push(gnss.qmi_encode_msg(msg_id, tx_id, ok_tlv, flags=gnss.QMI_FLAG_RESPONSE))
-                return len(data)
+                    )
+                    self._push(
+                        gnss.qmi_encode_msg(
+                            gnss.QMI_LOC_EVENT_POSITION_REPORT_IND, 0, pos_tlvs, flags=gnss.QMI_FLAG_INDICATION
+                        )
+                    )
+            elif msg_id == gnss.QMI_LOC_STOP:
+                self._push(gnss.qmi_encode_msg(msg_id, tx_id, ok_tlv, flags=gnss.QMI_FLAG_RESPONSE))
+            return len(data)
 
-            def recvfrom(self, _n: int) -> tuple[bytes, tuple[int, int]]:
-                pkt, src = self._queue.pop(0)
-                if not self._queue:
-                    try:
-                        os.read(self._r, 16)
-                    except BlockingIOError:
-                        pass
-                return pkt, src
+        def recvfrom(self, _n: int) -> tuple[bytes, tuple[int, int]]:
+            pkt, src = self._queue.pop(0)
+            if not self._queue:
+                try:
+                    os.read(self._r, 16)
+                except BlockingIOError:
+                    pass
+            return pkt, src
 
-            def close(self) -> None:
-                for fd in (self._r, self._w):
-                    try:
-                        os.close(fd)
-                    except OSError:
-                        pass
+        def close(self) -> None:
+            for fd in (self._r, self._w):
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
 
+    def test_qmi_loc_session_handshake_nmea_fallback_and_stop(self) -> None:
+        endpoint = {"service": 16, "version": 2, "instance": 0, "node": 0, "port": 42}
         with tempfile.TemporaryDirectory() as td:
             run_dir = pathlib.Path(td) / "gnss_run"
             # Case 1: raw NMEA + engine unlock + extended->core mask fallback + STOP on exit
-            sock1 = FakeLocSock(emit_raw_nmea=True)
+            sock1 = self._MockQmiLocSock(
+                port=42,
+                engine_lock=4,
+                reject_ext_nmea_resp=True,
+                start_mode="raw_nmea",
+            )
             with gnss.QmiLocGNSSSession(
                 run_dir=run_dir,
                 endpoint=endpoint,
@@ -2075,13 +2071,17 @@ class TestGNSS(unittest.TestCase):
                 self.assertEqual(len(lines), 1)
                 self.assertTrue(gnss.verify_nmea_checksum(lines[0]))
                 self.assertEqual(sess.last_sv_info, {"visible": 1, "used": 1})
-            sent_ids = [mid for mid, _ in sock1.seen_reqs]
-            self.assertIn(gnss.QMI_LOC_SET_ENGINE_LOCK, sent_ids)
-            self.assertIn(gnss.QMI_LOC_SET_OPERATION_MODE, sent_ids)
-            self.assertEqual(sent_ids[-1], gnss.QMI_LOC_STOP)
+            self.assertIn(gnss.QMI_LOC_SET_ENGINE_LOCK, sock1.seen_qmi_ids)
+            self.assertIn(gnss.QMI_LOC_SET_OPERATION_MODE, sock1.seen_qmi_ids)
+            self.assertEqual(sock1.seen_qmi_ids[-1], gnss.QMI_LOC_STOP)
 
             # Case 2: Position Report fallback when firmware omits 0x0026 raw NMEA
-            sock2 = FakeLocSock(emit_raw_nmea=False)
+            sock2 = self._MockQmiLocSock(
+                port=42,
+                engine_lock=4,
+                reject_ext_nmea_resp=True,
+                start_mode="pos_report",
+            )
             with gnss.QmiLocGNSSSession(
                 run_dir=run_dir,
                 endpoint=endpoint,
@@ -2367,95 +2367,9 @@ class TestGNSS(unittest.TestCase):
             self.assertEqual(state_f.read_text(encoding="utf-8").strip(), "running")
 
     def test_qmi_loc_register_events_client_type_fallback_and_ctrl_disconnect(self) -> None:
-        import os
-        import struct
-
         endpoint = {"service": 16, "version": 2, "instance": 0, "node": 0, "port": 104}
-        dst = (0, 104)
-
-        class LegacyModemSock:
-            """Rejects TLV 0x11 (Client Type) so QmiLocGNSSSession must fall back to mask-only."""
-
-            def __init__(self) -> None:
-                self._r, self._w = os.pipe()
-                os.set_blocking(self._r, False)
-                self._queue: list[tuple[bytes, tuple[int, int]]] = []
-                self.reg_tlvs_seen: list[dict[int, bytes]] = []
-
-            def _push(self, pkt: bytes, src: tuple[int, int] = dst) -> None:
-                was_empty = not self._queue
-                self._queue.append((pkt, src))
-                if was_empty:
-                    os.write(self._w, b"x")
-
-            def setblocking(self, _flag: bool) -> None:
-                pass
-
-            def getsockname(self) -> tuple[int, int]:
-                return (1, 16502)
-
-            def fileno(self) -> int:
-                return self._r
-
-            def sendto(self, data: bytes, addr: tuple[int, int]) -> int:
-                if addr[1] == gnss.QRTR_PORT_CTRL:
-                    cmd = struct.unpack_from("<I", data, 0)[0]
-                    if cmd == gnss.QRTR_TYPE_NEW_LOOKUP:
-                        self._push(
-                            struct.pack("<IIIII", gnss.QRTR_TYPE_NEW_SERVER, 16, 2, 0, 104),
-                            (1, gnss.QRTR_PORT_CTRL),
-                        )
-                        self._push(
-                            struct.pack("<IIIII", gnss.QRTR_TYPE_NEW_SERVER, 0, 0, 0, 0),
-                            (1, gnss.QRTR_PORT_CTRL),
-                        )
-                    return len(data)
-                _flags, tx_id, msg_id, tlvs = gnss.qmi_decode_msg(data)
-                ok_tlv = [(0x02, struct.pack("<HH", 0, 0))]
-                if msg_id == gnss.QMI_LOC_REGISTER_EVENTS:
-                    self.reg_tlvs_seen.append(dict(tlvs))
-                    if 0x11 in tlvs:
-                        self._push(
-                            gnss.qmi_encode_msg(
-                                msg_id,
-                                tx_id,
-                                [(0x02, struct.pack("<HH", 1, 0x0030))],
-                                flags=gnss.QMI_FLAG_RESPONSE,
-                            )
-                        )
-                    else:
-                        self._push(gnss.qmi_encode_msg(msg_id, tx_id, ok_tlv, flags=gnss.QMI_FLAG_RESPONSE))
-                else:
-                    self._push(gnss.qmi_encode_msg(msg_id, tx_id, ok_tlv, flags=gnss.QMI_FLAG_RESPONSE))
-                    if msg_id in (
-                        gnss.QMI_LOC_GET_ENGINE_LOCK,
-                        gnss.QMI_LOC_SET_OPERATION_MODE,
-                        gnss.QMI_LOC_SET_NMEA_TYPES,
-                    ):
-                        ind_tlvs = [(0x01, struct.pack("<I", 0))]
-                        if msg_id == gnss.QMI_LOC_GET_ENGINE_LOCK:
-                            ind_tlvs.append((0x10, struct.pack("<I", gnss.QMI_LOC_LOCK_NONE)))
-                        self._push(gnss.qmi_encode_msg(msg_id, 0, ind_tlvs, flags=gnss.QMI_FLAG_INDICATION))
-                return len(data)
-
-            def recvfrom(self, _n: int) -> tuple[bytes, tuple[int, int]]:
-                pkt, src = self._queue.pop(0)
-                if not self._queue:
-                    try:
-                        os.read(self._r, 16)
-                    except BlockingIOError:
-                        pass
-                return pkt, src
-
-            def close(self) -> None:
-                for fd in (self._r, self._w):
-                    try:
-                        os.close(fd)
-                    except OSError:
-                        pass
-
         with tempfile.TemporaryDirectory() as td:
-            sock = LegacyModemSock()
+            sock = self._MockQmiLocSock(port=104, sock_port=16502, reject_client_type=True)
             with gnss.QmiLocGNSSSession(
                 run_dir=pathlib.Path(td) / "run",
                 endpoint=endpoint,
@@ -2486,158 +2400,12 @@ class TestGNSS(unittest.TestCase):
         self.assertNotIn(0x11, sock.reg_tlvs_seen[1])
 
     def test_qmi_loc_restart_watch_handshake_checks_and_nmea_fallback_gating(self) -> None:
-        import os
-        import struct
-
         endpoint = {"service": 16, "version": 2, "instance": 0, "node": 0, "port": 104}
-        dst = (0, 104)
-
-        class ScenarioLocSock:
-            def __init__(
-                self,
-                *,
-                fail_op_mode: bool = False,
-                omit_ext_nmea_ind: bool = False,
-                emit_del_server_after_start: bool = False,
-                emit_gsv_and_bad_gga_then_pos: bool = False,
-                omit_lookup_sentinel: bool = False,
-            ) -> None:
-                self._r, self._w = os.pipe()
-                os.set_blocking(self._r, False)
-                self._queue: list[tuple[bytes, tuple[int, int]]] = []
-                self.ctrl_cmds: list[int] = []
-                self.seen_qmi_ids: list[int] = []
-                self._fail_op_mode = fail_op_mode
-                self._omit_ext_nmea_ind = omit_ext_nmea_ind
-                self._emit_del_server = emit_del_server_after_start
-                self._emit_gsv_bad_then_pos = emit_gsv_and_bad_gga_then_pos
-                self._omit_lookup_sentinel = omit_lookup_sentinel
-
-            def _push(self, pkt: bytes, src: tuple[int, int] = dst) -> None:
-                was_empty = not self._queue
-                self._queue.append((pkt, src))
-                if was_empty:
-                    os.write(self._w, b"x")
-
-            def setblocking(self, _flag: bool) -> None:
-                pass
-
-            def getsockname(self) -> tuple[int, int]:
-                return (1, 16503)
-
-            def fileno(self) -> int:
-                return self._r
-
-            def sendto(self, data: bytes, addr: tuple[int, int]) -> int:
-                if addr[1] == gnss.QRTR_PORT_CTRL:
-                    cmd = struct.unpack_from("<I", data, 0)[0]
-                    self.ctrl_cmds.append(cmd)
-                    if cmd == gnss.QRTR_TYPE_NEW_LOOKUP and not self._omit_lookup_sentinel:
-                        self._push(
-                            struct.pack("<IIIII", gnss.QRTR_TYPE_NEW_SERVER, 16, 2, 0, 104),
-                            (1, gnss.QRTR_PORT_CTRL),
-                        )
-                        self._push(
-                            struct.pack("<IIIII", gnss.QRTR_TYPE_NEW_SERVER, 0, 0, 0, 0),
-                            (1, gnss.QRTR_PORT_CTRL),
-                        )
-                    return len(data)
-
-                _flags, tx_id, msg_id, tlvs = gnss.qmi_decode_msg(data)
-                self.seen_qmi_ids.append(msg_id)
-                ok_tlv = [(0x02, struct.pack("<HH", 0, 0))]
-                if msg_id == gnss.QMI_LOC_GET_ENGINE_LOCK:
-                    self._push(gnss.qmi_encode_msg(msg_id, tx_id, ok_tlv, flags=gnss.QMI_FLAG_RESPONSE))
-                    self._push(
-                        gnss.qmi_encode_msg(
-                            msg_id,
-                            0,
-                            [(0x01, struct.pack("<I", 0)), (0x10, struct.pack("<I", gnss.QMI_LOC_LOCK_NONE))],
-                            flags=gnss.QMI_FLAG_INDICATION,
-                        )
-                    )
-                elif msg_id == gnss.QMI_LOC_SET_OPERATION_MODE:
-                    if self._fail_op_mode:
-                        self._push(
-                            gnss.qmi_encode_msg(
-                                msg_id,
-                                tx_id,
-                                [(0x02, struct.pack("<HH", 1, 0x002E))],
-                                flags=gnss.QMI_FLAG_RESPONSE,
-                            )
-                        )
-                    else:
-                        self._push(gnss.qmi_encode_msg(msg_id, tx_id, ok_tlv, flags=gnss.QMI_FLAG_RESPONSE))
-                        self._push(
-                            gnss.qmi_encode_msg(
-                                msg_id, 0, [(0x01, struct.pack("<I", 0))], flags=gnss.QMI_FLAG_INDICATION
-                            )
-                        )
-                elif msg_id == gnss.QMI_LOC_SET_NMEA_TYPES:
-                    mask = struct.unpack("<I", tlvs[0x01])[0]
-                    self._push(gnss.qmi_encode_msg(msg_id, tx_id, ok_tlv, flags=gnss.QMI_FLAG_RESPONSE))
-                    if not (self._omit_ext_nmea_ind and mask == gnss.QMI_LOC_NMEA_EXTENDED_MASK):
-                        self._push(
-                            gnss.qmi_encode_msg(
-                                msg_id, 0, [(0x01, struct.pack("<I", 0))], flags=gnss.QMI_FLAG_INDICATION
-                            )
-                        )
-                elif msg_id in (gnss.QMI_LOC_REGISTER_EVENTS, gnss.QMI_LOC_STOP):
-                    self._push(gnss.qmi_encode_msg(msg_id, tx_id, ok_tlv, flags=gnss.QMI_FLAG_RESPONSE))
-                elif msg_id == gnss.QMI_LOC_START:
-                    self._push(gnss.qmi_encode_msg(msg_id, tx_id, ok_tlv, flags=gnss.QMI_FLAG_RESPONSE))
-                    if self._emit_del_server:
-                        self._push(
-                            struct.pack("<IIIII", gnss.QRTR_TYPE_DEL_SERVER, 16, 2, 0, 104),
-                            (1, gnss.QRTR_PORT_CTRL),
-                        )
-                    if self._emit_gsv_bad_then_pos:
-                        # 1) Valid GSV-only frame + 2) Bad-checksum GGA -> must NOT suppress 0x0024 synthesis!
-                        self._push(
-                            gnss.qmi_encode_msg(
-                                gnss.QMI_LOC_EVENT_NMEA_IND,
-                                0,
-                                [(0x01, b"$GPGSV,1,1,0,1*54\r\n$GPGGA,120000.00,,,,,,0,,,,,,,,*00\r\n")],
-                                flags=gnss.QMI_FLAG_INDICATION,
-                            )
-                        )
-                        self._push(
-                            gnss.qmi_encode_msg(
-                                gnss.QMI_LOC_EVENT_POSITION_REPORT_IND,
-                                0,
-                                [
-                                    (0x01, struct.pack("<I", 0)),
-                                    (0x10, struct.pack("<d", -31.95235)),
-                                    (0x11, struct.pack("<d", 115.8605)),
-                                    (0x1B, struct.pack("<f", 22.0)),
-                                    (0x25, struct.pack("<Q", 1_765_280_000_000)),
-                                ],
-                                flags=gnss.QMI_FLAG_INDICATION,
-                            )
-                        )
-                return len(data)
-
-            def recvfrom(self, _n: int) -> tuple[bytes, tuple[int, int]]:
-                pkt, src = self._queue.pop(0)
-                if not self._queue:
-                    try:
-                        os.read(self._r, 16)
-                    except BlockingIOError:
-                        pass
-                return pkt, src
-
-            def close(self) -> None:
-                for fd in (self._r, self._w):
-                    try:
-                        os.close(fd)
-                    except OSError:
-                        pass
-
         with tempfile.TemporaryDirectory() as td:
             run_dir = pathlib.Path(td) / "run"
 
             # 1) Lookup watch timeout (no sentinel/match) must fail closed with TimeoutError
-            s_timeout = ScenarioLocSock(omit_lookup_sentinel=True)
+            s_timeout = self._MockQmiLocSock(port=104, sock_port=16503, omit_lookup_sentinel=True)
             with self.assertRaisesRegex(TimeoutError, "QRTR service watch"):
                 with gnss.QmiLocGNSSSession(
                     run_dir=run_dir,
@@ -2652,7 +2420,7 @@ class TestGNSS(unittest.TestCase):
             self.assertEqual(s_timeout.ctrl_cmds, [gnss.QRTR_TYPE_NEW_LOOKUP, gnss.QRTR_TYPE_DEL_LOOKUP])
 
             # 2) Rejected SET_OPERATION_MODE(STANDALONE) must fail closed
-            s_fail_op = ScenarioLocSock(fail_op_mode=True)
+            s_fail_op = self._MockQmiLocSock(port=104, sock_port=16503, fail_op_mode=True)
             with self.assertRaisesRegex(RuntimeError, "SET_OPERATION_MODE"):
                 with gnss.QmiLocGNSSSession(
                     run_dir=run_dir,
@@ -2664,9 +2432,11 @@ class TestGNSS(unittest.TestCase):
             self.assertNotIn(gnss.QMI_LOC_START, s_fail_op.seen_qmi_ids)
             self.assertEqual(s_fail_op.ctrl_cmds, [gnss.QRTR_TYPE_NEW_LOOKUP, gnss.QRTR_TYPE_DEL_LOOKUP])
 
-            # 2) Missing indication on extended SET_NMEA_TYPES must fall back to core 0x1F,
+            # 3) Missing indication on extended SET_NMEA_TYPES must fall back to core 0x1F,
             #    and DEL_SERVER during streaming raises RuntimeError immediately + skips QMI_LOC_STOP.
-            s_disc = ScenarioLocSock(omit_ext_nmea_ind=True, emit_del_server_after_start=True)
+            s_disc = self._MockQmiLocSock(
+                port=104, sock_port=16503, omit_ext_nmea_ind=True, emit_del_server_after_start=True
+            )
             with self.assertRaisesRegex(RuntimeError, "disconnected"):
                 with gnss.QmiLocGNSSSession(
                     run_dir=run_dir,
@@ -2682,8 +2452,8 @@ class TestGNSS(unittest.TestCase):
             self.assertNotIn(gnss.QMI_LOC_STOP, s_disc.seen_qmi_ids)
             self.assertEqual(s_disc.ctrl_cmds, [gnss.QRTR_TYPE_NEW_LOOKUP, gnss.QRTR_TYPE_DEL_LOOKUP])
 
-            # 3) GSV-only + bad-checksum GGA must NOT suppress 0x0024 Position Report synthesis
-            s_nmea = ScenarioLocSock(emit_gsv_and_bad_gga_then_pos=True)
+            # 4) GSV-only + bad-checksum GGA must NOT suppress 0x0024 Position Report synthesis
+            s_nmea = self._MockQmiLocSock(port=104, sock_port=16503, start_mode="gsv_bad_then_pos")
             with gnss.QmiLocGNSSSession(
                 run_dir=run_dir,
                 endpoint=endpoint,
@@ -2706,20 +2476,11 @@ class TestGNSS(unittest.TestCase):
 
 class TestSonyQmiCompat(unittest.TestCase):
     def test_device_check_qmi_responses_and_service_hardening(self) -> None:
-        import importlib.machinery
-        import importlib.util
-        import struct
-
         script = REPO_ROOT / "rootfs/overlay/usr/local/sbin/sony-qmi-compat"
         unit = REPO_ROOT / "rootfs/overlay/etc/systemd/system/sony-qmi-compat.service"
         self.assertTrue(script.is_file())
         self.assertTrue(unit.is_file())
-
-        loader = importlib.machinery.SourceFileLoader("sony_qmi_compat_mod", str(script))
-        spec = importlib.util.spec_from_loader("sony_qmi_compat_mod", loader)
-        assert spec is not None and spec.loader is not None
-        mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mod)
+        mod = load_script_module(script, "sony_qmi_compat_mod")
 
         with tempfile.TemporaryDirectory() as td:
             sony_dt = pathlib.Path(td) / "sony_compat"

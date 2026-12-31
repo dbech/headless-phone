@@ -22,60 +22,11 @@
  * License: AGPL-3.0-only
  */
 
-#include <stddef.h>
-#include <stdint.h>
-
-extern void __libc_init(void *raw_args, void (*onexit)(void),
-                        int (*slingshot)(int, char **, char **), void *structors);
-extern void *dlopen(const char *filename, int flag);
-extern void *dlsym(void *handle, const char *symbol);
-extern int dlclose(void *handle);
-extern const char *dlerror(void);
-extern int open(const char *pathname, int flags, ...);
-extern long read(int fd, void *buf, size_t count);
-extern long write(int fd, const void *buf, size_t count);
-extern long lseek(int fd, long offset, int whence);
-extern int close(int fd);
-extern int printf(const char *fmt, ...);
-extern int fprintf(void *stream, const char *fmt, ...);
-extern int fflush(void *stream);
-extern void *malloc(size_t size);
-extern void free(void *ptr);
-extern void *memset(void *s, int c, size_t n);
-extern int strcmp(const char *s1, const char *s2);
-extern unsigned long strlen(const char *s);
-extern long strtol(const char *nptr, char **endptr, int base);
-extern char *getenv(const char *name);
-extern int *__errno(void);
-extern int clock_gettime(int clk_id, void *tp);
-extern void *stdout;
-extern void *stderr;
+#include "../_bionic_common.h"
 
 /* Bounded limits preventing size_t multiplication wrap and signed int kernel overflow */
 #define MAX_GPU_ELEMENTS 67108864UL /* 64M floats = 256 MiB per buffer */
 #define MAX_BENCH_ITERS  10000L
-
-struct timespec_b {
-    long tv_sec;
-    long tv_nsec;
-};
-
-static double now_ms(void) {
-    struct timespec_b ts;
-    clock_gettime(1 /* CLOCK_MONOTONIC */, &ts);
-    return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec / 1e6;
-}
-
-static int parse_bounded_long(const char *s, long min_v, long max_v, long *out) {
-    if (!s || s[0] == '\0') return -1;
-    *__errno() = 0;
-    char *end = NULL;
-    long v = strtol(s, &end, 10);
-    if (*__errno() != 0 || end == s || *end != '\0') return -1;
-    if (v < min_v || v > max_v) return -1;
-    *out = v;
-    return 0;
-}
 
 /* Standard Khronos OpenCL 1.2/2.0/3.0 C ABI constants & types */
 typedef int32_t cl_int;
@@ -257,24 +208,6 @@ static int load_cl(struct cl_api *cl) {
     return -1;
 }
 
-static void print_json_escaped(const char *s) {
-    printf("\"");
-    for (const unsigned char *p = (const unsigned char *)s; p && *p; p++) {
-        if (*p == '"' || *p == '\\') {
-            printf("\\%c", *p);
-        } else if (*p == '\n') {
-            printf("\\n");
-        } else if (*p == '\r') {
-            printf("\\r");
-        } else if (*p == '\t') {
-            printf("\\t");
-        } else if (*p >= 0x20 && *p < 0x7f) {
-            printf("%c", *p);
-        }
-    }
-    printf("\"");
-}
-
 static int get_gpu_device(struct cl_api *cl, cl_platform_id *plat_out, cl_device_id *dev_out) {
     cl_uint nplat = 0;
     cl_int err = cl->GetPlatformIDs(1, plat_out, &nplat);
@@ -291,7 +224,7 @@ static int get_gpu_device(struct cl_api *cl, cl_platform_id *plat_out, cl_device
     return 0;
 }
 
-static int cmd_info(struct cl_api *cl) {
+static int cmd_info(struct cl_api *cl, int proto_fd) {
     cl_platform_id plat = NULL;
     cl_device_id dev = NULL;
     if (get_gpu_device(cl, &plat, &dev) != 0) return 1;
@@ -317,23 +250,33 @@ static int cmd_info(struct cl_api *cl) {
     cl->GetDeviceInfo(dev, CL_DEVICE_LOCAL_MEM_SIZE, sizeof(lmem), &lmem, NULL);
     cl->GetDeviceInfo(dev, CL_DEVICE_MAX_WORK_GROUP_SIZE, sizeof(max_wg), &max_wg, NULL);
 
-    printf("{\n");
-    printf("  \"opencl_lib\": "); print_json_escaped(cl->lib_path ? cl->lib_path : ""); printf(",\n");
-    printf("  \"platform_name\": "); print_json_escaped(plat_name); printf(",\n");
-    printf("  \"platform_vendor\": "); print_json_escaped(plat_vendor); printf(",\n");
-    printf("  \"platform_version\": "); print_json_escaped(plat_ver); printf(",\n");
-    printf("  \"device_name\": "); print_json_escaped(dev_name); printf(",\n");
-    printf("  \"device_vendor\": "); print_json_escaped(dev_vendor); printf(",\n");
-    printf("  \"device_version\": "); print_json_escaped(dev_ver); printf(",\n");
-    printf("  \"driver_version\": "); print_json_escaped(drv_ver); printf(",\n");
-    printf("  \"opencl_c_version\": "); print_json_escaped(clc_ver); printf(",\n");
-    printf("  \"compute_units\": %u,\n", cus);
-    printf("  \"max_clock_mhz\": %u,\n", freq);
-    printf("  \"global_mem_bytes\": %llu,\n", (unsigned long long)gmem);
-    printf("  \"local_mem_bytes\": %llu,\n", (unsigned long long)lmem);
-    printf("  \"max_work_group_size\": %zu\n", max_wg);
-    printf("}\n");
-    fflush(stdout);
+    if (dprintf(proto_fd, "{\n  \"opencl_lib\": ") < 0 ||
+        bionic_write_json_escaped(proto_fd, cl->lib_path ? cl->lib_path : "") != 0 ||
+        dprintf(proto_fd, ",\n  \"platform_name\": ") < 0 ||
+        bionic_write_json_escaped(proto_fd, plat_name) != 0 ||
+        dprintf(proto_fd, ",\n  \"platform_vendor\": ") < 0 ||
+        bionic_write_json_escaped(proto_fd, plat_vendor) != 0 ||
+        dprintf(proto_fd, ",\n  \"platform_version\": ") < 0 ||
+        bionic_write_json_escaped(proto_fd, plat_ver) != 0 ||
+        dprintf(proto_fd, ",\n  \"device_name\": ") < 0 ||
+        bionic_write_json_escaped(proto_fd, dev_name) != 0 ||
+        dprintf(proto_fd, ",\n  \"device_vendor\": ") < 0 ||
+        bionic_write_json_escaped(proto_fd, dev_vendor) != 0 ||
+        dprintf(proto_fd, ",\n  \"device_version\": ") < 0 ||
+        bionic_write_json_escaped(proto_fd, dev_ver) != 0 ||
+        dprintf(proto_fd, ",\n  \"driver_version\": ") < 0 ||
+        bionic_write_json_escaped(proto_fd, drv_ver) != 0 ||
+        dprintf(proto_fd, ",\n  \"opencl_c_version\": ") < 0 ||
+        bionic_write_json_escaped(proto_fd, clc_ver) != 0 ||
+        dprintf(proto_fd,
+                ",\n  \"compute_units\": %u,\n"
+                "  \"max_clock_mhz\": %u,\n"
+                "  \"global_mem_bytes\": %llu,\n"
+                "  \"local_mem_bytes\": %llu,\n"
+                "  \"max_work_group_size\": %zu\n}\n",
+                cus, freq, (unsigned long long)gmem, (unsigned long long)lmem, max_wg) < 0) {
+        return 1;
+    }
     return 0;
 }
 
@@ -366,7 +309,7 @@ static const char *BENCH_SRC =
     } \
 } while (0)
 
-static int cmd_bench(struct cl_api *cl, size_t n_elems, int iters) {
+static int cmd_bench(struct cl_api *cl, int proto_fd, size_t n_elems, int iters) {
     cl_platform_id plat = NULL;
     cl_device_id dev = NULL;
     if (get_gpu_device(cl, &plat, &dev) != 0) return 1;
@@ -445,12 +388,12 @@ static int cmd_bench(struct cl_api *cl, size_t n_elems, int iters) {
     CHECK_CL(cl->EnqueueNDRangeKernel(q, k_saxpy, 1, NULL, &n_elems, NULL, 0, NULL, NULL), "EnqueueNDRangeKernel(saxpy warmup)");
     CHECK_CL(cl->Finish(q), "Finish(saxpy warmup)");
 
-    double t0 = now_ms();
+    double t0 = bionic_now_ms();
     for (int r = 0; r < iters; r++) {
         CHECK_CL(cl->EnqueueNDRangeKernel(q, k_saxpy, 1, NULL, &n_elems, NULL, 0, NULL, NULL), "EnqueueNDRangeKernel(saxpy)");
     }
     CHECK_CL(cl->Finish(q), "Finish(saxpy)");
-    double saxpy_ms = now_ms() - t0;
+    double saxpy_ms = bionic_now_ms() - t0;
 
     CHECK_CL(cl->EnqueueReadBuffer(q, dc, 1, 0, bytes, hc, 0, NULL, NULL), "EnqueueReadBuffer(saxpy)");
     int verify_errors = 0;
@@ -479,30 +422,35 @@ static int cmd_bench(struct cl_api *cl, size_t n_elems, int iters) {
     CHECK_CL(cl->EnqueueNDRangeKernel(q, k_fma, 1, NULL, &fma_items, NULL, 0, NULL, NULL), "EnqueueNDRangeKernel(fma warmup)");
     CHECK_CL(cl->Finish(q), "Finish(fma warmup)");
 
-    double f0 = now_ms();
+    double f0 = bionic_now_ms();
     int fma_iters = 10;
     for (int r = 0; r < fma_iters; r++) {
         CHECK_CL(cl->EnqueueNDRangeKernel(q, k_fma, 1, NULL, &fma_items, NULL, 0, NULL, NULL), "EnqueueNDRangeKernel(fma)");
     }
     CHECK_CL(cl->Finish(q), "Finish(fma)");
-    double fma_ms = now_ms() - f0;
+    double fma_ms = bionic_now_ms() - f0;
     double total_flops = (double)fma_iters * (double)fma_items * 256.0 * 4.0 * 4.0 * 2.0;
     double gflops = fma_ms > 0.0 ? ((total_flops / 1e9) / (fma_ms / 1000.0)) : 0.0;
 
-    printf("{\n");
-    printf("  \"device_name\": "); print_json_escaped(dev_name); printf(",\n");
-    printf("  \"compute_units\": %u,\n", cus);
-    printf("  \"max_clock_mhz\": %u,\n", freq);
-    printf("  \"saxpy_elements\": %zu,\n", n_elems);
-    printf("  \"saxpy_iters\": %d,\n", iters);
-    printf("  \"saxpy_total_ms\": %.3f,\n", saxpy_ms);
-    printf("  \"saxpy_per_iter_ms\": %.3f,\n", iters > 0 ? (saxpy_ms / (double)iters) : 0.0);
-    printf("  \"saxpy_bandwidth_gbps\": %.2f,\n", saxpy_gbps);
-    printf("  \"saxpy_verify_errors\": %d,\n", verify_errors);
-    printf("  \"fp32_fma_ms\": %.3f,\n", fma_ms);
-    printf("  \"fp32_gflops\": %.2f\n", gflops);
-    printf("}\n");
-    fflush(stdout);
+    if (dprintf(proto_fd, "{\n  \"device_name\": ") < 0 ||
+        bionic_write_json_escaped(proto_fd, dev_name) != 0 ||
+        dprintf(proto_fd,
+                ",\n  \"compute_units\": %u,\n"
+                "  \"max_clock_mhz\": %u,\n"
+                "  \"saxpy_elements\": %zu,\n"
+                "  \"saxpy_iters\": %d,\n"
+                "  \"saxpy_total_ms\": %.3f,\n"
+                "  \"saxpy_per_iter_ms\": %.3f,\n"
+                "  \"saxpy_bandwidth_gbps\": %.2f,\n"
+                "  \"saxpy_verify_errors\": %d,\n"
+                "  \"fp32_fma_ms\": %.3f,\n"
+                "  \"fp32_gflops\": %.2f\n}\n",
+                cus, freq, n_elems, iters, saxpy_ms,
+                iters > 0 ? (saxpy_ms / (double)iters) : 0.0,
+                saxpy_gbps, verify_errors, fma_ms, gflops) < 0) {
+        rc = 1;
+        goto cleanup;
+    }
     rc = verify_errors == 0 ? 0 : 2;
 
 cleanup:
@@ -521,46 +469,9 @@ cleanup:
     return rc;
 }
 
-static char *read_whole_file(const char *path, size_t *size_out) {
-    int fd = open(path, 0 /* O_RDONLY */);
-    if (fd < 0) {
-        fprintf(stderr, "headless-gpu-worker: cannot open %s\n", path);
-        return NULL;
-    }
-    long len = lseek(fd, 0, 2 /* SEEK_END */);
-    if (len < 0 || len > 256L * 1024L * 1024L) {
-        close(fd);
-        fprintf(stderr, "headless-gpu-worker: invalid file size for %s\n", path);
-        return NULL;
-    }
-    if (lseek(fd, 0, 0 /* SEEK_SET */) < 0) {
-        close(fd);
-        return NULL;
-    }
-    char *buf = (char *)malloc((size_t)len + 1);
-    if (!buf) {
-        close(fd);
-        return NULL;
-    }
-    size_t got = 0;
-    while (got < (size_t)len) {
-        long r = read(fd, buf + got, (size_t)len - got);
-        if (r <= 0) {
-            close(fd);
-            free(buf);
-            fprintf(stderr, "headless-gpu-worker: short/failed read on %s\n", path);
-            return NULL;
-        }
-        got += (size_t)r;
-    }
-    close(fd);
-    buf[got] = '\0';
-    *size_out = got;
-    return buf;
-}
-
-static int cmd_run(struct cl_api *cl, const char *cl_path, const char *kernel_name,
-                   size_t global_size, const char *in_path, const char *out_path) {
+static int cmd_run(struct cl_api *cl, int proto_fd, const char *cl_path,
+                   const char *kernel_name, size_t global_size,
+                   const char *in_path, const char *out_path) {
     cl_platform_id plat = NULL;
     cl_device_id dev = NULL;
     if (get_gpu_device(cl, &plat, &dev) != 0) return 1;
@@ -568,8 +479,11 @@ static int cmd_run(struct cl_api *cl, const char *cl_path, const char *kernel_na
     int rc = 0;
     cl_int err = 0;
     size_t src_len = 0;
-    char *src = read_whole_file(cl_path, &src_len);
-    if (!src) return 1;
+    char *src = bionic_read_whole_file(cl_path, 256UL * 1024UL * 1024UL, &src_len);
+    if (!src) {
+        fprintf(stderr, "headless-gpu-worker: cannot read %s\n", cl_path);
+        return 1;
+    }
 
     size_t bytes = global_size * sizeof(float);
     float *in_buf = (float *)malloc(bytes);
@@ -589,7 +503,7 @@ static int cmd_run(struct cl_api *cl, const char *cl_path, const char *kernel_na
         for (size_t i = 0; i < global_size; i++) in_buf[i] = (float)i;
     } else {
         size_t in_len = 0;
-        char *raw = read_whole_file(in_path, &in_len);
+        char *raw = bionic_read_whole_file(in_path, 256UL * 1024UL * 1024UL, &in_len);
         if (!raw || in_len < bytes) {
             fprintf(stderr, "headless-gpu-worker: input file smaller than %zu bytes\n", bytes);
             free(raw);
@@ -629,29 +543,24 @@ static int cmd_run(struct cl_api *cl, const char *cl_path, const char *kernel_na
     CHECK_CL(cl->SetKernelArg(kern, 0, sizeof(cl_mem), &d_in), "SetKernelArg(0)");
     CHECK_CL(cl->SetKernelArg(kern, 1, sizeof(cl_mem), &d_out), "SetKernelArg(1)");
 
-    double t0 = now_ms();
+    double t0 = bionic_now_ms();
     CHECK_CL(cl->EnqueueNDRangeKernel(q, kern, 1, NULL, &global_size, NULL, 0, NULL, NULL), "EnqueueNDRangeKernel");
     CHECK_CL(cl->Finish(q), "Finish");
-    double elapsed_ms = now_ms() - t0;
+    double elapsed_ms = bionic_now_ms() - t0;
     CHECK_CL(cl->EnqueueReadBuffer(q, d_out, 1, 0, bytes, out_buf, 0, NULL, NULL), "EnqueueReadBuffer");
 
     if (strcmp(out_path, "-") != 0) {
-        int fd = open(out_path, 0x241 /* O_WRONLY|O_CREAT|O_TRUNC */, 0644);
+        int fd = open(out_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
         if (fd < 0) {
             fprintf(stderr, "headless-gpu-worker: cannot open output %s\n", out_path);
             rc = 1;
             goto cleanup;
         }
-        size_t sent = 0;
-        while (sent < bytes) {
-            long w = write(fd, ((const char *)out_buf) + sent, bytes - sent);
-            if (w <= 0) {
-                fprintf(stderr, "headless-gpu-worker: output write failed (%zu/%zu bytes)\n", sent, bytes);
-                close(fd);
-                rc = 1;
-                goto cleanup;
-            }
-            sent += (size_t)w;
+        if (bionic_write_exact(fd, out_buf, bytes) != 0) {
+            fprintf(stderr, "headless-gpu-worker: output write failed (%zu bytes)\n", bytes);
+            close(fd);
+            rc = 1;
+            goto cleanup;
         }
         if (close(fd) != 0) {
             fprintf(stderr, "headless-gpu-worker: close(%s) failed\n", out_path);
@@ -660,11 +569,12 @@ static int cmd_run(struct cl_api *cl, const char *cl_path, const char *kernel_na
         }
     }
 
-    printf("{\"status\": \"ok\", \"kernel\": ");
-    print_json_escaped(kernel_name);
-    printf(", \"global_size\": %zu, \"elapsed_ms\": %.3f, \"sample0\": %.6f}\n",
-           global_size, elapsed_ms, global_size > 0 ? out_buf[0] : 0.0f);
-    fflush(stdout);
+    if (dprintf(proto_fd, "{\"status\": \"ok\", \"kernel\": ") < 0 ||
+        bionic_write_json_escaped(proto_fd, kernel_name) != 0 ||
+        dprintf(proto_fd, ", \"global_size\": %zu, \"elapsed_ms\": %.3f, \"sample0\": %.6f}\n",
+                global_size, elapsed_ms, global_size > 0 ? out_buf[0] : 0.0f) < 0) {
+        rc = 1;
+    }
 
 cleanup:
     if (kern) cl->ReleaseKernel(kern);
@@ -681,57 +591,47 @@ cleanup:
 
 int main(int argc, char **argv, char **envp) {
     (void)envp;
+    (void)bionic_ignore_sigpipe();
+    int proto_fd = bionic_open_proto_fd("headless-gpu-worker");
+    if (proto_fd < 0) return 1;
+
     if (argc < 2) {
         fprintf(stderr, "usage: headless-gpu-worker <info|bench|run> ...\n");
+        close(proto_fd);
         return 2;
     }
     struct cl_api cl;
     memset(&cl, 0, sizeof(cl));
-    if (load_cl(&cl) != 0) return 1;
-
-    if (strcmp(argv[1], "info") == 0) {
-        return cmd_info(&cl);
+    if (load_cl(&cl) != 0) {
+        close(proto_fd);
+        return 1;
     }
-    if (strcmp(argv[1], "bench") == 0) {
+
+    int rc = 2;
+    if (strcmp(argv[1], "info") == 0) {
+        rc = cmd_info(&cl, proto_fd);
+    } else if (strcmp(argv[1], "bench") == 0) {
         long elems = 1048576;
         long iters = 20;
-        if (argc >= 3 && parse_bounded_long(argv[2], 1, (long)MAX_GPU_ELEMENTS, &elems) != 0) {
+        if (argc >= 3 && bionic_parse_bounded_long(argv[2], 1, (long)MAX_GPU_ELEMENTS, &elems) != 0) {
             fprintf(stderr, "headless-gpu-worker: elements must be 1..%lu\n", (unsigned long)MAX_GPU_ELEMENTS);
-            return 2;
-        }
-        if (argc >= 4 && parse_bounded_long(argv[3], 1, MAX_BENCH_ITERS, &iters) != 0) {
+        } else if (argc >= 4 && bionic_parse_bounded_long(argv[3], 1, MAX_BENCH_ITERS, &iters) != 0) {
             fprintf(stderr, "headless-gpu-worker: iters must be 1..%ld\n", MAX_BENCH_ITERS);
-            return 2;
+        } else {
+            rc = cmd_bench(&cl, proto_fd, (size_t)elems, (int)iters);
         }
-        return cmd_bench(&cl, (size_t)elems, (int)iters);
-    }
-    if (strcmp(argv[1], "run") == 0 && argc >= 7) {
+    } else if (strcmp(argv[1], "run") == 0 && argc >= 7) {
         long gsize = 0;
-        if (parse_bounded_long(argv[4], 1, (long)MAX_GPU_ELEMENTS, &gsize) != 0) {
+        if (bionic_parse_bounded_long(argv[4], 1, (long)MAX_GPU_ELEMENTS, &gsize) != 0) {
             fprintf(stderr, "headless-gpu-worker: global_size must be 1..%lu\n", (unsigned long)MAX_GPU_ELEMENTS);
-            return 2;
+        } else {
+            rc = cmd_run(&cl, proto_fd, argv[2], argv[3], (size_t)gsize, argv[5], argv[6]);
         }
-        return cmd_run(&cl, argv[2], argv[3], (size_t)gsize, argv[5], argv[6]);
+    } else {
+        fprintf(stderr, "headless-gpu-worker: unknown command '%s'\n", argv[1]);
     }
-    fprintf(stderr, "headless-gpu-worker: unknown command '%s'\n", argv[1]);
-    return 2;
+    close(proto_fd);
+    return rc;
 }
 
-struct {
-    void *preinit;
-    void *init;
-    void *fini;
-    void *reserved;
-} __bionic_structors = {0, 0, 0, 0};
-
-__asm__(
-    ".global _start\n"
-    "_start:\n"
-    "  mov x0, sp\n"
-    "  mov x1, #0\n"
-    "  adrp x2, main\n"
-    "  add x2, x2, :lo12:main\n"
-    "  adrp x3, __bionic_structors\n"
-    "  add x3, x3, :lo12:__bionic_structors\n"
-    "  b __libc_init\n"
-);
+BIONIC_DEFINE_CRT_START();

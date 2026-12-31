@@ -16,13 +16,10 @@ export function StepTitle({ title, children }: { title: string; children?: React
   );
 }
 
-export function Section({ title, children, aside }: { title: string; children: ReactNode; aside?: ReactNode }) {
+export function Section({ title, children }: { title: string; children: ReactNode }) {
   return (
     <section className="border-t border-line pt-6">
-      <div className="mb-4 flex items-baseline justify-between gap-4">
-        <h2 className="text-base font-semibold">{title}</h2>
-        {aside}
-      </div>
+      <h2 className="mb-4 text-base font-semibold">{title}</h2>
       {children}
     </section>
   );
@@ -206,10 +203,7 @@ export function FileInput({
   error?: ReactNode;
 }) {
   return (
-    <div className="min-w-0">
-      <label htmlFor={id} className="label">
-        {label}
-      </label>
+    <Field id={id} label={label} hint={hint} error={error}>
       {file ? (
         <div className="flex min-h-9 min-w-0 items-center gap-3 text-sm">
           <span id={id} className="min-w-0 truncate font-mono text-[13px]" title={file.name}>
@@ -229,7 +223,6 @@ export function FileInput({
           onChange={(e) => onFile(e.target.files?.[0] ?? null)}
         />
       )}
-      {error ? <p className="hint text-danger!">{error}</p> : hint ? <p className="hint">{hint}</p> : null}
-    </div>
+    </Field>
   );
 }

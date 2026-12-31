@@ -1,0 +1,42 @@
+name: Sign and publish APT & Pacman repositories to Cloudflare R2
+description: Install GPG/APT/zstd tools, sign APT and/or Pacman repositories with live carry-forward, run staged verification, and publish atomically to Cloudflare R2.
+inputs:
+  mode: { description: "'apt', 'pacman', or 'both'", required: true }
+  deb_stage_dir: { description: 'Staged .deb directory', required: false, default: '' }
+  pkg_stage_dir: { description: 'Staged .pkg.tar.* directory', required: false, default: '' }
+  btop_arch_recipe_file: { description: 'Optional RECIPE-SHA256.txt', required: false, default: '' }
+  reuse_live_apt_btop: { description: 'Reuse live APT btop when recipe matches', required: false, default: 'false' }
+  bootstrap_apt: { description: 'Initial APT R2 bootstrap', required: false, default: 'false' }
+  bootstrap_pacman: { description: 'Initial Pacman R2 bootstrap', required: false, default: 'false' }
+  renew_only: { description: 'Renew GPG signatures only', required: false, default: 'false' }
+  publish_root_index: { description: 'Publish bucket root index.html', required: false, default: 'false' }
+  apt_repo_url: { description: 'APT_REPO_URL override', required: false, default: '' }
+  pacman_repo_url: { description: 'PACMAN_REPO_URL override', required: false, default: '' }
+  r2_bucket: { description: 'R2_BUCKET override', required: false, default: '' }
+runs:
+  using: composite
+  steps:
+    - name: Install GPG, APT, and zstd verification tools
+      shell: bash
+      run: |
+        set -euo pipefail
+        sudo apt-get -o Acquire::Retries=3 update -qq
+        sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
+          ca-certificates curl dpkg-dev gnupg debian-archive-keyring python3 zstd
+
+    - name: Sign, verify, and publish package repository to Cloudflare R2
+      shell: bash
+      env:
+        PUBLISH_MODE: ${{ inputs.mode }}
+        DEB_STAGE_DIR: ${{ inputs.deb_stage_dir }}
+        PKG_STAGE_DIR: ${{ inputs.pkg_stage_dir }}
+        BTOP_ARCH_RECIPE_FILE: ${{ inputs.btop_arch_recipe_file }}
+        REUSE_LIVE_APT_BTOP: ${{ inputs.reuse_live_apt_btop }}
+        IS_BOOTSTRAP_APT: ${{ inputs.bootstrap_apt }}
+        IS_BOOTSTRAP_PACMAN: ${{ inputs.bootstrap_pacman }}
+        IS_RENEW_ONLY: ${{ inputs.renew_only }}
+        PUBLISH_ROOT_INDEX: ${{ inputs.publish_root_index }}
+        APT_REPO_URL_VAR: ${{ inputs.apt_repo_url }}
+        PACMAN_REPO_URL_VAR: ${{ inputs.pacman_repo_url }}
+        R2_BUCKET_VAR: ${{ inputs.r2_bucket }}
+      run: bash "${{ github.action_path }}/publish.sh"

@@ -3,15 +3,17 @@ import { cleanup, fireEvent, render, screen, within } from "@testing-library/rea
 import { afterEach, expect, it, vi } from "vitest";
 import App from "../src/App";
 import { CliExportDialog } from "../src/components/CliExport";
-import * as environment from "../src/components/Environment";
 import { createDefaultConfig } from "../src/config/schema";
-import { WebUsbFastbootClient } from "../src/fastboot/client";
-import * as preflight from "../src/fastboot/preflight";
 import { DEVICE_CATALOG, getDeviceProfile } from "../src/types/devices";
 import { createInitialImageSelection } from "../src/types/image-selection";
+import { installDialogPolyfill, makeReleaseSummary, mockAppFastbootEnv } from "./helpers/test-fixtures";
+
+let restoreDialog: (() => void) | null = null;
 
 afterEach(() => {
   cleanup();
+  restoreDialog?.();
+  restoreDialog = null;
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
 });
@@ -39,7 +41,7 @@ it("switches a WPA3 client to transition mode on xun and preserves WPA3 for hots
 });
 
 it("uses the live xun target only after preflight confirms it", () => {
-  HTMLDialogElement.prototype.showModal = function () { this.open = true; };
+  restoreDialog = installDialogPolyfill();
   const props = {
     open: true, onClose: vi.fn(), device: getDeviceProfile("xun")!, config: createDefaultConfig(),
     imageSelection: createInitialImageSelection(), frigateSupported: false,
@@ -70,47 +72,37 @@ it("selects Arch separately from verified Debian, resets KDE and requires consen
   const catalog = DEVICE_CATALOG.devices;
   DEVICE_CATALOG.devices = [...catalog, { ...device, supportedDistros: [...device.supportedDistros] }];
   const tag = "v1.0.0";
-  const release = {
-    tag, checksums: {}, devices: {
-      fixture: {
-        bootBundle: { name: "headless-phone-boot-fixture.tar.zst", size: 128 },
-        rootfsByDistro: {
-          debian: { name: "userdata-fixture.simg.zst", size: 256 },
-          arch: { name: "userdata-fixture-arch.simg.zst", size: 256 },
-        },
-      },
-      raven: {
-        bootBundle: { name: "headless-phone-boot-raven.tar.zst", size: 128 },
-        rootfsByDistro: {
-          debian: { name: "userdata-raven.simg.zst", size: 256 },
-          arch: null,
-        },
-      },
-    },
-  };
+  const release = makeReleaseSummary(tag, [{ codename: "fixture", includeArch: true }, "raven"], { withChecksums: true });
   vi.stubGlobal("fetch", async (url: string) => Response.json(
     url.startsWith("/api/archive-sha256/") ? { ref: tag, sha256: "a".repeat(64) } : { releases: [release] }
   ));
-  vi.spyOn(environment, "useBrowserEnvironment").mockReturnValue({
-    webUsbSupported: true, secureContext: true, opfsSupported: false, quotaBytes: null, usageBytes: 0, os: "linux",
+  mockAppFastbootEnv({
+    quotaBytes: null,
+    getPreflightInput: (dev, sessionId, selectedDistro, bootOnly) => ({
+      device: dev,
+      distro: selectedDistro,
+      bootOnly,
+      usbSessionId: sessionId,
+      product: "fixture",
+      isUserspace: false,
+      unlocked: true,
+      slotCount: 2,
+      currentSlot: "b",
+      versionBootloader: "fixture",
+      versionBaseband: "",
+      serialno: "",
+      slots: {
+        a: { slot: "a", successful: "yes", unbootable: "no", retryCount: "7" },
+        b: { slot: "b", successful: "yes", unbootable: "no", retryCount: "7" },
+      },
+      maxDownloadSize: 512 * 1024 * 1024,
+      partitionSizes: {
+        boot_a: 67108864, vendor_boot_a: 67108864, dtbo_a: 16777216, vbmeta_a: 65536,
+        boot_b: 67108864, vendor_boot_b: 67108864, dtbo_b: 16777216, vbmeta_b: 65536,
+        userdata: 64 * 1024 ** 3,
+      },
+    }),
   });
-  vi.spyOn(WebUsbFastbootClient.prototype, "requestAndConnect").mockResolvedValue({} as USBDevice);
-  vi.spyOn(WebUsbFastbootClient.prototype, "sessionId", "get").mockReturnValue(1);
-  vi.spyOn(WebUsbFastbootClient.prototype, "sessionState", "get").mockReturnValue("connected");
-  vi.spyOn(preflight, "runFastbootPreflight").mockImplementation(async (_, dev, selectedDistro, bootOnly) => preflight.evaluatePreflight({
-    device: dev, distro: selectedDistro, bootOnly, usbSessionId: 1, product: "fixture", isUserspace: false, unlocked: true, slotCount: 2,
-    currentSlot: "b", versionBootloader: "fixture", versionBaseband: "", serialno: "",
-    slots: {
-      a: { slot: "a", successful: "yes", unbootable: "no", retryCount: "7" },
-      b: { slot: "b", successful: "yes", unbootable: "no", retryCount: "7" },
-    },
-    maxDownloadSize: 512 * 1024 * 1024,
-    partitionSizes: {
-      boot_a: 67108864, vendor_boot_a: 67108864, dtbo_a: 16777216, vbmeta_a: 65536,
-      boot_b: 67108864, vendor_boot_b: 67108864, dtbo_b: 16777216, vbmeta_b: 65536,
-      userdata: 64 * 1024 ** 3,
-    },
-  }));
   try {
     render(<App />);
     const phone = screen.getByLabelText("Phone");
@@ -132,8 +124,7 @@ it("selects Arch separately from verified Debian, resets KDE and requires consen
     expect((screen.getByLabelText(/Sign in to Plasma automatically/) as HTMLInputElement).checked).toBe(false);
     expect(screen.getByText(/Plasma needs a local password/)).toBeTruthy();
     expect(await screen.findByText(/Source archive pinned/)).toBeTruthy();
-    HTMLDialogElement.prototype.showModal = function () { this.open = true; };
-    HTMLDialogElement.prototype.close = function () { this.open = false; };
+    restoreDialog = installDialogPolyfill();
     const writeText = vi.fn().mockResolvedValue(undefined);
     Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
     fireEvent.click(screen.getByRole("button", { name: /Export for CLI/ }));

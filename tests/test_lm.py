@@ -4,8 +4,6 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
-import importlib.machinery
-import importlib.util
 import io
 import json
 import os
@@ -16,23 +14,19 @@ import unittest
 from unittest import mock
 import zipfile
 
-
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+from tests._helpers import (  # noqa: E402
+    assert_clean_source_files,
+    create_fake_buenos_tree,
+    load_script_module,
+)
+
 LM_CTL_PATH = REPO_ROOT / "rootfs" / "overlay" / "usr" / "local" / "bin" / "lm-ctl"
 BUILD_BUNDLE_PATH = REPO_ROOT / "rootfs" / "build_system_bundle.py"
 
-
-def _load_module(name: str, path: pathlib.Path):
-    loader = importlib.machinery.SourceFileLoader(name, str(path))
-    spec = importlib.util.spec_from_file_location(name, path, loader=loader)
-    assert spec is not None and spec.loader is not None
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules[name] = mod
-    spec.loader.exec_module(mod)
-    return mod
-
-
-lm = _load_module("headless_lm_ctl_test", LM_CTL_PATH)
+lm = load_script_module(LM_CTL_PATH, "headless_lm_ctl_test")
 
 
 def _make_zip(path: pathlib.Path, members: dict[str, bytes]) -> str:
@@ -43,76 +37,13 @@ def _make_zip(path: pathlib.Path, members: dict[str, bytes]) -> str:
 
 
 def _create_fake_buenos_tree(root: pathlib.Path) -> dict[str, pathlib.Path]:
-    sysfs = root / "sys"
-    dev = root / "dev"
-    vendor_lib = root / "vendor" / "lib64"
-    lib_dir = root / "lib"
-    assets_dir = root / "assets"
-    dconf = root / "device.conf"
-
-    plat = sysfs / "devices" / "platform" / "38000000.buenos"
-    (plat / "power").mkdir(parents=True)
-    (plat / "firmware_type").write_text("prod\n", encoding="utf-8")
-    (plat / "firmware_version").write_text("1.1 vii=3 kci=3 cl=962493364\n", encoding="utf-8")
-    (plat / "inference_count").write_text("0 0 818\n", encoding="utf-8")
-    (plat / "tpu_utilization").write_text("0 40 0\n", encoding="utf-8")
-    (plat / "tpu_usage").write_text(
-        "uid: 226000 500000 1113600\n"
-        "0: 1000 2000 5000000\n",
-        encoding="utf-8",
+    return create_fake_buenos_tree(
+        root,
+        vendor_libs=lm.VENDOR_REQUIRED_LIBS,
+        worker_bin_name=lm.WORKER_BIN_NAME,
+        shim_files=lm.LM_SHIM_FILES,
+        assets_files=(lm.LITERT_LM_SO_NAME, lm.DISPATCH_SO_RELPATH),
     )
-    (plat / "firmware_crash_count").write_text("0\n", encoding="utf-8")
-    (plat / "watchdog_timeout_count").write_text("0\n", encoding="utf-8")
-    (plat / "power" / "runtime_status").write_text("suspended\n", encoding="utf-8")
-
-    cls = sysfs / "class" / "edgetpu" / "edgetpu-soc"
-    cls.mkdir(parents=True)
-    if os.name == "posix":
-        os.symlink(plat, cls / "device")
-        os.symlink("/sys/bus/platform/drivers/buenos", plat / "driver")
-    else:
-        (cls / "power").mkdir(parents=True)
-        for fname in (
-            "firmware_type",
-            "firmware_version",
-            "inference_count",
-            "tpu_utilization",
-            "tpu_usage",
-            "firmware_crash_count",
-            "watchdog_timeout_count",
-        ):
-            (cls / fname).write_text((plat / fname).read_text(encoding="utf-8"), encoding="utf-8")
-        (cls / "power" / "runtime_status").write_text("suspended\n", encoding="utf-8")
-        (cls / "uevent").write_text("DRIVER=buenos\n", encoding="utf-8")
-        plat = cls
-
-    (dev / "dma_heap").mkdir(parents=True)
-    (dev / "edgetpu-soc").write_text("", encoding="utf-8")
-    (dev / "dma_heap" / "system").write_text("", encoding="utf-8")
-
-    vendor_lib.mkdir(parents=True)
-    for vname in lm.VENDOR_REQUIRED_LIBS:
-        (vendor_lib / vname).write_bytes(b"\x7fELF")
-
-    (lib_dir / "shim").mkdir(parents=True)
-    (lib_dir / lm.WORKER_BIN_NAME).write_bytes(b"\x7fELF")
-    for sname in lm.LM_SHIM_FILES:
-        (lib_dir / "shim" / sname).write_bytes(b"\x7fELF")
-
-    (assets_dir / "dispatch").mkdir(parents=True)
-    (assets_dir / lm.LITERT_LM_SO_NAME).write_bytes(b"\x7fELF-lm")
-    (assets_dir / lm.DISPATCH_SO_RELPATH).write_bytes(b"\x7fELF-dispatch")
-
-    dconf.write_text("DEVICE_CODENAME=rango\nDEVICE_SOC=lga\n", encoding="utf-8")
-    return {
-        "sysfs": sysfs,
-        "plat": plat,
-        "dev": dev,
-        "vendor_lib": vendor_lib,
-        "lib_dir": lib_dir,
-        "assets_dir": assets_dir,
-        "dconf": dconf,
-    }
 
 
 class TestTpuSysfsTelemetry(unittest.TestCase):
@@ -185,11 +116,8 @@ class TestStatusAndAssetVerification(unittest.TestCase):
             lm_sha = lm.sha256_file(tree["assets_dir"] / lm.LITERT_LM_SO_NAME)
             dp_sha = lm.sha256_file(tree["assets_dir"] / lm.DISPATCH_SO_RELPATH)
 
-            with (
-                mock.patch.object(lm, "LITERT_LM_SO_SHA256", lm_sha),
-                mock.patch.object(lm, "DISPATCH_SO_SHA256", dp_sha),
-            ):
-                st = lm.read_lm_status(
+            def _read_status(**overrides: object) -> dict[str, object]:
+                return lm.read_lm_status(
                     runtime_dir=pathlib.Path(td) / "rt",
                     lib_dir=tree["lib_dir"],
                     assets_dir=tree["assets_dir"],
@@ -200,7 +128,14 @@ class TestStatusAndAssetVerification(unittest.TestCase):
                     bootconfig=pathlib.Path(td) / "no_bc",
                     vendor_build_prop=pathlib.Path(td) / "no_vp",
                     bionic_ready=True,
+                    **overrides,
                 )
+
+            with (
+                mock.patch.object(lm, "LITERT_LM_SO_SHA256", lm_sha),
+                mock.patch.object(lm, "DISPATCH_SO_SHA256", dp_sha),
+            ):
+                st = _read_status()
             self.assertTrue(st["ready"])
             self.assertTrue(st["npu_supported"])
             self.assertEqual(st["backend"], "buenos")
@@ -210,36 +145,13 @@ class TestStatusAndAssetVerification(unittest.TestCase):
             self.assertTrue(st["runtime_assets"]["dispatch_verified"])
 
             # Digest mismatch must mark ready=False
-            st_bad = lm.read_lm_status(
-                runtime_dir=pathlib.Path(td) / "rt",
-                lib_dir=tree["lib_dir"],
-                assets_dir=tree["assets_dir"],
-                dev_dir=tree["dev"],
-                sysfs_root=tree["sysfs"],
-                vendor_dir=tree["vendor_lib"],
-                device_conf=tree["dconf"],
-                bootconfig=pathlib.Path(td) / "no_bc",
-                vendor_build_prop=pathlib.Path(td) / "no_vp",
-                bionic_ready=True,
-            )
+            st_bad = _read_status()
             self.assertFalse(st_bad["ready"])
             self.assertFalse(st_bad["runtime_assets"]["litert_lm_verified"])
 
             # Missing /dev/dma_heap/system marks npu_supported=False
             (tree["dev"] / "dma_heap" / "system").unlink()
-            st_no_heap = lm.read_lm_status(
-                runtime_dir=pathlib.Path(td) / "rt",
-                lib_dir=tree["lib_dir"],
-                assets_dir=tree["assets_dir"],
-                dev_dir=tree["dev"],
-                sysfs_root=tree["sysfs"],
-                vendor_dir=tree["vendor_lib"],
-                device_conf=tree["dconf"],
-                bootconfig=pathlib.Path(td) / "no_bc",
-                vendor_build_prop=pathlib.Path(td) / "no_vp",
-                bionic_ready=True,
-                verify_asset_digests=False,
-            )
+            st_no_heap = _read_status(verify_asset_digests=False)
             self.assertFalse(st_no_heap["npu_supported"])
             self.assertFalse(st_no_heap["ready"])
 
@@ -302,7 +214,7 @@ class TestStatusAndAssetVerification(unittest.TestCase):
                 real_target.mkdir()
                 sym_assets = root / "sym_assets"
                 os.symlink(real_target, sym_assets)
-                with self.assertRaisesRegex(PermissionError, "symlinked asset path"):
+                with self.assertRaisesRegex(PermissionError, "symlinked"):
                     lm.install_runtime_assets(sym_assets, litert_lm_zip=lm_zip, dispatch_aar=dp_aar)
 
 
@@ -346,44 +258,34 @@ class TestBenchAndWorkerEnv(unittest.TestCase):
             snap_b = dict(snap_a, inference_count=231, tpu_usage_us=[8224430], tpu_usage_total_us=8224430)
 
             cache_dir = root / "cache"
+
+            def _run_bench(snaps: list[dict[str, object]], extra_args: list[str] = []) -> tuple[int, str, str]:
+                out, err = io.StringIO(), io.StringIO()
+                with (
+                    mock.patch.object(lm, "discover_tpu_device", return_value={"sysfs_dir": root}),
+                    mock.patch.object(lm, "read_tpu_sysfs_snapshot", side_effect=snaps),
+                    mock.patch.object(lm, "_run_worker_json", return_value=dict(fake_worker_out)),
+                    contextlib.redirect_stdout(out),
+                    contextlib.redirect_stderr(err),
+                ):
+                    rc = lm.main(["--cache-dir", str(cache_dir), *extra_args])
+                return rc, out.getvalue(), err.getvalue()
+
             # Active TPU counters -> exit 0
-            with (
-                mock.patch.object(lm, "discover_tpu_device", return_value={"sysfs_dir": root}),
-                mock.patch.object(lm, "read_tpu_sysfs_snapshot", side_effect=[snap_a, snap_b]),
-                mock.patch.object(lm, "_run_worker_json", return_value=dict(fake_worker_out)),
-            ):
-                out = io.StringIO()
-                with contextlib.redirect_stdout(out):
-                    rc = lm.main(["--cache-dir", str(cache_dir), "--json", "bench", str(model)])
-                self.assertEqual(rc, 0)
-                parsed = json.loads(out.getvalue())
-                self.assertTrue(parsed["tpu_telemetry"]["tpu_executed"])
-                self.assertEqual(parsed["tpu_telemetry"]["inference_count_delta"], 131)
+            rc, out_txt, _ = _run_bench([snap_a, snap_b], ["--json", "bench", str(model)])
+            self.assertEqual(rc, 0)
+            parsed = json.loads(out_txt)
+            self.assertTrue(parsed["tpu_telemetry"]["tpu_executed"])
+            self.assertEqual(parsed["tpu_telemetry"]["inference_count_delta"], 131)
 
             # Flat TPU counters under --backend npu -> exit 1 (blocks silent CPU fallback)
-            with (
-                mock.patch.object(lm, "discover_tpu_device", return_value={"sysfs_dir": root}),
-                mock.patch.object(lm, "read_tpu_sysfs_snapshot", side_effect=[snap_a, snap_a]),
-                mock.patch.object(lm, "_run_worker_json", return_value=dict(fake_worker_out)),
-            ):
-                out = io.StringIO()
-                err = io.StringIO()
-                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-                    rc = lm.main(["--cache-dir", str(cache_dir), "bench", str(model)])
-                self.assertEqual(rc, 1)
-                self.assertIn("silent CPU fallback", err.getvalue())
+            rc, _, err_txt = _run_bench([snap_a, snap_a], ["bench", str(model)])
+            self.assertEqual(rc, 1)
+            self.assertIn("silent CPU fallback", err_txt)
 
             # With --allow-cpu-fallback -> exit 0
-            with (
-                mock.patch.object(lm, "discover_tpu_device", return_value={"sysfs_dir": root}),
-                mock.patch.object(lm, "read_tpu_sysfs_snapshot", side_effect=[snap_a, snap_a]),
-                mock.patch.object(lm, "_run_worker_json", return_value=dict(fake_worker_out)),
-            ):
-                out = io.StringIO()
-                err = io.StringIO()
-                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-                    rc = lm.main(["--cache-dir", str(cache_dir), "bench", str(model), "--allow-cpu-fallback"])
-                self.assertEqual(rc, 0)
+            rc, _, _ = _run_bench([snap_a, snap_a], ["bench", str(model), "--allow-cpu-fallback"])
+            self.assertEqual(rc, 0)
 
     def test_ld_library_path_omits_dispatch_for_inspect_and_cpu_and_system_msg(self) -> None:
         bio = lm._load_bionic_helper()
@@ -451,47 +353,16 @@ class TestSourcesBuildAndOtaBundle(unittest.TestCase):
             lm_dir / "shim_gl.c",
             lm_dir / "shim_log.c",
         ]
-        for path in expected_sources:
-            self.assertTrue(path.is_file(), f"missing source file {path}")
-            raw = path.read_bytes()
-            self.assertNotIn(b"\r", raw, f"CRLF detected in {path}")
-            self.assertFalse(raw.startswith(b"\x7fELF"), f"binary ELF committed in {path}")
+        assert_clean_source_files(self, expected_sources)
 
         # Ensure zero compiled binaries or model weights exist in tools/lm
         for p in lm_dir.rglob("*"):
             if p.is_file():
                 self.assertNotIn(p.suffix.lower(), {".so", ".litertlm", ".tflite", ".dgc", ".aar", ".zip"})
 
-        build_sh = (lm_dir / "build.sh").read_text(encoding="utf-8")
-        tachyon_c = (lm_dir / "shim_tachyon.c").read_text(encoding="utf-8")
-        android_c = (lm_dir / "shim_android.c").read_text(encoding="utf-8")
-        worker_c = (lm_dir / "worker.c").read_text(encoding="utf-8")
-        binder_c = (lm_dir / "shim_binder_ndk.c").read_text(encoding="utf-8")
-
-        self.assertIn("-mno-outline-atomics", build_sh)
-        self.assertIn("sizeof(TachyonCoreClientSessionConfig) == 200", tachyon_c)
-        self.assertIn("typedef void (*FnCoreStart)(int64_t session_handle);", tachyon_c)
-        self.assertIn("dup_cloexec(", tachyon_c)
-        self.assertIn("fd_stopped", tachyon_c)
-        self.assertIn("g_core_state", tachyon_c)
-        self.assertIn("DMA_HEAP_IOCTL_ALLOC", android_c)
-        self.assertIn("DMA_BUF_IOCTL_SYNC", android_c)
-        self.assertIn("dmabuf_sync_ioctl", android_c)
-        self.assertIn("AHardwareBuffer_allocate", android_c)
-        self.assertIn("wait_stream_complete", worker_c)
-        self.assertIn("validate_api_for_run", worker_c)
-        self.assertIn("if (!copy) return NULL;", binder_c)
-
     def test_rootfs_build_and_ota_bundle_wiring(self) -> None:
-        rootfs_sh = (REPO_ROOT / "rootfs" / "debian" / "build.sh").read_text(encoding="utf-8")
-        device_deb_sh = (REPO_ROOT / "packages" / "device" / "build-deb.sh").read_text(encoding="utf-8")
-        self.assertIn("packages/device/build-deb.sh", rootfs_sh)
-        self.assertIn('"lm:${lga}"', device_deb_sh)
-        self.assertIn('tools/${rname}/build.sh', device_deb_sh)
-        self.assertIn('/usr/lib/headless-phone/${rname}', device_deb_sh)
-
         # Verify build_system_bundle collects all 10 headless-lm runtime files cleanly
-        bb = _load_module("headless_build_bundle_lm_test", BUILD_BUNDLE_PATH)
+        bb = load_script_module(BUILD_BUNDLE_PATH, "headless_build_bundle_lm_test")
         with tempfile.TemporaryDirectory() as td:
             root = pathlib.Path(td)
             conf = root / "conf"

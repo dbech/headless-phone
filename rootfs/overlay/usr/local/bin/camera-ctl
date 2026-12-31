@@ -30,8 +30,6 @@ from __future__ import annotations
 import argparse
 import contextlib
 from decimal import Decimal, InvalidOperation
-import importlib.machinery
-import importlib.util
 import json
 import math
 import os
@@ -39,13 +37,9 @@ import pathlib
 import re
 import shlex
 import shutil
-import stat
-import struct
 import subprocess
 import sys
 import tempfile
-import time
-import zipfile
 from typing import Any, Iterator, Sequence
 
 try:
@@ -53,15 +47,22 @@ try:
 except ImportError:  # Non-POSIX hosts running unit tests
     fcntl = None  # type: ignore[assignment]
 
-def _default_lib_dir() -> pathlib.Path:
-    fhs = pathlib.Path("/usr/lib/headless-phone/camera")
-    legacy = pathlib.Path("/usr/local/lib/headless-camera")
-    return fhs if fhs.is_dir() or not legacy.is_dir() else legacy
+for _lib_dir in (
+    pathlib.Path(__file__).resolve().parent.parent / "lib" / "headless-phone",
+    pathlib.Path(__file__).resolve().parent.parent / "lib",
+    pathlib.Path("/usr/lib/headless-phone"),
+    pathlib.Path("/usr/local/lib"),
+):
+    if (_lib_dir / "headless_sysfs.py").is_file():
+        if str(_lib_dir) not in sys.path:
+            sys.path.insert(0, str(_lib_dir))
+        break
 
+import headless_sysfs
 
 DEFAULT_RUNTIME_DIR = pathlib.Path("/run/headless-camera")
 DEFAULT_ISP_LOCK_PATH = pathlib.Path("/run/headless-camera-isp.lock")
-DEFAULT_LIB_DIR = _default_lib_dir()
+DEFAULT_LIB_DIR = headless_sysfs.resolve_lib_dir("camera")
 DEFAULT_VENDOR_APEX = pathlib.Path("/vendor/apex/com.google.pixel.camera.hal.apex")
 DEFAULT_MAPPER_PIXEL = pathlib.Path("/vendor/lib64/hw/mapper.pixel.so")
 DEFAULT_DEVICE_CONF = pathlib.Path("/etc/headless-phone/device.conf")
@@ -164,62 +165,39 @@ STAGE_MARKER_FILE = ".headless-camera-stage"
 STAGE_MARKER_CONTENT = "headless-camera-stage-v1\n"
 GEN_MARKER_FILE = ".headless-camera-gen"
 GEN_MARKER_CONTENT = "headless-camera-gen-v1\n"
-STAGE_DM_NAME_FILE = ".dm-name"
 DM_NAME_PREFIX = "headless-cam-sys-"
 
-_GEN_DIR_RE = re.compile(r"^\.runtime\.[0-9]+\.[0-9]+$")
-_GEN_LINK_RE = re.compile(r"^\.runtime-link\.[0-9]+\.[0-9]+$")
-_LOOP_DEV_RE = re.compile(r"^/dev/loop([0-9]+)$")
-_PROC_MOUNT_OCTAL_RE = re.compile(r"\\([0-7]{3})")
-_BOOTCONFIG_LINE_RE = re.compile(r'^\s*([A-Za-z0-9_.-]+)\s*=\s*"([^"]*)"\s*$')
-
 
 # ---------------------------------------------------------------------------
-# Import verified LP metadata parser from mount-vendor
+# Shared bionic runtime & locking delegation (headless_bionic / headless_sysfs)
 # ---------------------------------------------------------------------------
 
 
-def _load_vendor_lp_module() -> Any:
-    candidates = [
-        pathlib.Path(__file__).resolve().parent.parent / "sbin" / "mount-vendor",
-        pathlib.Path(__file__).resolve().parent / "mount-vendor",
-        pathlib.Path("/usr/sbin/mount-vendor"),
-        pathlib.Path("/usr/bin/mount-vendor"),
-        pathlib.Path("/usr/local/sbin/mount-vendor"),
-    ]
-    for path in candidates:
-        if path.is_file():
-            loader = importlib.machinery.SourceFileLoader("headless_mount_vendor", str(path))
-            spec = importlib.util.spec_from_file_location("headless_mount_vendor", path, loader=loader)
-            if spec and spec.loader:
-                mod = importlib.util.module_from_spec(spec)
-                spec.loader.exec_module(mod)
-                return mod
-    raise RuntimeError("unable to locate mount-vendor for LP super metadata parsing")
+def _load_bionic_helper() -> Any:
+    import headless_bionic
+
+    return headless_bionic
 
 
-_BIONIC_HELPER_MOD: Any | None = None
-
-
-def _load_bionic_helper() -> Any | None:
-    global _BIONIC_HELPER_MOD
-    if _BIONIC_HELPER_MOD is not None:
-        return _BIONIC_HELPER_MOD
-    candidates = [
-        pathlib.Path(__file__).resolve().parent.parent / "lib" / "headless-phone" / "headless_bionic.py",
-        pathlib.Path(__file__).resolve().parent.parent / "lib" / "headless_bionic.py",
-        pathlib.Path("/usr/lib/headless-phone/headless_bionic.py"),
-        pathlib.Path("/usr/local/lib/headless_bionic.py"),
-    ]
-    for path in candidates:
-        if path.is_file():
-            spec = importlib.util.spec_from_file_location("_camera_headless_bionic", path)
-            if spec and spec.loader:
-                mod = importlib.util.module_from_spec(spec)
-                spec.loader.exec_module(mod)
-                _BIONIC_HELPER_MOD = mod
-                return mod
-    return None
+def _camera_profile(bio: Any) -> Any:
+    return bio.RuntimeProfile(
+        name="camera-ctl",
+        runtime_marker_file=RUNTIME_MARKER_FILE,
+        runtime_marker_content=RUNTIME_MARKER_CONTENT,
+        gen_marker_file=GEN_MARKER_FILE,
+        gen_marker_content=GEN_MARKER_CONTENT,
+        stage_marker_file=STAGE_MARKER_FILE,
+        stage_marker_content=STAGE_MARKER_CONTENT,
+        dm_name_prefix=DM_NAME_PREFIX,
+        link_name="runtime",
+        gen_dir_prefix=".runtime.",
+        gen_link_prefix=".runtime-link.",
+        bionic_subdir="bionic",
+        system_lib64_files=SYSTEM_LIB64_FILES,
+        optional_system_lib64_files=OPTIONAL_SYSTEM_LIB64_FILES,
+        preserve_syslib_subdirs=True,
+        allowed_extra_entries=frozenset({"apex", HW_LOCK_FILE}),
+    )
 
 
 def _warn_android_compat_sysctls() -> list[str]:
@@ -234,47 +212,7 @@ def _warn_android_compat_sysctls() -> list[str]:
 
 
 def _require_root(action: str) -> None:
-    if hasattr(os, "geteuid") and os.geteuid() != 0:
-        raise PermissionError(
-            f"'{action}' requires root privileges (for unshare -m / mount / /dev/lwis-*); "
-            f"re-run with sudo"
-        )
-
-
-def _trusted_uid_for_current_process() -> int:
-    return int(os.geteuid()) if hasattr(os, "geteuid") else 0
-
-
-def _check_trusted_stat(
-    st: os.stat_result,
-    path: pathlib.Path,
-    *,
-    expected_uid: int,
-    allow_sticky_dir: bool = False,
-) -> None:
-    if os.name != "posix":
-        return
-    if st.st_uid != expected_uid:
-        raise PermissionError(
-            f"untrusted owner uid={st.st_uid} on {path} (expected uid={expected_uid})"
-        )
-    if (st.st_mode & 0o022) != 0:
-        if allow_sticky_dir and stat.S_ISDIR(st.st_mode) and bool(st.st_mode & stat.S_ISVTX):
-            return
-        raise PermissionError(
-            f"untrusted group/world-writable permissions {stat.S_IMODE(st.st_mode):#o} on {path}"
-        )
-
-
-def _resolve_strict_absolute_path(path: pathlib.Path) -> pathlib.Path:
-    """Resolve `path` to an absolute path while rejecting any '..' parent traversal."""
-    raw = str(path)
-    parts = pathlib.PurePath(raw).parts
-    if ".." in parts:
-        raise PermissionError(f"refusing parent traversal ('..') in trusted path {path}")
-    if path.is_absolute():
-        return pathlib.Path(os.path.normpath(raw))
-    return pathlib.Path(os.path.normpath(os.path.join(os.getcwd(), raw)))
+    _load_bionic_helper().require_root(action)
 
 
 def verify_trusted_path(
@@ -285,83 +223,23 @@ def verify_trusted_path(
     expected_uid: int | None = None,
     strict_ancestors: bool | None = None,
 ) -> pathlib.Path:
-    """Verify a path (and its ancestors when running as root) is owned and not group/world-writable."""
-    abs_path = _resolve_strict_absolute_path(path)
-    if os.name != "posix":
-        return abs_path
-    uid = _trusted_uid_for_current_process() if expected_uid is None else expected_uid
-    check_anc = (uid == 0) if strict_ancestors is None else strict_ancestors
-
-    if check_anc:
-        # Walk every ancestor from / down to abs_path.parent; reject symlinks & untrusted dirs.
-        # Sticky owned ancestors (e.g. /tmp or pre-fix 01777 /run) prevent non-owners from
-        # renaming or unlinking owned child entries; the leaf itself is never allowed to be
-        # group/world-writable.
-        ancestors = list(reversed(abs_path.parents))
-        for anc in ancestors:
-            st = os.lstat(anc)
-            if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
-                raise PermissionError(f"untrusted non-directory or symlink ancestor {anc} for {abs_path}")
-            _check_trusted_stat(st, anc, expected_uid=uid, allow_sticky_dir=True)
-
-    try:
-        st_leaf = os.lstat(abs_path)
-    except FileNotFoundError:
-        if allow_missing_leaf:
-            return abs_path
-        raise
-    if stat.S_ISLNK(st_leaf.st_mode):
-        raise PermissionError(f"refusing symlinked trusted path {abs_path}")
-    if expect_dir and not stat.S_ISDIR(st_leaf.st_mode):
-        raise RuntimeError(f"expected directory at {abs_path}")
-    if not expect_dir and not stat.S_ISREG(st_leaf.st_mode):
-        raise RuntimeError(f"expected regular file at {abs_path}")
-    _check_trusted_stat(st_leaf, abs_path, expected_uid=uid)
-    return abs_path
+    return _load_bionic_helper().verify_trusted_path(
+        path,
+        expect_dir=expect_dir,
+        allow_missing_leaf=allow_missing_leaf,
+        expected_uid=expected_uid,
+        strict_ancestors=strict_ancestors,
+    )
 
 
 @contextlib.contextmanager
-def _runtime_lock(runtime_dir: pathlib.Path) -> Iterator[None]:
-    """Serialize setup/teardown mutations under a trusted, non-symlink exclusive flock."""
-    verify_trusted_path(runtime_dir, expect_dir=True, allow_missing_leaf=True)
-    if not runtime_dir.exists():
-        runtime_dir.mkdir(mode=0o755, parents=False, exist_ok=True)
-    verify_trusted_path(runtime_dir, expect_dir=True, allow_missing_leaf=False)
-
-    lock_path = runtime_dir / ".lock"
-    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
-    fd = os.open(str(lock_path), flags, 0o600)
-    try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
-            raise RuntimeError(f"refusing non-regular lock file {lock_path}")
-        _check_trusted_stat(st, lock_path, expected_uid=_trusted_uid_for_current_process())
-        if fcntl is not None:
-            fcntl.flock(fd, fcntl.LOCK_EX)
+def _runtime_lock(runtime_dir: pathlib.Path, *, exclusive: bool = True, create: bool = True) -> Iterator[None]:
+    bio = _load_bionic_helper()
+    with bio._runtime_lock(runtime_dir, exclusive=exclusive, create=create, profile=_camera_profile(bio)):
         yield
-    finally:
-        if fcntl is not None:
-            try:
-                fcntl.flock(fd, fcntl.LOCK_UN)
-            except OSError:
-                pass
-        try:
-            os.close(fd)
-        except OSError:
-            pass
 
 
-def _release_lock_fds(fds: tuple[int, ...] | list[int]) -> None:
-    for fd in reversed(fds):
-        if fcntl is not None:
-            try:
-                fcntl.flock(fd, fcntl.LOCK_UN)
-            except OSError:
-                pass
-        try:
-            os.close(fd)
-        except OSError:
-            pass
+_release_lock_fds = headless_sysfs.release_file_locks
 
 
 def _acquire_file_lock_nb(
@@ -371,31 +249,20 @@ def _acquire_file_lock_nb(
     inheritable: bool = False,
 ) -> int:
     """Open and acquire a non-blocking exclusive flock on a trusted lock file."""
-    lock_path = verify_trusted_path(lock_path, expect_dir=False, allow_missing_leaf=True)
-    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
-    fd = os.open(str(lock_path), flags, 0o600)
-    try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
-            raise RuntimeError(f"refusing non-regular lock file {lock_path}")
-        _check_trusted_stat(st, lock_path, expected_uid=_trusted_uid_for_current_process())
-        if fcntl is not None:
-            try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError as exc:
-                raise RuntimeError(
-                    f"{label} is busy ({lock_path} is held by another camera-ctl process); "
-                    f"stop the active camera process or use 'stream-multi' inside a single process"
-                ) from exc
-        if inheritable:
-            os.set_inheritable(fd, True)
-        return fd
-    except BaseException:
-        try:
-            os.close(fd)
-        except OSError:
-            pass
-        raise
+    bio = _load_bionic_helper()
+    expected_uid = bio._trusted_uid()
+    return headless_sysfs.acquire_file_lock(
+        lock_path,
+        blocking=False,
+        inheritable=inheritable,
+        mode=0o600,
+        busy_msg=(
+            f"{label} is busy ({lock_path} is held by another camera-ctl process); "
+            f"stop the active camera process or use 'stream-multi' inside a single process"
+        ),
+        verify_trusted=verify_trusted_path,
+        check_stat=lambda st, p: bio._check_stat_trusted(st, p, expected_uid=expected_uid),
+    )
 
 
 def _acquire_camera_locks(
@@ -404,14 +271,10 @@ def _acquire_camera_locks(
     isp_lock_path: pathlib.Path | None = None,
     inheritable: bool = False,
 ) -> tuple[int, int]:
-    """Acquire both host-wide ISP lock and per-runtime usage lock (non-blocking).
-
-    Held from before `_verify_runtime_and_assets()` through worker exit so:
-      1. Two processes using different `--runtime-dir`s never contend on `/dev/lwis-*`.
-      2. `teardown_runtime()` never races a first capture during verification or startup.
-    """
+    """Acquire both host-wide ISP lock and per-runtime usage lock (non-blocking)."""
+    bio = _load_bionic_helper()
     runtime_dir = verify_trusted_path(runtime_dir, expect_dir=True, allow_missing_leaf=False)
-    if not _is_valid_marker(runtime_dir / RUNTIME_MARKER_FILE, RUNTIME_MARKER_CONTENT):
+    if not bio._is_valid_marker(runtime_dir / RUNTIME_MARKER_FILE, RUNTIME_MARKER_CONTENT):
         raise RuntimeError(
             f"unverified camera runtime directory {runtime_dir}; run 'sudo camera-ctl setup' first"
         )
@@ -505,59 +368,9 @@ def parse_stream_fd_spec(raw: str) -> tuple[str, int]:
 # Device property parsing (/proc/bootconfig + /vendor/build.prop)
 # ---------------------------------------------------------------------------
 
-
-def parse_bootconfig(path: pathlib.Path = DEFAULT_BOOTCONFIG) -> dict[str, str]:
-    """Parse key = "value" pairs from /proc/bootconfig."""
-    props: dict[str, str] = {}
-    try:
-        text = path.read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return props
-    for line in text.splitlines():
-        m = _BOOTCONFIG_LINE_RE.match(line)
-        if m:
-            props[m.group(1)] = m.group(2)
-    return props
-
-
-def parse_build_prop(path: pathlib.Path = DEFAULT_VENDOR_BUILD_PROP) -> dict[str, str]:
-    """Parse key=value pairs from Android /vendor/build.prop."""
-    props: dict[str, str] = {}
-    try:
-        text = path.read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return props
-    for raw in text.splitlines():
-        line = raw.strip()
-        if not line or line.startswith("#") or "=" not in line:
-            continue
-        k, v = line.split("=", 1)
-        props[k.strip()] = v.strip()
-    return props
-
-
-def parse_device_conf(path: pathlib.Path = DEFAULT_DEVICE_CONF) -> dict[str, str]:
-    """Parse KEY=VALUE pairs from /etc/headless-phone/device.conf."""
-    info: dict[str, str] = {}
-    try:
-        text = path.read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        text = ""
-    if text:
-        for raw in text.splitlines():
-            line = raw.strip()
-            if not line or line.startswith("#") or "=" not in line:
-                continue
-            k, v = line.split("=", 1)
-            info[k.strip()] = v.strip().strip('"').strip("'")
-    if "DEVICE_CODENAME" not in info and "DEVICE" not in info:
-        try:
-            dev_name = (path.parent / "device").read_text(encoding="utf-8", errors="replace").strip()
-        except OSError:
-            dev_name = ""
-        if dev_name:
-            info["DEVICE_CODENAME"] = dev_name
-    return info
+parse_bootconfig = headless_sysfs.parse_bootconfig
+parse_build_prop = headless_sysfs.parse_build_prop
+parse_device_conf = headless_sysfs.parse_device_conf
 
 
 def _is_tensor_g5_rango(
@@ -635,47 +448,12 @@ def build_worker_prop_env(
 
 
 # ---------------------------------------------------------------------------
-# In-place APEX payload offset inspection
+# Mount, APEX, binderfs, and runtime setup/teardown (delegated to headless_bionic)
 # ---------------------------------------------------------------------------
 
 
 def find_apex_payload_span(apex_path: pathlib.Path) -> tuple[int, int]:
-    """Return (byte_offset, byte_size) of uncompressed apex_payload.img inside an .apex ZIP."""
-    with zipfile.ZipFile(apex_path, "r") as zf:
-        info = zf.getinfo("apex_payload.img")
-        if info.compress_type != zipfile.ZIP_STORED:
-            raise RuntimeError(
-                f"{apex_path}: apex_payload.img is compressed (method={info.compress_type}), "
-                f"expected ZIP_STORED for in-place loop mounting"
-            )
-        with apex_path.open("rb") as f:
-            f.seek(info.header_offset)
-            hdr = f.read(30)
-            if len(hdr) < 30:
-                raise RuntimeError(f"{apex_path}: truncated local ZIP header")
-            sig, _, _, _, _, _, _, _, _, nlen, elen = struct.unpack("<IHHHHHIIIHH", hdr)
-            if sig != 0x04034B50:
-                raise RuntimeError(f"{apex_path}: invalid ZIP local file header signature")
-            data_offset = info.header_offset + 30 + nlen + elen
-    if info.file_size <= 0:
-        raise RuntimeError(f"{apex_path}: empty apex_payload.img")
-    return data_offset, info.file_size
-
-
-# ---------------------------------------------------------------------------
-# Mount & ownership safety helpers (matching hardened tpu-ctl design)
-# ---------------------------------------------------------------------------
-
-
-def _decode_proc_mount_path(raw_field: str) -> str:
-    return _PROC_MOUNT_OCTAL_RE.sub(lambda m: chr(int(m.group(1), 8)), raw_field)
-
-
-def _norm_mount_path(path: str) -> str:
-    norm = os.path.normpath(path)
-    if norm in ("/", os.sep):
-        return norm
-    return norm.rstrip("/\\")
+    return _load_bionic_helper().find_apex_payload_span(apex_path)
 
 
 def is_mountpoint_active(
@@ -683,44 +461,7 @@ def is_mountpoint_active(
     *,
     proc_mounts: pathlib.Path = pathlib.Path("/proc/mounts"),
 ) -> bool:
-    """Return True if any active mount is at or beneath `target`. Raises OSError if unreadable."""
-    mounts_text = proc_mounts.read_text(encoding="utf-8", errors="surrogateescape")
-    candidates = {
-        _norm_mount_path(os.path.abspath(str(target))),
-        _norm_mount_path(os.path.realpath(str(target))),
-    }
-    sep = os.sep
-    prefixes = tuple((c if c.endswith(sep) else c + sep) for c in candidates)
-    for line in mounts_text.splitlines():
-        fields = line.split()
-        if len(fields) < 2:
-            continue
-        mnt = _norm_mount_path(_decode_proc_mount_path(fields[1]))
-        if mnt in candidates or any(mnt.startswith(pfx) for pfx in prefixes):
-            return True
-    return False
-
-
-def get_exact_mount_entry(
-    target: pathlib.Path,
-    *,
-    proc_mounts: pathlib.Path = pathlib.Path("/proc/mounts"),
-) -> tuple[str, str, str, str] | None:
-    """Return the last exact (src, mnt, fstype, opts) entry mounted at `target`, or None."""
-    mounts_text = proc_mounts.read_text(encoding="utf-8", errors="surrogateescape")
-    candidates = {
-        _norm_mount_path(os.path.abspath(str(target))),
-        _norm_mount_path(os.path.realpath(str(target))),
-    }
-    matched: tuple[str, str, str, str] | None = None
-    for line in mounts_text.splitlines():
-        fields = line.split()
-        if len(fields) < 4:
-            continue
-        mnt = _norm_mount_path(_decode_proc_mount_path(fields[1]))
-        if mnt in candidates:
-            matched = (_decode_proc_mount_path(fields[0]), mnt, fields[2], fields[3])
-    return matched
+    return bool(_load_bionic_helper().is_mountpoint_active(target, proc_mounts=proc_mounts))
 
 
 def verify_apex_loop_mount(
@@ -732,116 +473,18 @@ def verify_apex_loop_mount(
     proc_mounts: pathlib.Path = pathlib.Path("/proc/mounts"),
     sys_block_dir: pathlib.Path = pathlib.Path("/sys/block"),
 ) -> tuple[bool, str]:
-    """Verify `apex_dir` is a read-only loop mount of `vendor_apex` at (expected_offset, expected_size)."""
-    try:
-        entry = get_exact_mount_entry(apex_dir, proc_mounts=proc_mounts)
-    except OSError as exc:
-        return False, f"cannot read {proc_mounts}: {exc}"
-    if entry is None:
-        return False, f"no mount entry found at {apex_dir}"
-    src_dev, _mnt, _fstype, opts_str = entry
-    opts = opts_str.split(",")
-    if "ro" not in opts:
-        return False, f"APEX mount at {apex_dir} is not read-only (opts={opts_str!r})"
-    m = _LOOP_DEV_RE.match(src_dev)
-    if not m:
-        return False, f"APEX mount source {src_dev!r} at {apex_dir} is not a loop device"
-    loop_sys = sys_block_dir / f"loop{m.group(1)}" / "loop"
-    try:
-        backing = (loop_sys / "backing_file").read_text(encoding="utf-8", errors="replace").strip()
-        got_off = int((loop_sys / "offset").read_text(encoding="utf-8").strip())
-        got_sz = int((loop_sys / "sizelimit").read_text(encoding="utf-8").strip())
-    except (OSError, ValueError) as exc:
-        return False, f"cannot verify loop metadata in {loop_sys}: {exc}"
-    want_backing = _norm_mount_path(os.path.realpath(str(vendor_apex)))
-    got_backing = _norm_mount_path(os.path.realpath(backing))
-    if got_backing != want_backing:
-        return False, f"APEX loop backing_file mismatch: got {got_backing!r}, expected {want_backing!r}"
-    if got_off != expected_offset or got_sz != expected_size:
-        return (
-            False,
-            f"APEX loop span mismatch: got offset={got_off} sizelimit={got_sz}, "
-            f"expected offset={expected_offset} sizelimit={expected_size}",
-        )
-    return True, "ok"
-
-
-def _mount_readonly(
-    src: pathlib.Path,
-    target: pathlib.Path,
-    *,
-    loop: bool = False,
-    offset: int | None = None,
-    sizelimit: int | None = None,
-) -> None:
-    base_opts = ["ro"]
-    if loop:
-        base_opts.append("loop")
-    if offset is not None:
-        base_opts.append(f"offset={offset}")
-    if sizelimit is not None:
-        base_opts.append(f"sizelimit={sizelimit}")
-    attempts = [
-        base_opts + ["norecovery"],
-        base_opts + ["noload"],
-        base_opts,
-    ]
-    last_err = ""
-    for opts in attempts:
-        res = subprocess.run(
-            ["mount", "-o", ",".join(opts), str(src), str(target)],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        if res.returncode == 0:
-            return
-        last_err = (res.stderr or res.stdout).strip()
-    raise RuntimeError(f"failed to mount {src} read-only at {target}: {last_err}")
+    return _load_bionic_helper().verify_apex_loop_mount(
+        apex_dir,
+        vendor_apex,
+        expected_offset,
+        expected_size,
+        proc_mounts=proc_mounts,
+        sys_block_dir=sys_block_dir,
+    )
 
 
 def _umount_checked(target: pathlib.Path) -> str | None:
-    if not target.exists():
-        return None
-    res = subprocess.run(["umount", str(target)], capture_output=True, text=True, check=False)
-    try:
-        still_mounted = is_mountpoint_active(target)
-    except OSError as exc:
-        return f"umount {target} verification failed (rc={res.returncode}): {exc}"
-    if res.returncode != 0 or still_mounted:
-        detail = (res.stderr or res.stdout).strip() or "mount entry still active"
-        return f"umount {target} failed (rc={res.returncode}): {detail}"
-    return None
-
-
-def _is_valid_marker(path: pathlib.Path, expected: str) -> bool:
-    if path.is_symlink() or not path.is_file():
-        return False
-    try:
-        return path.read_text(encoding="utf-8") == expected
-    except (OSError, UnicodeDecodeError):
-        return False
-
-
-def _is_valid_dm_name(name: str) -> bool:
-    if not name.startswith(DM_NAME_PREFIX):
-        return False
-    suffix = name[len(DM_NAME_PREFIX) :]
-    return bool(suffix) and all(ch.isalnum() or ch in "-_" for ch in suffix)
-
-
-def _is_owned_generation_dir(path: pathlib.Path) -> bool:
-    if path.is_symlink() or not path.is_dir() or not _GEN_DIR_RE.match(path.name):
-        return False
-    if not _is_valid_marker(path / GEN_MARKER_FILE, GEN_MARKER_CONTENT):
-        return False
-    try:
-        top_names = {e.name for e in path.iterdir()}
-    except OSError:
-        return False
-    if not top_names.issubset({GEN_MARKER_FILE, "bionic", "syslib64"}):
-        return False
-    return True
+    return _load_bionic_helper().umount_checked(target)
 
 
 def _validate_generation_tree_trusted(
@@ -849,79 +492,21 @@ def _validate_generation_tree_trusted(
     *,
     expected_uid: int | None = None,
 ) -> None:
-    """Strictly verify a published generation tree's ownership, permissions, and file set before exec."""
-    uid = _trusted_uid_for_current_process() if expected_uid is None else expected_uid
-    if not _is_owned_generation_dir(gen_dir):
-        raise RuntimeError(f"invalid camera runtime generation directory {gen_dir}")
-    verify_trusted_path(gen_dir, expect_dir=True, expected_uid=uid, strict_ancestors=False)
-
-    bionic_dir = gen_dir / "bionic"
-    syslib_dir = gen_dir / "syslib64"
-    verify_trusted_path(bionic_dir, expect_dir=True, expected_uid=uid, strict_ancestors=False)
-    verify_trusted_path(syslib_dir, expect_dir=True, expected_uid=uid, strict_ancestors=False)
-
-    got_bionic = {e.name for e in bionic_dir.iterdir()}
-    if got_bionic != BIONIC_FILE_NAMES:
-        raise RuntimeError(f"unexpected files in {bionic_dir}: {sorted(got_bionic)}")
-    for _, dst_name, _ in BIONIC_FILES:
-        f = bionic_dir / dst_name
-        verify_trusted_path(f, expect_dir=False, expected_uid=uid, strict_ancestors=False)
-        if f.stat().st_size <= 0:
-            raise RuntimeError(f"empty bionic runtime file {f}")
-
-    # Verify syslib64 contains required libraries plus any allowed optional libraries.
-    boot_dir = syslib_dir / "bootstrap"
-    verify_trusted_path(boot_dir, expect_dir=True, expected_uid=uid, strict_ancestors=False)
-    for rel in SYSTEM_LIB64_FILES:
-        f = syslib_dir / rel
-        verify_trusted_path(f, expect_dir=False, expected_uid=uid, strict_ancestors=False)
-        if f.stat().st_size <= 0:
-            raise RuntimeError(f"empty system library file {f}")
-    for rel in OPTIONAL_SYSTEM_LIB64_FILES:
-        f = syslib_dir / rel
-        if f.exists() or f.is_symlink():
-            verify_trusted_path(f, expect_dir=False, expected_uid=uid, strict_ancestors=False)
-            if f.stat().st_size <= 0:
-                raise RuntimeError(f"empty optional system library file {f}")
-    actual_rel: set[str] = set()
-    for e in syslib_dir.iterdir():
-        if e.name == "bootstrap":
-            for be in boot_dir.iterdir():
-                actual_rel.add(f"bootstrap/{be.name}")
-        else:
-            actual_rel.add(e.name)
-    unexpected = actual_rel - ALLOWED_SYSTEM_LIB64_NAMES
-    missing_req = SYSTEM_LIB64_NAMES - actual_rel
-    if unexpected or missing_req:
-        raise RuntimeError(
-            f"unexpected files in {syslib_dir}: unexpected={sorted(unexpected)} missing={sorted(missing_req)}"
-        )
+    bio = _load_bionic_helper()
+    bio._validate_generation_tree_trusted(gen_dir, profile=_camera_profile(bio), expected_uid=expected_uid)
 
 
-def _is_owned_runtime_link(path: pathlib.Path) -> bool:
-    if not path.is_symlink():
-        return False
-    if path.name != "runtime" and not _GEN_LINK_RE.match(path.name):
-        return False
-    try:
-        target = os.readlink(path)
-    except OSError:
-        return False
-    return bool(_GEN_DIR_RE.match(target))
+def _validate_claimable_runtime_dir(runtime_dir: pathlib.Path) -> None:
+    bio = _load_bionic_helper()
+    verify_trusted_path(runtime_dir, expect_dir=True, allow_missing_leaf=True)
+    if not runtime_dir.exists():
+        return
+    bio._validate_claimable_runtime_dir(runtime_dir, write_marker=False, profile=_camera_profile(bio))
 
 
-def _is_owned_stage_dir(path: pathlib.Path) -> bool:
-    if path.is_symlink() or not path.is_dir() or not path.name.startswith(".stage-"):
-        return False
-    if _is_valid_marker(path / STAGE_MARKER_FILE, STAGE_MARKER_CONTENT):
-        return True
-    dm_meta = path / STAGE_DM_NAME_FILE
-    if dm_meta.is_file() and not dm_meta.is_symlink():
-        try:
-            return _is_valid_dm_name(dm_meta.read_text(encoding="utf-8").strip())
-        except (OSError, UnicodeDecodeError):
-            return False
-    return False
+def _publish_runtime_generation(runtime_dir: pathlib.Path, gen_dir: pathlib.Path) -> pathlib.Path:
+    bio = _load_bionic_helper()
+    return bio._publish_generation_locked(runtime_dir, gen_dir, profile=_camera_profile(bio))
 
 
 def _is_owned_apex_dir(path: pathlib.Path) -> bool:
@@ -935,190 +520,12 @@ def _is_owned_apex_dir(path: pathlib.Path) -> bool:
         return False
 
 
-def _dm_exists(dm_name: str) -> bool:
-    res = subprocess.run(["dmsetup", "info", dm_name], capture_output=True, text=True, check=False)
-    return res.returncode == 0
-
-
-def _cleanup_stage_dir(
-    stage_dir: pathlib.Path,
-    *,
-    known_dm_name: str | None = None,
-    assume_mounted_apex: bool = False,
-    assume_mounted_sys: bool = False,
-) -> list[str]:
-    errors: list[str] = []
-    if stage_dir.is_symlink() or not stage_dir.is_dir():
-        return errors
-
-    apex_mnt = stage_dir / "apex"
-    sys_mnt = stage_dir / "sys"
-    mount_state_verified = True
-
-    if assume_mounted_apex:
-        apex_mounted = True
-    elif apex_mnt.exists():
-        try:
-            apex_mounted = is_mountpoint_active(apex_mnt)
-        except OSError as exc:
-            errors.append(f"cannot verify mount state for {apex_mnt}: {exc}")
-            apex_mounted = True
-            mount_state_verified = False
-    else:
-        apex_mounted = False
-
-    if apex_mounted and mount_state_verified:
-        err = _umount_checked(apex_mnt)
-        if err:
-            errors.append(err)
-        else:
-            apex_mounted = False
-
-    if assume_mounted_sys:
-        sys_mounted = True
-    elif sys_mnt.exists():
-        try:
-            sys_mounted = is_mountpoint_active(sys_mnt)
-        except OSError as exc:
-            errors.append(f"cannot verify mount state for {sys_mnt}: {exc}")
-            sys_mounted = True
-            mount_state_verified = False
-    else:
-        sys_mounted = False
-
-    if sys_mounted and mount_state_verified:
-        err = _umount_checked(sys_mnt)
-        if err:
-            errors.append(err)
-        else:
-            sys_mounted = False
-
-    dm_name = known_dm_name
-    dm_meta = stage_dir / STAGE_DM_NAME_FILE
-    if dm_name is None and dm_meta.is_file() and not dm_meta.is_symlink():
-        try:
-            cand = dm_meta.read_text(encoding="utf-8", errors="replace").strip()
-        except OSError:
-            cand = ""
-        if _is_valid_dm_name(cand):
-            dm_name = cand
-
-    stage_has_mounts = apex_mounted or sys_mounted or not mount_state_verified
-    if not stage_has_mounts:
-        try:
-            if is_mountpoint_active(stage_dir):
-                stage_has_mounts = True
-        except OSError as exc:
-            errors.append(f"cannot verify mount state under {stage_dir}: {exc}")
-            stage_has_mounts = True
-            mount_state_verified = False
-
-    dm_removed = True
-    if dm_name and _is_valid_dm_name(dm_name):
-        if stage_has_mounts:
-            errors.append(f"skipping dmsetup remove {dm_name}: {stage_dir} has active or unverifiable mounts")
-            dm_removed = False
-        elif known_dm_name is not None or _dm_exists(dm_name):
-            rm = subprocess.run(["dmsetup", "remove", dm_name], capture_output=True, text=True, check=False)
-            if rm.returncode != 0:
-                errors.append(f"dmsetup remove {dm_name} failed: {rm.stderr.strip()}")
-                dm_removed = False
-
-    if not stage_has_mounts and dm_removed and mount_state_verified:
-        try:
-            any_mount = is_mountpoint_active(stage_dir)
-        except OSError as exc:
-            errors.append(f"cannot verify mount state under {stage_dir}: {exc}")
-            any_mount = True
-        if any_mount:
-            errors.append(f"preserving stage directory {stage_dir} while mount state remains active")
-        else:
-            shutil.rmtree(stage_dir, ignore_errors=True)
-    elif stage_has_mounts or not mount_state_verified:
-        errors.append(f"preserving stage directory {stage_dir} while mounts remain active or unverifiable")
-    else:
-        errors.append(f"preserving stage directory {stage_dir} until dmsetup remove succeeds")
-
-    return errors
-
-
-def _cleanup_stale_stages(runtime_dir: pathlib.Path) -> list[str]:
-    errors: list[str] = []
-    for entry in sorted(runtime_dir.iterdir()):
-        if _is_owned_stage_dir(entry):
-            errors.extend(_cleanup_stage_dir(entry))
-    return errors
-
-
-def _validate_claimable_runtime_dir(runtime_dir: pathlib.Path) -> None:
-    verify_trusted_path(runtime_dir, expect_dir=True, allow_missing_leaf=True)
-    if not runtime_dir.exists():
-        return
-    if _is_valid_marker(runtime_dir / RUNTIME_MARKER_FILE, RUNTIME_MARKER_CONTENT):
-        return
-    foreign: list[str] = []
-    for entry in runtime_dir.iterdir():
-        if entry.name in (".lock", HW_LOCK_FILE) and not entry.is_symlink() and entry.is_file():
-            continue
-        if _is_owned_runtime_link(entry) or _is_owned_generation_dir(entry) or _is_owned_stage_dir(entry):
-            continue
-        if _is_owned_apex_dir(entry):
-            continue
-        foreign.append(entry.name)
-    if foreign:
-        sample = ", ".join(sorted(foreign)[:5])
-        raise RuntimeError(
-            f"refusing to claim non-empty non-runtime directory {runtime_dir} "
-            f"(unexpected entries: {sample}); pass a dedicated --runtime-dir"
-        )
-
-
-def _has_runtime_artifacts(runtime_dir: pathlib.Path) -> bool:
-    if _is_valid_marker(runtime_dir / RUNTIME_MARKER_FILE, RUNTIME_MARKER_CONTENT):
-        return True
-    try:
-        entries = list(runtime_dir.iterdir())
-    except OSError:
-        return False
-    for entry in entries:
-        if _is_owned_runtime_link(entry) or _is_owned_generation_dir(entry) or _is_owned_stage_dir(entry):
-            return True
-        if entry.name == "apex" and _is_owned_apex_dir(entry):
-            return True
-    return False
-
-
-# ---------------------------------------------------------------------------
-# Runtime readiness, setup, and teardown
-# ---------------------------------------------------------------------------
-
-
 def is_runtime_ready(runtime_dir: pathlib.Path = DEFAULT_RUNTIME_DIR) -> bool:
-    rt = runtime_dir / "runtime"
-    if not rt.is_dir():
+    bio = _load_bionic_helper()
+    if not bio.is_runtime_ready(runtime_dir, profile=_camera_profile(bio)):
         return False
-    bionic = rt / "bionic"
-    syslib = rt / "syslib64"
-    for _, dst_name, _ in BIONIC_FILES:
-        f = bionic / dst_name
-        try:
-            st = f.stat()
-        except OSError:
-            return False
-        if not f.is_file() or st.st_size <= 0:
-            return False
-    for rel in SYSTEM_LIB64_FILES:
-        f = syslib / rel
-        try:
-            st = f.stat()
-        except OSError:
-            return False
-        if not f.is_file() or st.st_size <= 0:
-            return False
     apex_dir = runtime_dir / "apex"
-    if not (apex_dir / "lib64" / "libgooglecamerahal.so").is_file():
-        return False
-    return True
+    return (apex_dir / "lib64" / "libgooglecamerahal.so").is_file()
 
 
 def is_binder_ready(binderfs_dir: pathlib.Path = DEFAULT_BINDERFS_DIR) -> bool:
@@ -1157,67 +564,6 @@ def ensure_binderfs(binderfs_dir: pathlib.Path = DEFAULT_BINDERFS_DIR) -> None:
         os.symlink(str(src), str(dst))
 
 
-def resolve_system_candidates(
-    vendor_mod: Any,
-    super_dev: pathlib.Path,
-    preferred_suffix: str | None,
-) -> list[tuple[int, str, list[tuple[int, int, int]]]]:
-    """Resolve validated `system_<slot>` LP extent candidates in slot-preference order."""
-    primary_slot = 1 if preferred_suffix == "_b" else 0
-    slot_order = [
-        (primary_slot, "_b" if primary_slot == 1 else "_a"),
-        (1 - primary_slot, "_b" if (1 - primary_slot) == 1 else "_a"),
-    ]
-    errors: list[str] = []
-    candidates: list[tuple[int, str, list[tuple[int, int, int]]]] = []
-    for slot_idx, slot_sfx in slot_order:
-        try:
-            parts = vendor_mod.parse_lp_slot_with_backup(super_dev, slot_idx)
-        except (ValueError, OSError) as exc:
-            errors.append(f"slot {slot_idx}: {exc}")
-            continue
-        for cand in (f"system{slot_sfx}", "system"):
-            if cand in parts and parts[cand]:
-                candidates.append((slot_idx, cand, parts[cand]))
-                break
-    if not candidates:
-        detail = f" ({'; '.join(errors)})" if errors else ""
-        raise RuntimeError(f"no valid populated system logical partition in {super_dev}{detail}")
-    return candidates
-
-
-def resolve_system_extents(
-    vendor_mod: Any,
-    super_dev: pathlib.Path,
-    preferred_suffix: str | None,
-) -> tuple[str, list[tuple[int, int, int]]]:
-    _, cand, exts = resolve_system_candidates(vendor_mod, super_dev, preferred_suffix)[0]
-    return cand, exts
-
-
-def _publish_runtime_generation(runtime_dir: pathlib.Path, gen_dir: pathlib.Path) -> pathlib.Path:
-    rt_link = runtime_dir / "runtime"
-    tmp_link = runtime_dir / f".runtime-link.{os.getpid()}.{time.time_ns()}"
-    if rt_link.is_symlink() or rt_link.exists():
-        if not _is_owned_runtime_link(rt_link):
-            raise RuntimeError(
-                f"refusing to replace non-runtime path {rt_link}; check --runtime-dir"
-            )
-    os.symlink(gen_dir.name, tmp_link)
-    try:
-        os.replace(tmp_link, rt_link)
-    except BaseException:
-        try:
-            tmp_link.unlink()
-        except OSError:
-            pass
-        raise
-    for entry in runtime_dir.iterdir():
-        if entry.name != gen_dir.name and _is_owned_generation_dir(entry):
-            shutil.rmtree(entry, ignore_errors=True)
-    return rt_link
-
-
 def setup_runtime(
     runtime_dir: pathlib.Path = DEFAULT_RUNTIME_DIR,
     *,
@@ -1227,23 +573,18 @@ def setup_runtime(
 ) -> pathlib.Path:
     """Prepare /run/headless-camera runtime, binderfs, and in-place RO camera HAL APEX mount."""
     _require_root("setup")
-    runtime_dir = _resolve_strict_absolute_path(runtime_dir)
-    _validate_claimable_runtime_dir(runtime_dir)
+    bio = _load_bionic_helper()
+    prof = _camera_profile(bio)
+    runtime_dir = bio._resolve_strict_absolute_path(runtime_dir)
 
     if not vendor_apex.is_file():
         raise FileNotFoundError(
             f"camera HAL APEX not found at {vendor_apex}; ensure /vendor is mounted"
         )
 
-    with _runtime_lock(runtime_dir):
-        _validate_claimable_runtime_dir(runtime_dir)
-        marker = runtime_dir / RUNTIME_MARKER_FILE
-        if marker.is_symlink():
-            raise RuntimeError(f"refusing to use symlinked runtime marker {marker}")
-        if not marker.exists():
-            marker.write_text(RUNTIME_MARKER_CONTENT, encoding="utf-8")
-
-        stale_errors = _cleanup_stale_stages(runtime_dir)
+    with bio._runtime_lock(runtime_dir, exclusive=True, create=True, profile=prof):
+        bio._validate_claimable_runtime_dir(runtime_dir, write_marker=True, profile=prof)
+        stale_errors = bio._cleanup_stale_stages(runtime_dir, profile=prof)
         if stale_errors:
             raise RuntimeError(
                 f"stale camera runtime stage cleanup failed: {'; '.join(stale_errors)}"
@@ -1256,180 +597,53 @@ def setup_runtime(
         apex_dir = runtime_dir / "apex"
         if apex_dir.is_symlink():
             raise RuntimeError(f"refusing to use symlinked APEX path {apex_dir}")
-        apex_dir.mkdir(mode=0o755, exist_ok=True)
         data_off, data_sz = find_apex_payload_span(vendor_apex)
-        if is_mountpoint_active(apex_dir):
+
+        # Idempotent fast path when already ready and not forced: avoid disrupting active workers.
+        if not force and is_runtime_ready(runtime_dir) and is_mountpoint_active(apex_dir):
             ok_mnt, reason = verify_apex_loop_mount(apex_dir, vendor_apex, data_off, data_sz)
             if not ok_mnt:
                 raise RuntimeError(
                     f"refusing to reuse or unmount unverified mount at {apex_dir}: {reason}"
                 )
-            if force:
-                err = _umount_checked(apex_dir)
-                if err:
-                    raise RuntimeError(err)
-        if not is_mountpoint_active(apex_dir):
-            verify_trusted_path(apex_dir, expect_dir=True, strict_ancestors=False)
-            _mount_readonly(
-                vendor_apex, apex_dir, loop=True, offset=data_off, sizelimit=data_sz
-            )
-            ok_mnt, reason = verify_apex_loop_mount(apex_dir, vendor_apex, data_off, data_sz)
-            if not ok_mnt:
-                _umount_checked(apex_dir)
-                raise RuntimeError(f"mounted APEX failed provenance verification: {reason}")
-
-        if not force and is_runtime_ready(runtime_dir):
-            rt_link = runtime_dir / "runtime"
-            if not _is_owned_runtime_link(rt_link):
-                raise RuntimeError(f"refusing to reuse unowned runtime link {rt_link}")
-            _validate_generation_tree_trusted(runtime_dir / os.readlink(rt_link))
             return runtime_dir
 
-        vendor_mod = _load_vendor_lp_module()
-        super_dev = vendor_mod.find_unique_part_block_device("super", boot_device=boot_device)
-        if super_dev is None:
-            raise RuntimeError("could not find unique 'super' GPT block device")
-        preferred_suffix = vendor_mod.read_slot_suffix()
-        primary_slot = 1 if preferred_suffix == "_b" else 0
-        candidates = resolve_system_candidates(vendor_mod, super_dev, preferred_suffix)
-
-        dm_name = f"{DM_NAME_PREFIX}{os.getpid()}-{time.time_ns()}"
-        stage_dir = pathlib.Path(tempfile.mkdtemp(prefix=".stage-", dir=str(runtime_dir)))
-        (stage_dir / STAGE_MARKER_FILE).write_text(STAGE_MARKER_CONTENT, encoding="utf-8")
-        sys_mnt = stage_dir / "sys"
-        apex_mnt = stage_dir / "apex"
-        sys_mnt.mkdir(mode=0o755)
-        apex_mnt.mkdir(mode=0o755)
-        dm_created = False
-        sys_mounted = False
-        apex_mounted = False
-        gen_dir: pathlib.Path | None = None
-        primary_exc: BaseException | None = None
-        cleanup_errors: list[str] = []
-
+        # Acquire per-runtime HW lock before mutating APEX mount or runtime generations (BUG283)
+        # so `setup --force` can never unmount APEX or delete generations under active workers.
+        hw_lock_fd = _acquire_file_lock_nb(
+            runtime_dir / HW_LOCK_FILE, label="camera runtime", inheritable=False
+        )
         try:
-            part_name = ""
-            for pos, (chosen_slot, cand_name, extents) in enumerate(candidates):
-                if pos > 0:
-                    dm_name = f"{DM_NAME_PREFIX}{os.getpid()}-{time.time_ns()}"
-                dm_dev = pathlib.Path("/dev/mapper") / dm_name
-                expected_table = vendor_mod.build_dm_table(super_dev, extents)
-                dm = subprocess.run(
-                    ["dmsetup", "create", "--readonly", dm_name],
-                    input=expected_table,
-                    text=True,
-                    capture_output=True,
-                    check=False,
-                )
-                if dm.returncode != 0:
-                    raise RuntimeError(f"dmsetup create --readonly {dm_name} failed: {dm.stderr.strip()}")
-                dm_created = True
-                (stage_dir / STAGE_DM_NAME_FILE).write_text(dm_name + "\n", encoding="utf-8")
-
-                if not vendor_mod.verify_readonly_dm(dm_name, expected_table):
-                    raise RuntimeError(f"verification failed for read-only DM mapping {dm_dev}")
-
-                try:
-                    _mount_readonly(dm_dev, sys_mnt, loop=False)
-                except RuntimeError as exc:
-                    if pos + 1 < len(candidates):
-                        rm = subprocess.run(
-                            ["dmsetup", "remove", dm_name],
-                            capture_output=True,
-                            text=True,
-                            check=False,
-                        )
-                        if rm.returncode != 0:
-                            raise RuntimeError(
-                                f"{exc}; failed to remove DM {dm_name} before trying next system candidate: "
-                                f"{rm.stderr.strip() or f'rc={rm.returncode}'}"
-                            ) from exc
-                        dm_created = False
-                        (stage_dir / STAGE_DM_NAME_FILE).unlink(missing_ok=True)
-                        print(
-                            f"[camera-ctl] WARN: slot {chosen_slot} {cand_name} mount failed ({exc}); "
-                            "trying next system candidate",
-                            file=sys.stderr,
-                        )
-                        continue
-                    raise
-
-                sys_mounted = True
-                part_name = cand_name
-                if chosen_slot != primary_slot:
-                    print(
-                        f"[camera-ctl] note: active slot {primary_slot} has no usable system "
-                        f"partition; falling back to metadata slot {chosen_slot} ({cand_name})",
-                        file=sys.stderr,
+            if is_mountpoint_active(apex_dir):
+                ok_mnt, reason = verify_apex_loop_mount(apex_dir, vendor_apex, data_off, data_sz)
+                if not ok_mnt:
+                    raise RuntimeError(
+                        f"refusing to reuse or unmount unverified mount at {apex_dir}: {reason}"
                     )
-                break
+                if force:
+                    err = _umount_checked(apex_dir)
+                    if err:
+                        raise RuntimeError(err)
+            if not is_mountpoint_active(apex_dir):
+                bio.ensure_trusted_dir(apex_dir, mode=0o755, parents=False)
+                verify_trusted_path(apex_dir, expect_dir=True, strict_ancestors=False)
+                bio.mount_ro(
+                    vendor_apex, apex_dir, loop=True, offset=data_off, sizelimit=data_sz
+                )
+                ok_mnt, reason = verify_apex_loop_mount(apex_dir, vendor_apex, data_off, data_sz)
+                if not ok_mnt:
+                    _umount_checked(apex_dir)
+                    raise RuntimeError(f"mounted APEX failed provenance verification: {reason}")
 
-            rt_apex_candidates = [
-                sys_mnt / "system" / "apex" / "com.android.runtime.apex",
-                sys_mnt / "apex" / "com.android.runtime.apex",
-            ]
-            rt_apex = next((p for p in rt_apex_candidates if p.is_file()), None)
-            if rt_apex is None:
-                raise RuntimeError(f"{part_name} missing com.android.runtime.apex")
-            rt_off, rt_sz = find_apex_payload_span(rt_apex)
-            _mount_readonly(rt_apex, apex_mnt, loop=True, offset=rt_off, sizelimit=rt_sz)
-            apex_mounted = True
-
-            gen_dir = runtime_dir / f".runtime.{os.getpid()}.{time.time_ns()}"
-            bionic_dir = gen_dir / "bionic"
-            syslib_dir = gen_dir / "syslib64"
-            (syslib_dir / "bootstrap").mkdir(parents=True, mode=0o755)
-            bionic_dir.mkdir(parents=True, mode=0o755)
-            (gen_dir / GEN_MARKER_FILE).write_text(GEN_MARKER_CONTENT, encoding="utf-8")
-
-            for rel_src, dst_name, mode in BIONIC_FILES:
-                src = apex_mnt / rel_src
-                if not src.is_file():
-                    raise RuntimeError(f"runtime APEX missing {rel_src}")
-                dst = bionic_dir / dst_name
-                shutil.copyfile(src, dst)
-                os.chmod(dst, mode)
-
-            sys_lib64_src = sys_mnt / "system" / "lib64"
-            for rel in SYSTEM_LIB64_FILES:
-                src = sys_lib64_src / rel
-                if not src.is_file():
-                    raise RuntimeError(f"{part_name} missing system/lib64/{rel}")
-                dst = syslib_dir / rel
-                dst.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copyfile(src, dst)
-                os.chmod(dst, 0o644)
-            for rel in OPTIONAL_SYSTEM_LIB64_FILES:
-                src = sys_lib64_src / rel
-                if src.is_file():
-                    dst = syslib_dir / rel
-                    dst.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.copyfile(src, dst)
-                    os.chmod(dst, 0o644)
-
-            _publish_runtime_generation(runtime_dir, gen_dir)
-            gen_dir = None
-        except BaseException as exc:
-            primary_exc = exc
-            raise
-        finally:
-            if gen_dir is not None and gen_dir.exists():
-                shutil.rmtree(gen_dir, ignore_errors=True)
-            cleanup_errors = _cleanup_stage_dir(
-                stage_dir,
-                known_dm_name=dm_name if dm_created else None,
-                assume_mounted_apex=apex_mounted,
-                assume_mounted_sys=sys_mounted,
+            bio.setup_runtime(
+                runtime_dir,
+                force=force,
+                boot_device=boot_device,
+                profile=prof,
+                already_locked=True,
             )
-            if cleanup_errors and primary_exc is None:
-                raise RuntimeError(
-                    f"camera runtime stage cleanup failed: {'; '.join(cleanup_errors)}"
-                )
-            elif cleanup_errors:
-                print(
-                    f"[camera-ctl] warning: stage cleanup errors: {'; '.join(cleanup_errors)}",
-                    file=sys.stderr,
-                )
+        finally:
+            _release_lock_fds((hw_lock_fd,))
 
     return runtime_dir
 
@@ -1441,79 +655,57 @@ def teardown_runtime(
 ) -> None:
     """Unmount verified APEX and remove verified headless-camera artifacts while preserving .lock."""
     _require_root("teardown")
-    runtime_dir = _resolve_strict_absolute_path(runtime_dir)
+    bio = _load_bionic_helper()
+    prof = _camera_profile(bio)
+    runtime_dir = bio._resolve_strict_absolute_path(runtime_dir)
     if not runtime_dir.exists():
         return
     verify_trusted_path(runtime_dir, expect_dir=True, allow_missing_leaf=False)
-    if not _has_runtime_artifacts(runtime_dir):
+    if not bio._is_valid_marker(runtime_dir / RUNTIME_MARKER_FILE, RUNTIME_MARKER_CONTENT):
         raise RuntimeError(
             f"refusing to tear down non-runtime directory {runtime_dir}; "
             f"no headless-camera marker or verified artifacts found"
         )
 
-    errors: list[str] = []
-    with _runtime_lock(runtime_dir):
-        # Always acquire the per-runtime usage lock (creating .hw.lock if absent) so
-        # teardown can never race a first capture passing runtime verification.
+    with bio._runtime_lock(runtime_dir, exclusive=True, create=False, profile=prof):
         hw_lock_fd = _acquire_file_lock_nb(
             runtime_dir / HW_LOCK_FILE, label="camera runtime", inheritable=False
         )
         try:
+            apex_errors: list[str] = []
             apex_dir = runtime_dir / "apex"
             if apex_dir.exists() and not apex_dir.is_symlink():
                 try:
                     if is_mountpoint_active(apex_dir):
                         if not vendor_apex.is_file():
-                            errors.append(
+                            apex_errors.append(
                                 f"refusing to unmount {apex_dir}: cannot verify provenance without {vendor_apex}"
                             )
                         else:
                             data_off, data_sz = find_apex_payload_span(vendor_apex)
                             ok_mnt, reason = verify_apex_loop_mount(apex_dir, vendor_apex, data_off, data_sz)
                             if not ok_mnt:
-                                errors.append(f"refusing to unmount unverified mount at {apex_dir}: {reason}")
+                                apex_errors.append(f"refusing to unmount unverified mount at {apex_dir}: {reason}")
                             else:
                                 err = _umount_checked(apex_dir)
                                 if err:
-                                    errors.append(err)
-                    if not errors and not is_mountpoint_active(apex_dir):
+                                    apex_errors.append(err)
+                    if not apex_errors and not is_mountpoint_active(apex_dir):
                         try:
                             apex_dir.rmdir()
                         except OSError:
                             pass
                 except (OSError, RuntimeError) as exc:
-                    errors.append(f"cannot verify APEX mount state for {apex_dir}: {exc}")
+                    apex_errors.append(f"cannot verify APEX mount state for {apex_dir}: {exc}")
 
-            errors.extend(_cleanup_stale_stages(runtime_dir))
-
-            marker_entry: pathlib.Path | None = None
-            for entry in sorted(runtime_dir.iterdir()):
-                if entry.name in (".lock", HW_LOCK_FILE):
-                    continue
-                if entry.name == RUNTIME_MARKER_FILE and _is_valid_marker(entry, RUNTIME_MARKER_CONTENT):
-                    marker_entry = entry
-                elif _is_owned_runtime_link(entry):
-                    try:
-                        entry.unlink()
-                    except OSError as exc:
-                        errors.append(f"failed to remove link {entry}: {exc}")
-                elif _is_owned_generation_dir(entry):
-                    try:
-                        shutil.rmtree(entry)
-                    except OSError as exc:
-                        errors.append(f"failed to remove generation {entry}: {exc}")
-
-            # Only drop the ownership marker once all mounts, stages, and generations cleaned up cleanly.
-            if marker_entry is not None and not errors:
-                try:
-                    marker_entry.unlink()
-                except OSError as exc:
-                    errors.append(f"failed to remove marker {marker_entry}: {exc}")
+            bio.teardown_runtime(
+                runtime_dir,
+                profile=prof,
+                already_locked=True,
+                extra_errors=apex_errors,
+            )
         finally:
             _release_lock_fds((hw_lock_fd,))
-
-    if errors:
-        raise RuntimeError(f"teardown encountered errors: {'; '.join(errors)}")
 
 
 # ---------------------------------------------------------------------------
@@ -1530,8 +722,9 @@ def build_worker_command(
     prop_env: dict[str, str] | None = None,
 ) -> tuple[list[str], dict[str, str]]:
     """Build the `unshare -m` command and environment to run headless-camera-worker."""
-    runtime_dir = _resolve_strict_absolute_path(runtime_dir)
-    lib_dir = _resolve_strict_absolute_path(lib_dir)
+    bio = _load_bionic_helper()
+    runtime_dir = bio._resolve_strict_absolute_path(runtime_dir)
+    lib_dir = bio._resolve_strict_absolute_path(lib_dir)
     rt_dir = runtime_dir / "runtime"
     apex_src = runtime_dir / "apex"
     bionic_dir = rt_dir / "bionic"
@@ -1585,14 +778,16 @@ def _verify_runtime_and_assets(
     *,
     vendor_apex: pathlib.Path = DEFAULT_VENDOR_APEX,
 ) -> tuple[pathlib.Path, pathlib.Path]:
+    bio = _load_bionic_helper()
+    prof = _camera_profile(bio)
     runtime_dir = verify_trusted_path(runtime_dir, expect_dir=True, allow_missing_leaf=False)
-    if not _is_valid_marker(runtime_dir / RUNTIME_MARKER_FILE, RUNTIME_MARKER_CONTENT):
+    if not bio._is_valid_marker(runtime_dir / RUNTIME_MARKER_FILE, RUNTIME_MARKER_CONTENT):
         raise RuntimeError(
             f"unverified camera runtime directory {runtime_dir}; run 'sudo camera-ctl setup' first"
         )
 
     rt_link = runtime_dir / "runtime"
-    if not _is_owned_runtime_link(rt_link):
+    if not bio._is_owned_runtime_link(rt_link, profile=prof):
         raise RuntimeError(
             f"camera runtime link missing or unowned at {rt_link}; run 'sudo camera-ctl setup' first"
         )
@@ -1721,21 +916,33 @@ def cmd_status(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_list_cameras(args: argparse.Namespace) -> int:
-    _require_root("list-cameras")
-    worker_args = ["--list-cameras"]
-    if args.verbose:
-        worker_args.append("--verbose")
+def _exec_worker(
+    args: argparse.Namespace,
+    worker_args: list[str],
+    *,
+    skip_cat_types: str | None = None,
+) -> int:
     lock_fds = _acquire_camera_locks(args.runtime_dir, inheritable=True)
     try:
         runtime_dir, lib_dir = _verify_runtime_and_assets(args.runtime_dir, args.lib_dir)
-        cmd, env = build_worker_command(worker_args, runtime_dir=runtime_dir, lib_dir=lib_dir)
+        build_kwargs: dict[str, Any] = {"runtime_dir": runtime_dir, "lib_dir": lib_dir}
+        if skip_cat_types is not None:
+            build_kwargs["skip_cat_types"] = skip_cat_types
+        cmd, env = build_worker_command(worker_args, **build_kwargs)
         _warn_android_compat_sysctls()
         os.execvpe(cmd[0], cmd, env)
     except BaseException:
         _release_lock_fds(lock_fds)
         raise
     return 0
+
+
+def cmd_list_cameras(args: argparse.Namespace) -> int:
+    _require_root("list-cameras")
+    worker_args = ["--list-cameras"]
+    if args.verbose:
+        worker_args.append("--verbose")
+    return _exec_worker(args, worker_args)
 
 
 def _parse_single_focus_diopter(raw: str) -> float:
@@ -1963,21 +1170,7 @@ def cmd_stream(args: argparse.Namespace) -> int:
     ]
     if args.verbose:
         worker_args.append("--verbose")
-    lock_fds = _acquire_camera_locks(args.runtime_dir, inheritable=True)
-    try:
-        runtime_dir, lib_dir = _verify_runtime_and_assets(args.runtime_dir, args.lib_dir)
-        cmd, env = build_worker_command(
-            worker_args,
-            runtime_dir=runtime_dir,
-            lib_dir=lib_dir,
-            skip_cat_types=args.skip_cat_types,
-        )
-        _warn_android_compat_sysctls()
-        os.execvpe(cmd[0], cmd, env)
-    except BaseException:
-        _release_lock_fds(lock_fds)
-        raise
-    return 0
+    return _exec_worker(args, worker_args, skip_cat_types=args.skip_cat_types)
 
 
 def cmd_stream_multi(args: argparse.Namespace) -> int:
@@ -2020,21 +1213,7 @@ def cmd_stream_multi(args: argparse.Namespace) -> int:
     )
     if args.verbose:
         worker_args.append("--verbose")
-    lock_fds = _acquire_camera_locks(args.runtime_dir, inheritable=True)
-    try:
-        runtime_dir, lib_dir = _verify_runtime_and_assets(args.runtime_dir, args.lib_dir)
-        cmd, env = build_worker_command(
-            worker_args,
-            runtime_dir=runtime_dir,
-            lib_dir=lib_dir,
-            skip_cat_types=args.skip_cat_types,
-        )
-        _warn_android_compat_sysctls()
-        os.execvpe(cmd[0], cmd, env)
-    except BaseException:
-        _release_lock_fds(lock_fds)
-        raise
-    return 0
+    return _exec_worker(args, worker_args, skip_cat_types=args.skip_cat_types)
 
 
 def build_snapshot_warmup_args(warmup: int | None, night_mode: str) -> list[str]:

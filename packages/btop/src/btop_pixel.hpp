@@ -16,6 +16,7 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <charconv>
 #include <chrono>
@@ -94,19 +95,43 @@ inline std::optional<IntT> read_int_file(const std::filesystem::path& path) {
 	return parse_int_sv<IntT>(sv.substr(0, end));
 }
 
+inline std::vector<std::string_view> split_ws(std::string_view sv) {
+	std::vector<std::string_view> toks;
+	size_t i = 0;
+	while (i < sv.size()) {
+		while (i < sv.size() and (sv[i] == ' ' or sv[i] == '\t' or sv[i] == '\r' or sv[i] == '\n')) ++i;
+		size_t j = i;
+		while (j < sv.size() and sv[j] != ' ' and sv[j] != '\t' and sv[j] != '\r' and sv[j] != '\n') ++j;
+		if (j > i) toks.push_back(sv.substr(i, j - i));
+		i = j;
+	}
+	return toks;
+}
+
 inline unsigned int normalize_freq_mhz(uint64_t raw) {
 	if (raw >= 10'000'000ULL) return static_cast<unsigned int>((raw + 500'000ULL) / 1'000'000ULL);
 	if (raw > 10'000ULL) return static_cast<unsigned int>((raw + 500ULL) / 1'000ULL);
 	return static_cast<unsigned int>(raw);
 }
 
+inline long long read_freq_mhz(const std::filesystem::path& path) {
+	auto v = read_int_file<uint64_t>(path);
+	return v ? static_cast<long long>(normalize_freq_mhz(*v)) : 0LL;
+}
+
+inline std::optional<long long> read_temp_c(const std::filesystem::path& path) {
+	auto v = read_int_file<int64_t>(path);
+	if (not v or *v < 5000 or *v > 150000) return std::nullopt;
+	return static_cast<long long>(*v / 1000);
+}
+
 inline std::vector<std::filesystem::path> sorted_dir_entries(const std::filesystem::path& dir) {
 	std::vector<std::filesystem::path> out;
 	std::error_code ec;
 	if (not std::filesystem::is_directory(dir, ec)) return out;
-	for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
-		if (ec) break;
-		out.push_back(entry.path());
+	const std::filesystem::directory_iterator end;
+	for (std::filesystem::directory_iterator it(dir, ec); not ec and it != end; it.increment(ec)) {
+		out.push_back(it->path());
 	}
 	std::sort(out.begin(), out.end());
 	return out;
@@ -160,9 +185,7 @@ public:
 		uint64_t prev_t_ms = 0;
 		uint64_t prev_e_uj = 0;
 		double last_mw = 0.0;
-		bool has_baseline = false;
 		bool has_sample = false;
-		bool has_tick = false;
 		bool valid = false;
 		std::chrono::steady_clock::time_point last_tick_tp{};
 	};
@@ -325,7 +348,8 @@ public:
 		bool domains_changed = false;
 		for (auto& dev : devices_) {
 			if (not dev.baseline_loaded) {
-				if (try_load_device_baseline(dev)) {
+				const bool was_known = dev.domains_known;
+				if (try_load_device_baseline(dev) or dev.domains_known != was_known) {
 					domains_changed = true;
 				}
 				dev.read_ok = dev.baseline_loaded;
@@ -353,13 +377,6 @@ public:
 				if (it == dev.rails.end()) continue;
 				if (not seen_rails.insert(it->first).second) continue;
 				auto& st = it->second;
-				if (not st.has_baseline) {
-					st.prev_t_ms = r.timestamp_ms;
-					st.prev_e_uj = r.energy_uj;
-					st.has_baseline = true;
-					st.valid = false;
-					continue;
-				}
 				if (r.timestamp_ms > st.prev_t_ms and r.energy_uj >= st.prev_e_uj) {
 					const uint64_t dt = r.timestamp_ms - st.prev_t_ms;
 					const uint64_t de = r.energy_uj - st.prev_e_uj;
@@ -370,12 +387,10 @@ public:
 					if (std::isfinite(mw) and mw >= 0.0 and mw <= 200'000.0) {
 						st.last_mw = mw;
 						st.has_sample = true;
-						st.has_tick = true;
 						st.last_tick_tp = now;
 						st.valid = true;
 					} else {
 						st.has_sample = false;
-						st.has_tick = false;
 						st.valid = false;
 					}
 				} else if (r.timestamp_ms < st.prev_t_ms or r.energy_uj < st.prev_e_uj) {
@@ -383,11 +398,10 @@ public:
 					st.prev_t_ms = r.timestamp_ms;
 					st.prev_e_uj = r.energy_uj;
 					st.has_sample = false;
-					st.has_tick = false;
 					st.valid = false;
 				} else {
 					// This individual rail's timestamp did not advance: enforce per-rail staleness limit
-					if (st.has_sample and st.has_tick) {
+					if (st.has_sample) {
 						const auto stale_ms = std::chrono::duration_cast<std::chrono::milliseconds>(now - st.last_tick_tp).count();
 						st.valid = (stale_ms <= max_stale_ms);
 					} else {
@@ -464,7 +478,6 @@ public:
 	}
 
 	bool available() const { return initialized_; }
-	bool has_sample() const { return total_valid_; }
 	bool has_any_valid() const { return cpu_valid_ or gpu_valid_ or tpu_valid_ or ddr_valid_ or total_valid_; }
 	bool has_unknown_devices() const {
 		for (const auto& dev : devices_) {
@@ -509,7 +522,6 @@ private:
 					st.domain = classify_rail(r.rail, st.subsystem);
 					st.prev_t_ms = r.timestamp_ms;
 					st.prev_e_uj = r.energy_uj;
-					st.has_baseline = true;
 					st.valid = false;
 					if (st.domain == Domain::Cpu) info.owns_cpu = true;
 					else if (st.domain == Domain::Gpu) info.owns_gpu = true;
@@ -575,32 +587,43 @@ private:
 // Device-Tree SoC identification & USB-PD / AC power supply helpers
 // ---------------------------------------------------------------------------
 
+namespace detail {
+struct SocCompatEntry {
+	std::string_view compat;
+	std::string_view name;
+	bool is_tensor;
+};
+
+inline constexpr std::array<SocCompatEntry, 10> kSocCompatTable{{
+	{"google,gs101", "Google Tensor GS101", true},
+	{"google,gs201", "Google Tensor G2", true},
+	{"google,zumapro", "Google Tensor G4", true},
+	{"google,zuma", "Google Tensor G3", true},
+	{"google,laguna", "Google Tensor G5", true},
+	{"google,lga", "Google Tensor G5", true},
+	{"google,rango", "Google Tensor G5", true},
+	{"qcom,sm8150", "Qualcomm Snapdragon 855", false},
+	{"qcom,sm8450", "Qualcomm Snapdragon 8 Gen 1", false},
+	{"qcom,sm6225", "Qualcomm Snapdragon 680", false},
+}};
+} // namespace detail
+
 inline bool is_tensor_soc(const std::filesystem::path& proc_root = "/proc") {
 	auto compat = detail::read_text_file(proc_root / "device-tree" / "compatible", 4096);
 	if (not compat) return false;
 	const std::string lc = detail::to_lower_ascii(*compat);
-	return lc.find("google,gs101") != std::string::npos
-		or lc.find("google,gs201") != std::string::npos
-		or lc.find("google,zumapro") != std::string::npos
-		or lc.find("google,zuma") != std::string::npos
-		or lc.find("google,laguna") != std::string::npos
-		or lc.find("google,lga") != std::string::npos
-		or lc.find("google,rango") != std::string::npos;
+	for (const auto& entry : detail::kSocCompatTable) {
+		if (entry.is_tensor and lc.find(entry.compat) != std::string::npos) return true;
+	}
+	return false;
 }
 
 inline std::string detect_soc_name(const std::filesystem::path& proc_root = "/proc") {
 	if (auto compat = detail::read_text_file(proc_root / "device-tree" / "compatible", 4096)) {
 		const std::string lc = detail::to_lower_ascii(*compat);
-		if (lc.find("google,gs101") != std::string::npos) return "Google Tensor GS101";
-		if (lc.find("google,gs201") != std::string::npos) return "Google Tensor G2";
-		if (lc.find("google,zumapro") != std::string::npos) return "Google Tensor G4";
-		if (lc.find("google,zuma") != std::string::npos) return "Google Tensor G3";
-		if (lc.find("google,laguna") != std::string::npos
-			or lc.find("google,lga") != std::string::npos
-			or lc.find("google,rango") != std::string::npos) return "Google Tensor G5";
-		if (lc.find("qcom,sm8150") != std::string::npos) return "Qualcomm Snapdragon 855";
-		if (lc.find("qcom,sm8450") != std::string::npos) return "Qualcomm Snapdragon 8 Gen 1";
-		if (lc.find("qcom,sm6225") != std::string::npos) return "Qualcomm Snapdragon 680";
+		for (const auto& entry : detail::kSocCompatTable) {
+			if (lc.find(entry.compat) != std::string::npos) return std::string(entry.name);
+		}
 	}
 	if (auto model = detail::read_text_file(proc_root / "device-tree" / "model", 256)) {
 		std::string cleaned = detail::trim_copy(*model);
@@ -818,18 +841,9 @@ inline CpuClusterThermalMap map_cpu_cluster_thermals(
 	result.cluster_sensor_keys = ordered_keys;
 
 	for (size_t idx = 0; idx < policies.size(); ++idx) {
-		int sensor_idx = 0;
-		if (ordered_keys.size() == 1) {
-			sensor_idx = 0;
-		} else if (policies.size() == ordered_keys.size()) {
-			sensor_idx = static_cast<int>(idx);
-		} else if (idx == 0) {
-			sensor_idx = 0;
-		} else if (idx + 1 == policies.size()) {
-			sensor_idx = static_cast<int>(ordered_keys.size() - 1);
-		} else {
-			sensor_idx = static_cast<int>(std::min(idx, ordered_keys.size() - 1));
-		}
+		const int sensor_idx = (idx > 0 and idx + 1 == policies.size())
+			? static_cast<int>(ordered_keys.size() - 1)
+			: static_cast<int>(std::min(idx, ordered_keys.size() - 1));
 		for (int cpu_id : policies[idx].cpus) {
 			result.core_to_cluster[cpu_id] = sensor_idx;
 		}
@@ -846,16 +860,7 @@ public:
 	static std::string parse_gpu_name(std::string_view gpuinfo) {
 		const std::string trimmed = detail::trim_copy(gpuinfo);
 		if (trimmed.empty()) return "ARM Mali GPU";
-		std::vector<std::string_view> tokens;
-		std::string_view sv(trimmed);
-		size_t i = 0;
-		while (i < sv.size()) {
-			while (i < sv.size() and (sv[i] == ' ' or sv[i] == '\t' or sv[i] == '\r' or sv[i] == '\n')) ++i;
-			size_t j = i;
-			while (j < sv.size() and sv[j] != ' ' and sv[j] != '\t' and sv[j] != '\r' and sv[j] != '\n') ++j;
-			if (j > i) tokens.push_back(sv.substr(i, j - i));
-			i = j;
-		}
+		const auto tokens = detail::split_ws(trimmed);
 		if (tokens.empty()) return "ARM Mali GPU";
 		if (tokens.size() >= 3 and tokens[0].starts_with("Mali")
 			and detail::parse_int_sv<int>(tokens[1]).has_value()
@@ -946,16 +951,11 @@ public:
 	}
 
 	long long read_mem_clock_mhz() const {
-		if (not has_mif_freq_) return 0;
-		auto v = detail::read_int_file<uint64_t>(mif_freq_path_);
-		return v ? static_cast<long long>(detail::normalize_freq_mhz(*v)) : 0LL;
+		return has_mif_freq_ ? detail::read_freq_mhz(mif_freq_path_) : 0LL;
 	}
 
 	std::optional<long long> read_temp_c() const {
-		if (not has_temp_) return std::nullopt;
-		auto v = detail::read_int_file<int64_t>(temp_path_);
-		if (not v or not is_valid_temp_mc(*v)) return std::nullopt;
-		return static_cast<long long>(*v / 1000);
+		return has_temp_ ? detail::read_temp_c(temp_path_) : std::nullopt;
 	}
 
 private:
@@ -993,44 +993,28 @@ public:
 		std::string s = detail::to_lower_ascii(detail::trim_copy(state_name));
 		while (not s.empty() and s.back() == ':') s.pop_back();
 		if (s.empty()) return false;
-		if (s == "off" or s == "idle" or s == "sleep" or s == "suspend" or s == "suspended"
-			or s == "standby" or s == "retention" or s == "cg" or s == "pg" or s == "0"
-			or s.ends_with("_off") or s.starts_with("off_")
+		if (s.find("off") != std::string::npos
 			or s.find("idle") != std::string::npos
 			or s.find("sleep") != std::string::npos
 			or s.find("suspend") != std::string::npos
 			or s.find("retention") != std::string::npos
-			or s.find("off") != std::string::npos) {
+			or s.find("inactive") != std::string::npos
+			or s.find("non_active") != std::string::npos
+			or s.find("non-active") != std::string::npos) {
 			return false;
 		}
-		if (s == "on" or s == "active" or s == "busy" or s == "running" or s == "awake" or s == "1"
+		return s == "on" or s == "1"
 			or s.ends_with("_on") or s.starts_with("on_")
 			or s.find("active") != std::string::npos
 			or s.find("busy") != std::string::npos
 			or s.find("running") != std::string::npos
-			or s.find("awake") != std::string::npos) {
-			return true;
-		}
-		return false;
+			or s.find("awake") != std::string::npos;
 	}
 
 	static std::optional<PowerStateSample> parse_power_state_times(
 		std::string_view time_text,
 		std::string_view states_text = {}
 	) {
-		auto tokenize = [](std::string_view sv) {
-			std::vector<std::string_view> toks;
-			size_t i = 0;
-			while (i < sv.size()) {
-				while (i < sv.size() and (sv[i] == ' ' or sv[i] == '\t' or sv[i] == '\r' or sv[i] == '\n')) ++i;
-				size_t j = i;
-				while (j < sv.size() and sv[j] != ' ' and sv[j] != '\t' and sv[j] != '\r' and sv[j] != '\n') ++j;
-				if (j > i) toks.push_back(sv.substr(i, j - i));
-				i = j;
-			}
-			return toks;
-		};
-
 		auto has_alpha = [](std::string_view sv) {
 			for (unsigned char c : sv) {
 				if (std::isalpha(c)) return true;
@@ -1047,7 +1031,7 @@ public:
 			if (nl == std::string_view::npos) nl = time_text.size();
 			std::string_view line = time_text.substr(pos, nl - pos);
 			pos = (nl < time_text.size()) ? (nl + 1) : time_text.size();
-			auto toks = tokenize(line);
+			auto toks = detail::split_ws(line);
 			if (toks.size() < 2) continue;
 			auto val = detail::parse_int_sv<uint64_t>(toks.back());
 			if (not val) continue;
@@ -1067,7 +1051,7 @@ public:
 
 		// Format 2: parallel unlabeled values paired with power_state/states
 		if (states_text.empty()) return std::nullopt;
-		auto raw_states = tokenize(states_text);
+		auto raw_states = detail::split_ws(states_text);
 		std::vector<std::string_view> state_names;
 		state_names.reserve(raw_states.size());
 		for (auto tok : raw_states) {
@@ -1078,7 +1062,7 @@ public:
 			}
 			state_names.push_back(tok);
 		}
-		auto raw_vals = tokenize(time_text);
+		auto raw_vals = detail::split_ws(time_text);
 		std::vector<uint64_t> vals;
 		vals.reserve(raw_vals.size());
 		for (auto tok : raw_vals) {
@@ -1177,13 +1161,9 @@ public:
 	}
 
 	void reset() {
-		plat_dir_.clear();
 		cur_freq_path_.clear();
-		min_freq_path_.clear();
-		max_freq_path_.clear();
 		util_path_.clear();
 		time_in_state_path_.clear();
-		states_path_.clear();
 		current_state_path_.clear();
 		cached_states_.clear();
 		mem_path_.clear();
@@ -1207,10 +1187,8 @@ public:
 	const std::string& name() const { return name_; }
 	bool has_util() const { return has_util_; }
 	bool has_freq() const { return has_freq_; }
-	bool has_min_max_freq() const { return not min_freq_path_.empty() or not max_freq_path_.empty(); }
 	bool has_mem() const { return has_mem_; }
 	bool has_mem_freq() const { return has_mem_freq_; }
-	bool has_mif_freq() const { return has_mem_freq_; }
 	bool has_temp() const { return has_temp_; }
 	int64_t temp_max_c() const { return temp_max_c_; }
 
@@ -1222,49 +1200,38 @@ public:
 		}
 		if (not time_in_state_path_.empty()) {
 			if (auto raw = detail::read_text_file(time_in_state_path_)) {
-				std::string states = cached_states_;
-				if (states.empty() and not states_path_.empty()) {
-					if (auto sr = detail::read_text_file(states_path_, 1024)) {
-						states = *sr;
-						cached_states_ = states;
-					}
-				}
-				if (auto cur = parse_power_state_times(*raw, states)) {
-					if (prev_power_state_) {
-						if (cur->total_ms > prev_power_state_->total_ms
-							and cur->active_ms >= prev_power_state_->active_ms
-							and (cur->active_ms - prev_power_state_->active_ms) <= (cur->total_ms - prev_power_state_->total_ms)) {
-							const uint64_t dt = cur->total_ms - prev_power_state_->total_ms;
-							const uint64_t da = cur->active_ms - prev_power_state_->active_ms;
-							const long long pct = std::clamp(
-								static_cast<long long>(std::llround(100.0 * static_cast<double>(da) / static_cast<double>(dt))),
-								0LL, 100LL
-							);
-							prev_power_state_ = *cur;
-							last_util_pct_ = pct;
-							has_util_delta_ = true;
-							return pct;
-						}
-						if (cur->total_ms < prev_power_state_->total_ms
-							or cur->active_ms < prev_power_state_->active_ms
-							or (cur->total_ms > prev_power_state_->total_ms
-								and (cur->active_ms - prev_power_state_->active_ms) > (cur->total_ms - prev_power_state_->total_ms))) {
-							prev_power_state_ = *cur;
-							has_util_delta_ = false;
-						} else {
-							if (not current_state_path_.empty()) {
-								if (auto cur_st = detail::read_text_file(current_state_path_, 128)) {
-									if (not is_active_power_state(*cur_st)) {
-										last_util_pct_ = 0;
-										return 0LL;
-									}
-									return has_util_delta_ ? last_util_pct_ : 100LL;
-								}
-							}
-							return has_util_delta_ ? last_util_pct_ : 0LL;
-						}
-					} else {
+				if (auto cur = parse_power_state_times(*raw, cached_states_)) {
+					if (cur->total_ms > prev_power_state_->total_ms
+						and cur->active_ms >= prev_power_state_->active_ms
+						and (cur->active_ms - prev_power_state_->active_ms) <= (cur->total_ms - prev_power_state_->total_ms)) {
+						const uint64_t dt = cur->total_ms - prev_power_state_->total_ms;
+						const uint64_t da = cur->active_ms - prev_power_state_->active_ms;
+						const long long pct = std::clamp(
+							static_cast<long long>(std::llround(100.0 * static_cast<double>(da) / static_cast<double>(dt))),
+							0LL, 100LL
+						);
 						prev_power_state_ = *cur;
+						last_util_pct_ = pct;
+						has_util_delta_ = true;
+						return pct;
+					}
+					if (cur->total_ms < prev_power_state_->total_ms
+						or cur->active_ms < prev_power_state_->active_ms
+						or (cur->total_ms > prev_power_state_->total_ms
+							and (cur->active_ms - prev_power_state_->active_ms) > (cur->total_ms - prev_power_state_->total_ms))) {
+						prev_power_state_ = *cur;
+						has_util_delta_ = false;
+					} else {
+						if (not current_state_path_.empty()) {
+							if (auto cur_st = detail::read_text_file(current_state_path_, 128)) {
+								if (not is_active_power_state(*cur_st)) {
+									last_util_pct_ = 0;
+									return 0LL;
+								}
+								return has_util_delta_ ? last_util_pct_ : 100LL;
+							}
+						}
+						return has_util_delta_ ? last_util_pct_ : 0LL;
 					}
 				}
 			}
@@ -1280,18 +1247,6 @@ public:
 	unsigned int read_clock_mhz() const {
 		if (not has_freq_) return 0;
 		auto v = detail::read_int_file<uint64_t>(cur_freq_path_);
-		return v ? detail::normalize_freq_mhz(*v) : 0U;
-	}
-
-	unsigned int read_min_clock_mhz() const {
-		if (min_freq_path_.empty()) return 0;
-		auto v = detail::read_int_file<uint64_t>(min_freq_path_);
-		return v ? detail::normalize_freq_mhz(*v) : 0U;
-	}
-
-	unsigned int read_max_clock_mhz() const {
-		if (max_freq_path_.empty()) return 0;
-		auto v = detail::read_int_file<uint64_t>(max_freq_path_);
 		return v ? detail::normalize_freq_mhz(*v) : 0U;
 	}
 
@@ -1322,16 +1277,11 @@ public:
 	}
 
 	long long read_mem_clock_mhz() const {
-		if (not has_mem_freq_) return 0;
-		auto v = detail::read_int_file<uint64_t>(mem_freq_path_);
-		return v ? static_cast<long long>(detail::normalize_freq_mhz(*v)) : 0LL;
+		return has_mem_freq_ ? detail::read_freq_mhz(mem_freq_path_) : 0LL;
 	}
 
 	std::optional<long long> read_temp_c() const {
-		if (not has_temp_) return std::nullopt;
-		auto v = detail::read_int_file<int64_t>(temp_path_);
-		if (not v or not is_valid_temp_mc(*v)) return std::nullopt;
-		return static_cast<long long>(*v / 1000);
+		return has_temp_ ? detail::read_temp_c(temp_path_) : std::nullopt;
 	}
 
 private:
@@ -1484,18 +1434,11 @@ private:
 		const std::filesystem::path& df_dir
 	) {
 		reset();
-		plat_dir_ = plat_dir;
 
 		// 1. Frequency (devfreq Hz or direct kHz)
 		if (not df_dir.empty() and detail::read_int_file<uint64_t>(df_dir / "cur_freq").has_value()) {
 			cur_freq_path_ = df_dir / "cur_freq";
 			has_freq_ = true;
-			if (detail::read_int_file<uint64_t>(df_dir / "min_freq").has_value()) {
-				min_freq_path_ = df_dir / "min_freq";
-			}
-			if (detail::read_int_file<uint64_t>(df_dir / "max_freq").has_value()) {
-				max_freq_path_ = df_dir / "max_freq";
-			}
 		}
 
 		// 2. Utilization (direct sysfs -> power_state/time_in_state_ms delta -> power_state/current)
@@ -1515,7 +1458,6 @@ private:
 			}
 			const auto st_p = ps_dir / "states";
 			if (auto st_raw = detail::read_text_file(st_p, 1024)) {
-				states_path_ = st_p;
 				cached_states_ = *st_raw;
 			}
 			const auto tis_p = ps_dir / "time_in_state_ms";
@@ -1531,7 +1473,7 @@ private:
 			}
 		}
 
-		// 3. GPU memory (pvrsrvkm total_page_count * 4096 -> total_gpu_mem -> /proc/meminfo Gpu:)
+		// 3. Per-device GPU memory (pvrsrvkm total_page_count * 4096 -> total_gpu_mem)
 		auto try_page_count = [&](const std::filesystem::path& p) -> bool {
 			if (detail::read_int_file<uint64_t>(p).has_value()) {
 				mem_path_ = p;
@@ -1569,6 +1511,14 @@ private:
 			mem_source_ = MemSource::Bytes;
 			has_mem_ = true;
 		}
+
+		// Require at least one active per-device GPU metric before falling back to
+		// global /proc/meminfo (which may expose "Gpu: 0 kB" even when pvrsrvkm is unloaded).
+		if (not (has_freq_ or has_util_ or has_mem_)) {
+			reset();
+			return false;
+		}
+
 		if (not has_mem_) {
 			const auto meminfo_p = proc_root / "meminfo";
 			if (auto mi = detail::read_text_file(meminfo_p, 262144)) {
@@ -1578,12 +1528,6 @@ private:
 					has_mem_ = true;
 				}
 			}
-		}
-
-		// Require at least one active GPU driver metric (not just a static DT node + thermal zone)
-		if (not (has_freq_ or has_util_ or has_mem_)) {
-			reset();
-			return false;
 		}
 
 		// 4. Memory controller devfreq (gmc_freq / memss_freq / devfreq_mif)
@@ -1636,13 +1580,9 @@ private:
 		return true;
 	}
 
-	std::filesystem::path plat_dir_;
 	std::filesystem::path cur_freq_path_;
-	std::filesystem::path min_freq_path_;
-	std::filesystem::path max_freq_path_;
 	std::filesystem::path util_path_;
 	std::filesystem::path time_in_state_path_;
-	std::filesystem::path states_path_;
 	std::filesystem::path current_state_path_;
 	std::string cached_states_;
 	std::filesystem::path mem_path_;
@@ -1675,17 +1615,10 @@ public:
 
 	static std::optional<long long> parse_util_percent(std::string_view text) {
 		std::optional<long long> best;
-		size_t i = 0;
-		while (i < text.size()) {
-			while (i < text.size() and (text[i] == ' ' or text[i] == '\t' or text[i] == '\r' or text[i] == '\n')) ++i;
-			size_t j = i;
-			while (j < text.size() and text[j] != ' ' and text[j] != '\t' and text[j] != '\r' and text[j] != '\n') ++j;
-			if (j > i) {
-				auto v = detail::parse_int_sv<long long>(text.substr(i, j - i));
-				if (not v) return std::nullopt;
-				if (not best or *v > *best) best = *v;
-			}
-			i = j;
+		for (auto tok : detail::split_ws(text)) {
+			auto v = detail::parse_int_sv<long long>(tok);
+			if (not v) return std::nullopt;
+			if (not best or *v > *best) best = *v;
 		}
 		return best;
 	}
@@ -1912,10 +1845,7 @@ public:
 	}
 
 	std::optional<long long> read_temp_c() const {
-		if (not has_temp_) return std::nullopt;
-		auto v = detail::read_int_file<int64_t>(temp_path_);
-		if (not v or not is_valid_temp_mc(*v)) return std::nullopt;
-		return static_cast<long long>(*v / 1000);
+		return has_temp_ ? detail::read_temp_c(temp_path_) : std::nullopt;
 	}
 
 private:

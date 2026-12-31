@@ -8,16 +8,16 @@ import functools
 import gzip
 import hashlib
 import http.server
-import importlib.machinery
-import importlib.util
 import io
 import json
 import lzma
 import os
 import pathlib
+import re
 import shutil
 import stat
 import subprocess
+import sys
 import tarfile
 import tempfile
 import threading
@@ -25,16 +25,18 @@ import unittest
 from unittest import mock
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+from tests._helpers import (  # noqa: E402
+    QuietHTTPRequestHandler as QuietHandler,
+    gen_ephemeral_gpg_key as _gen_ephemeral_gpg_key,
+    kill_gpg_agent as _kill_gpg_agent,
+    load_script_module,
+)
 
 
 def _load_build_repo():
-    mod_path = REPO_ROOT / "apt" / "build_repo.py"
-    spec = importlib.util.spec_from_file_location("apt_build_repo", mod_path)
-    if spec is None or spec.loader is None:
-        raise RuntimeError(f"failed to load {mod_path}")
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
+    return load_script_module(REPO_ROOT / "apt" / "build_repo.py", "apt_build_repo")
 
 
 def _make_ar_member(name: str, payload: bytes) -> bytes:
@@ -96,98 +98,6 @@ def _create_synthetic_deb(
     )
     dest.write_bytes(ar_bytes)
     return dest
-
-
-_CACHED_GPG_KEYS: dict[tuple[str, str], tuple[str, pathlib.Path, bytes]] = {}
-_GPG_CACHE_DIR: pathlib.Path | None = None
-
-
-def _kill_gpg_agent(homedir: pathlib.Path) -> None:
-    gpgconf = shutil.which("gpgconf")
-    if gpgconf and homedir.is_dir():
-        subprocess.run([gpgconf, "--homedir", str(homedir), "--kill", "all"], capture_output=True, check=False)
-
-
-def _cleanup_gpg_cache() -> None:
-    global _GPG_CACHE_DIR
-    for _fpr, seed_home, _pub in list(_CACHED_GPG_KEYS.values()):
-        _kill_gpg_agent(seed_home)
-    _CACHED_GPG_KEYS.clear()
-    if _GPG_CACHE_DIR is not None:
-        shutil.rmtree(_GPG_CACHE_DIR, ignore_errors=True)
-        _GPG_CACHE_DIR = None
-
-
-def _gen_ephemeral_gpg_key(
-    gpg: str,
-    gnupg_home: pathlib.Path,
-    email: str,
-    *,
-    slot: str | None = None,
-) -> tuple[str, pathlib.Path]:
-    global _GPG_CACHE_DIR
-    cache_slot = slot if slot is not None else email
-    cache_key = (gpg, cache_slot)
-    if cache_key not in _CACHED_GPG_KEYS:
-        if _GPG_CACHE_DIR is None:
-            _GPG_CACHE_DIR = pathlib.Path(tempfile.mkdtemp(prefix="apt-test-gpg-cache-"))
-            os.chmod(_GPG_CACHE_DIR, 0o700)
-            unittest.addModuleCleanup(_cleanup_gpg_cache)
-        seed_dir_name = hashlib.sha256(cache_slot.encode("utf-8")).hexdigest()[:16]
-        seed_home = _GPG_CACHE_DIR / seed_dir_name
-        seed_home.mkdir(mode=0o700, exist_ok=True)
-        os.chmod(seed_home, 0o700)
-        batch = (
-            "%no-protection\n"
-            "Key-Type: RSA\n"
-            "Key-Length: 2048\n"
-            "Key-Usage: sign\n"
-            "Name-Real: headless-phone Test Key\n"
-            f"Name-Email: {email}\n"
-            "Expire-Date: 0\n"
-            "%commit\n"
-        )
-        gen = subprocess.run(
-            [gpg, "--batch", "--no-tty", "--homedir", str(seed_home), "--gen-key"],
-            input=batch,
-            text=True,
-            capture_output=True,
-            check=False,
-        )
-        if gen.returncode != 0:
-            raise RuntimeError(f"gpg --gen-key failed: {gen.stderr}")
-
-        lst = subprocess.run(
-            [gpg, "--batch", "--no-tty", "--homedir", str(seed_home), "--list-secret-keys", "--with-colons"],
-            text=True,
-            capture_output=True,
-            check=True,
-        )
-        fpr = ""
-        for line in lst.stdout.splitlines():
-            cols = line.split(":")
-            if cols and cols[0] == "fpr" and len(cols) > 9:
-                fpr = cols[9].upper()
-                break
-        if not fpr:
-            raise RuntimeError("failed to extract generated GPG key fingerprint")
-
-        exp = subprocess.run(
-            [gpg, "--batch", "--no-tty", "--homedir", str(seed_home), "--armor", "--export", fpr],
-            capture_output=True,
-            check=True,
-        )
-        _kill_gpg_agent(seed_home)
-        _CACHED_GPG_KEYS[cache_key] = (fpr, seed_home, exp.stdout)
-
-    fpr, seed_home, pub_bytes = _CACHED_GPG_KEYS[cache_key]
-    if gnupg_home.exists():
-        shutil.rmtree(gnupg_home)
-    shutil.copytree(seed_home, gnupg_home, ignore=shutil.ignore_patterns("S.*"))
-    os.chmod(gnupg_home, 0o700)
-    pub_key = gnupg_home.parent / f"{email.split('@')[0]}.asc"
-    pub_key.write_bytes(pub_bytes)
-    return fpr, pub_key
 
 
 class TestAptRepoBuilder(unittest.TestCase):
@@ -417,10 +327,6 @@ class TestAptRepoBuilder(unittest.TestCase):
         gpg = shutil.which("gpg")
         if not gpg or os.name == "nt":
             self.skipTest("POSIX gpg required for live-fetch authentication test")
-
-        class QuietHandler(http.server.SimpleHTTPRequestHandler):
-            def log_message(self, format: str, *args: object) -> None:  # noqa: A002
-                pass
 
         with tempfile.TemporaryDirectory(prefix="apt-live-sync-") as td:
             tmp = pathlib.Path(td)
@@ -765,7 +671,7 @@ class TestAptRepoBuilder(unittest.TestCase):
             self.assertEqual(list(state.iterdir()), [])
 
     def test_kernel_version_pruning_and_deb_version_ordering(self) -> None:
-        mod = _load_build_repo()
+        mod = self.mod
         # Verify exact Debian Policy §5.6.12 ordering including `~` pre-releases
         self.assertLess(mod.compare_deb_versions("0.7.0~git20261226.abc", "0.7.0"), 0)
         self.assertLess(mod.compare_deb_versions("0.7.0", "0.7.0-2"), 0)
@@ -802,15 +708,8 @@ class TestAptRepoBuilder(unittest.TestCase):
             self.assertEqual(len(res["pruned_kernels"]), 3)
 
     def test_r2_publisher_three_phase_ordering_idempotency_and_prune(self) -> None:
-        pub_spec = importlib.util.spec_from_file_location("apt_publish_r2", REPO_ROOT / "apt" / "publish_r2.py")
-        assert pub_spec and pub_spec.loader
-        pub = importlib.util.module_from_spec(pub_spec)
-        pub_spec.loader.exec_module(pub)
-
-        usage_spec = importlib.util.spec_from_file_location("apt_repo_usage", REPO_ROOT / "apt" / "repo_usage.py")
-        assert usage_spec and usage_spec.loader
-        usage = importlib.util.module_from_spec(usage_spec)
-        usage_spec.loader.exec_module(usage)
+        pub = load_script_module(REPO_ROOT / "apt" / "publish_r2.py", "apt_publish_r2")
+        usage = load_script_module(REPO_ROOT / "apt" / "repo_usage.py", "apt_repo_usage")
         queries = usage.build_queries("headless_phone_repo_usage", 30)
         self.assertIn("by_package", queries)
         with self.assertRaises(ValueError):
@@ -977,12 +876,10 @@ class TestAptRepoBuilder(unittest.TestCase):
             cfg_abort.write_bytes(packaged_bootctrl)
 
             # 4. While the sentinel is present (e.g. power loss mid-upgrade), mark-boot-ok refuses devinfo writes
-            mbo_path = REPO_ROOT / "rootfs/overlay/usr/local/sbin/mark-boot-ok"
-            mbo_loader = importlib.machinery.SourceFileLoader("mark_boot_ok_sentinel_test", str(mbo_path))
-            mbo_spec = importlib.util.spec_from_loader(mbo_loader.name, mbo_loader)
-            assert mbo_spec is not None
-            mbo = importlib.util.module_from_spec(mbo_spec)
-            mbo_loader.exec_module(mbo)
+            mbo = load_script_module(
+                REPO_ROOT / "rootfs/overlay/usr/local/sbin/mark-boot-ok",
+                "mark_boot_ok_sentinel_test",
+            )
             devinfo_cfg = {
                 "BOOTCTRL_BACKEND": "devinfo",
                 "BOOT_DEVICE": "14700000.ufs",
@@ -993,9 +890,9 @@ class TestAptRepoBuilder(unittest.TestCase):
             none_cfg = {**devinfo_cfg, "BOOTCTRL_BACKEND": "none", "BOOTCTRL_ALLOW_BOOTLOADERS": ""}
             with (
                 mock.patch.object(mbo, "STATE_DIR", root_abort / "var/lib/headless-phone"),
-                mock.patch.object(mbo, "read_config", return_value=devinfo_cfg),
-                mock.patch.object(mbo, "read_slot_suffix", return_value="_b"),
-                mock.patch.object(mbo, "read_bootloader_version_detailed") as bl_mock,
+                mock.patch.object(mbo._bc, "read_config", return_value=devinfo_cfg),
+                mock.patch.object(mbo._bc, "read_slot_suffix", return_value="_b"),
+                mock.patch.object(mbo._bc, "read_bootloader_version_detailed") as bl_mock,
             ):
                 self.assertEqual(mbo.main([]), 0)
                 bl_mock.assert_not_called()
@@ -1003,10 +900,10 @@ class TestAptRepoBuilder(unittest.TestCase):
             # 5. Concurrent postinst removing the sentinel after restoring none cannot leave mark-boot-ok using stale devinfo
             with (
                 mock.patch.object(mbo, "STATE_DIR", root_fresh / "var/lib/headless-phone"),
-                mock.patch.object(mbo, "read_config", side_effect=[devinfo_cfg, none_cfg]),
-                mock.patch.object(mbo, "read_slot_suffix", return_value="_b"),
+                mock.patch.object(mbo._bc, "read_config", side_effect=[devinfo_cfg, none_cfg]),
+                mock.patch.object(mbo._bc, "read_slot_suffix", return_value="_b"),
                 mock.patch.object(mbo, "_sync_apt_pins_best_effort"),
-                mock.patch.object(mbo, "read_bootloader_version_detailed") as bl_mock,
+                mock.patch.object(mbo._bc, "read_bootloader_version_detailed") as bl_mock,
             ):
                 self.assertEqual(mbo.main([]), 0)
                 bl_mock.assert_not_called()
@@ -1016,12 +913,10 @@ class TestAptRepoBuilder(unittest.TestCase):
             self.assertFalse(sentinel_abort.exists())
 
             # 6. Legacy <= v0.6.0 APT migration pre-adoption skips bootctrl.conf none->devinfo transition
-            mig_path = REPO_ROOT / "packages/migrate/headless_apt_migrate.py"
-            mig_loader = importlib.machinery.SourceFileLoader("headless_apt_migrate_bootctrl_test", str(mig_path))
-            mig_spec = importlib.util.spec_from_loader(mig_loader.name, mig_loader)
-            assert mig_spec is not None
-            mig = importlib.util.module_from_spec(mig_spec)
-            mig_loader.exec_module(mig)
+            mig = load_script_module(
+                REPO_ROOT / "packages/migrate/headless_apt_migrate.py",
+                "headless_apt_migrate_bootctrl_test",
+            )
             root_legacy = base / "root_legacy"
             cfg_legacy = root_legacy / "etc/headless-phone/bootctrl.conf"
             cfg_legacy.parent.mkdir(parents=True)
@@ -1052,6 +947,507 @@ class TestAptRepoBuilder(unittest.TestCase):
             )
             self.assertEqual(cfg_legacy.read_bytes(), old_none)
             self.assertFalse((legacy_state / "pre-apt-conffiles-device.json").exists())
+
+
+class TestAptRepoSecurityAndRegressionFixes(unittest.TestCase):
+    """Targeted regression tests for APT repo, R2 publisher, migration, and packaging fixes."""
+
+    @staticmethod
+    def _load_mod(name: str, path: pathlib.Path):
+        return load_script_module(path, name)
+
+    def test_bug292_clearsigned_inrelease_rejects_unsigned_wrapper_text(self) -> None:
+        apt_repo = self._load_mod("apt_repo_bug292", REPO_ROOT / "apt/build_repo.py")
+        gpg = shutil.which("gpg")
+        assert gpg is not None
+        with tempfile.TemporaryDirectory(prefix="bug292-") as td:
+            base = pathlib.Path(td)
+            gnupg_home = base / "gnupg"
+            fpr, pub_path = _gen_ephemeral_gpg_key(gpg, gnupg_home, "bug292@example.invalid")
+            _got_fpr, pub_bytes = apt_repo.validate_and_export_public_key(
+                pub_path, expected_fpr=fpr
+            )
+            rel_file = base / "Release"
+            rel_file.write_text("Origin: headless-phone\nSuite: trixie\n", encoding="utf-8")
+            _rel_gpg, inrel = apt_repo.sign_release(
+                rel_file,
+                gpg_key_id=fpr,
+                gpg_homedir=gnupg_home,
+            )
+            valid_bytes = inrel.read_bytes()
+            extracted = apt_repo.verify_and_extract_inrelease(
+                valid_bytes, public_key_bytes=pub_bytes, expected_fpr=fpr
+            )
+            self.assertIn("Suite: trixie", extracted)
+            # Leading or trailing unsigned text outside PGP SIGNED MESSAGE MUST fail closed.
+            for tampered in (
+                b"Injected: header\n" + valid_bytes,
+                valid_bytes + b"\nInjected: trailer\n",
+            ):
+                with self.assertRaisesRegex(RuntimeError, "wrapper|clearsigned|unsigned"):
+                    apt_repo.verify_and_extract_inrelease(
+                        tampered, public_key_bytes=pub_bytes, expected_fpr=fpr
+                    )
+
+    def test_bug108_by_hash_generations_rejects_corrupt_and_non_dict_entries(self) -> None:
+        apt_repo = self._load_mod("apt_repo_bug108", REPO_ROOT / "apt/build_repo.py")
+        with tempfile.TemporaryDirectory(prefix="bug108-") as td:
+            cf = pathlib.Path(td)
+            sha256_dir = cf / "dists/trixie/main/binary-arm64/by-hash/SHA256"
+            sha256_dir.mkdir(parents=True)
+            manifest = cf / "dists/trixie/main/binary-arm64/by-hash-generations.json"
+
+            # Non-dict root JSON must fail cleanly with ValueError.
+            manifest.write_text("[]", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                apt_repo._load_prior_by_hash_generations(
+                    cf, suite="trixie", bin_rel="main/binary-arm64", max_prior=2
+                )
+
+            # Non-dict item inside a generation list must fail cleanly with ValueError (never AttributeError).
+            manifest.write_text(json.dumps({"generations": [["not-a-dict"]]}), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                apt_repo._load_prior_by_hash_generations(
+                    cf, suite="trixie", bin_rel="main/binary-arm64", max_prior=2
+                )
+
+            # Swapped/corrupted SHA512 pair must fail closed.
+            blob = b"Packages-content"
+            h = apt_repo.compute_hashes(blob)
+            (sha256_dir / h["sha256"]).write_bytes(blob)
+            sha512_dir = cf / "dists/trixie/main/binary-arm64/by-hash/SHA512"
+            sha512_dir.mkdir(parents=True)
+            (sha512_dir / h["sha512"]).write_bytes(b"DIFFERENT-BYTES")
+            manifest.write_text(
+                json.dumps({"generations": [[{"name": "Packages", "sha256": h["sha256"], "sha512": h["sha512"], "size": len(blob)}]]}),
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(RuntimeError, "SHA512 mismatch"):
+                apt_repo._load_prior_by_hash_generations(
+                    cf, suite="trixie", bin_rel="main/binary-arm64", max_prior=2
+                )
+
+    def test_bug111_ar_parser_rejects_negative_or_oversized_member(self) -> None:
+        apt_repo = self._load_mod("apt_repo_bug111", REPO_ROOT / "apt/build_repo.py")
+        # Negative size field in ar member header
+        bad_neg = b"!<arch>\n" + b"control.tar.xz  " + b"0           " + b"0     " + b"0     " + b"100644  " + b"-5        " + b"`\n"
+        with self.assertRaises(ValueError):
+            apt_repo._iter_ar_members(bad_neg, "neg.deb")
+        # Truncated member (declared size > remaining archive bytes)
+        bad_big = b"!<arch>\n" + b"control.tar.xz  " + b"0           " + b"0     " + b"0     " + b"100644  " + b"999999    " + b"`\n" + b"short"
+        with self.assertRaises(ValueError):
+            apt_repo._iter_ar_members(bad_big, "big.deb")
+
+    def test_bug114_duplicate_package_coordinates_in_existing_packages_rejected(self) -> None:
+        apt_repo = self._load_mod("apt_repo_bug114", REPO_ROOT / "apt/build_repo.py")
+        dup_idx = (
+            "Package: headless-btop\nVersion: 1.4.8-1\nArchitecture: arm64\n"
+            f"Filename: pool/main/h/headless-btop/a.deb\nSize: 10\nSHA256: {'a' * 64}\n\n"
+            "Package: headless-btop\nVersion: 1.4.8-1\nArchitecture: arm64\n"
+            f"Filename: pool/main/h/headless-btop/a.deb\nSize: 10\nSHA256: {'b' * 64}\n"
+        )
+        with self.assertRaisesRegex(ValueError, "duplicate package coordinates"):
+            apt_repo.parse_packages_entries(dup_idx)
+
+    def test_bug106_107_112_113_publish_r2_multipart_etag_and_list_parsing(self) -> None:
+        pub = self._load_mod("publish_r2_regs", REPO_ROOT / "apt/publish_r2.py")
+        # Verify canonical query encoding & SigV4 headers work with special chars (BUG112)
+        url, headers = pub.build_sigv4_headers(
+            method="GET",
+            endpoint_url="https://example.r2.cloudflarestorage.com",
+            path="/bucket/apt/pool/a+b~c.deb",
+            query_params={"list-type": "2", "prefix": "apt/"},
+            payload_sha256=hashlib.sha256(b"").hexdigest(),
+            access_key="AKIA",
+            secret_key="SECRET",
+        )
+        self.assertIn("a%2Bb~c.deb", url)
+        self.assertIn("AWS4-HMAC-SHA256 ", headers["authorization"])
+
+        # Multipart ETag (with hyphen) MUST NOT match local MD5 and MUST trigger upload (BUG106/107)
+        store: dict[str, tuple[bytes, str]] = {}
+        uploaded: list[str] = []
+
+        class MultipartHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, _fmt: str, *_args) -> None:
+                pass
+
+            def do_GET(self) -> None:
+                xml = (
+                    '<?xml version="1.0" encoding="UTF-8"?>'
+                    "<ListBucketResult><IsTruncated>false</IsTruncated>"
+                    '<Contents><Key>apt/index.html</Key><ETag>"deadbeefdeadbeefdeadbeefdeadbeef-2"</ETag></Contents>'
+                    "</ListBucketResult>"
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(xml)))
+                self.end_headers()
+                self.wfile.write(xml)
+
+            def do_PUT(self) -> None:
+                key = self.path.lstrip("/").split("/", 1)[1]
+                body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+                store[key] = (body, self.headers.get("Cache-Control", ""))
+                uploaded.append(key)
+                self.send_response(200)
+                self.end_headers()
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), MultipartHandler)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            with tempfile.TemporaryDirectory(prefix="r2-mp-") as td:
+                stage = pathlib.Path(td)
+                (stage / "index.html").write_bytes(b"<html>new</html>")
+                client = pub.R2Client(
+                    endpoint_url=f"http://127.0.0.1:{srv.server_port}",
+                    bucket="bkt",
+                    access_key="AKIA",
+                    secret_key="SECRET",
+                )
+                summary = pub.publish_directory(client=client, source_dir=stage, prefix="apt", prune=False)
+                self.assertIn("apt/index.html", uploaded)
+                self.assertIn("apt/index.html", [item["key"] for item in summary["uploaded"]])
+                self.assertEqual(summary["skipped"], [])
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_bug289_and_bug099_cli_empty_arg_validation(self) -> None:
+        sync_sh = REPO_ROOT / "rootfs/overlay/usr/local/sbin/apt-repo-sync"
+        for argv in (["--root", ""], ["--root"]):
+            res = subprocess.run(["bash", str(sync_sh), *argv], capture_output=True, text=True)
+            self.assertEqual(res.returncode, 2, f"apt-repo-sync {argv}: {res.stderr}")
+        mig_sh = REPO_ROOT / "packages/migrate/headless-migrate-apt"
+        for argv in (["--repo-url", ""], ["--repo-url"], ["--suite", ""], ["--suite"]):
+            res = subprocess.run(["bash", str(mig_sh), *argv], capture_output=True, text=True)
+            self.assertEqual(res.returncode, 2, f"headless-migrate-apt {argv}: {res.stderr}")
+
+    def test_bug094_and_bug101_apt_migrate_state_lifecycle_and_corrupt_stash(self) -> None:
+        mig = self._load_mod("apt_mig_regs", REPO_ROOT / "packages/migrate/headless_apt_migrate.py")
+        with tempfile.TemporaryDirectory(prefix="apt-mig-reg-") as td:
+            root = pathlib.Path(td)
+            state = root / "var/lib/headless-phone"
+            state.mkdir(parents=True)
+            # BUG094: when ONLY apt-managed.sha256 exists, postinst-system must leave it for postinst-device!
+            legacy_sha = state / "apt-managed.sha256"
+            legacy_sha.write_text(f"{hashlib.sha256(b'stock').hexdigest()}  /etc/apt/sources.list.d/headless-phone.sources\n", encoding="utf-8")
+            self.assertEqual(mig.main(["--root", str(root), "--phase", "postinst-system"]), 0)
+            self.assertTrue(legacy_sha.is_file(), "postinst-system must preserve apt-managed.sha256 for postinst-device")
+            self.assertEqual(mig.main(["--root", str(root), "--phase", "postinst-device"]), 0)
+            self.assertFalse(legacy_sha.exists(), "postinst-device must clean up apt-managed.sha256")
+
+            # BUG101: invalid UTF-8 or non-dict pre-apt stash manifest must fail closed & preserve file!
+            bad_stash = state / "pre-apt-conffiles-system.json"
+            bad_stash.write_bytes(b"\xff\xfenot-utf8")
+            rc = mig.main(["--root", str(root), "--phase", "abort-system"])
+            self.assertNotEqual(rc, 0)
+            self.assertTrue(bad_stash.is_file(), "corrupt stash manifest must NOT be unlinked on error")
+
+    def test_bug079_device_deb_ignores_leaked_verification_env(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="bug079-") as td:
+            out = pathlib.Path(td)
+            res = subprocess.run(
+                [
+                    "bash",
+                    str(REPO_ROOT / "packages/device/build-deb.sh"),
+                    "--device",
+                    "xun",
+                    "--version",
+                    "0.7.0~ut1",
+                    "--skip-runtimes",
+                    str(out),
+                ],
+                env={
+                    **os.environ,
+                    "DEVICE_VERIFICATION_STATUS": "verified",
+                    "BOOTCTRL_BACKEND": "devinfo",
+                    "BOOTCTRL_ALLOW_BOOTLOADERS": "leaked-bl",
+                },
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            self.assertEqual(res.returncode, 0)
+            debs = list(out.glob("headless-phone-device-xun_*.deb"))
+            self.assertEqual(len(debs), 1)
+            extracted = out / "ext"
+            subprocess.run(["dpkg-deb", "-x", str(debs[0]), str(extracted)], check=True)
+            bc = (extracted / "etc/headless-phone/bootctrl.conf").read_text(encoding="utf-8")
+            self.assertIn("BOOTCTRL_BACKEND=none\n", bc)
+            self.assertIn("BOOTCTRL_ALLOW_BOOTLOADERS=\n", bc)
+
+    def test_bug089_and_bug294_versioned_kernel_preinst_and_modules_sha256_verify(self) -> None:
+        apt_repo = self._load_mod("apt_repo_bug294", REPO_ROOT / "apt/build_repo.py")
+        with tempfile.TemporaryDirectory(prefix="bug089-") as td:
+            base = pathlib.Path(td)
+            boot_dir = base / "boot"
+            boot_dir.mkdir()
+            kver = "6.1.0-ut89"
+            (boot_dir / "boot.img").write_bytes(b"boot")
+            (boot_dir / "vendor_boot.img").write_bytes(b"vboot")
+            (boot_dir / "dtbo.img").write_bytes(b"dtbo")
+            mod_tar = boot_dir / f"modules-{kver}.tar.zst"
+            tbuf = io.BytesIO()
+            with tarfile.open(fileobj=tbuf, mode="w", format=tarfile.PAX_FORMAT) as tf:
+                dep = b"kernel/x.ko:\n"
+                ti_dep = tarfile.TarInfo(name=f"lib/modules/{kver}/modules.dep")
+                ti_dep.size = len(dep)
+                ti_dep.mode = 0o644
+                tf.addfile(ti_dep, io.BytesIO(dep))
+                ko = b"fake-ko"
+                ti = tarfile.TarInfo(name=f"lib/modules/{kver}/kernel/x.ko")
+                ti.size = len(ko)
+                ti.mode = 0o644
+                tf.addfile(ti, io.BytesIO(ko))
+            subprocess.run(["zstd", "-q", "-o", str(mod_tar)], input=tbuf.getvalue(), check=True)
+            (boot_dir / "boot-manifest.json").write_text(
+                json.dumps({"schema_version": 1, "device": "raven", "kernel_release": kver, "images": [
+                    {"partition": p, "file": f"{p}.img", "size": len((boot_dir / f"{p}.img").read_bytes()),
+                     "sha256": hashlib.sha256((boot_dir / f"{p}.img").read_bytes()).hexdigest()}
+                    for p in ("boot", "vendor_boot", "dtbo")
+                ]}) + "\n",
+                encoding="utf-8",
+            )
+            sums = [
+                f"{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.name}"
+                for p in sorted((boot_dir / "boot.img", boot_dir / "vendor_boot.img", boot_dir / "dtbo.img", mod_tar, boot_dir / "boot-manifest.json"), key=lambda x: x.name)
+            ]
+            (boot_dir / "SHA256SUMS.txt").write_text("\n".join(sums) + "\n", encoding="utf-8")
+            out = base / "out"
+            out.mkdir()
+            subprocess.run(
+                ["bash", str(REPO_ROOT / "packages/kernel/build-deb.sh"),
+                 "--device", "raven", "--version", "0.7.0~ut89", "--boot-dir", str(boot_dir), str(out)],
+                check=True, capture_output=True, text=True,
+            )
+            ver_debs = list(out.glob(f"headless-phone-kernel-raven-{kver}_*.deb"))
+            self.assertEqual(len(ver_debs), 1)
+            ctrl_dir = base / "ctrl"
+            subprocess.run(["dpkg-deb", "-e", str(ver_debs[0]), str(ctrl_dir)], check=True)
+            preinst = (ctrl_dir / "preinst").read_text(encoding="utf-8")
+            # BUG089: guard against empty/whitespace modules.sha256 and fall back to .ko* hash comparison!
+            self.assertIn('if [ -n "$OLD_SHA" ]; then', preinst)
+            self.assertIn(f'elif [ -d "/usr/lib/modules/{kver}" ]; then', preinst)
+            # BUG294: _verify_deb_kernel_payload verifies real modules.sha256 inside .deb!
+            deb_bytes = ver_debs[0].read_bytes()
+            ctrl_fields = apt_repo.parse_control_fields(apt_repo.read_deb_control(ver_debs[0]))
+            declared_mod_sha = ctrl_fields.get("X-Headless-Modules-Sha256", "")
+            is_ver, verified_sha = apt_repo._verify_deb_kernel_payload(
+                deb_bytes,
+                pkg=f"headless-phone-kernel-raven-{kver}",
+                arch="arm64",
+                deb_label=ver_debs[0].name,
+                declared_modules_sha256=declared_mod_sha,
+            )
+            self.assertTrue(is_ver)
+            self.assertEqual(len(verified_sha), 64)
+            # Tampered declared X-Headless-Modules-Sha256 MUST fail closed!
+            with self.assertRaisesRegex(ValueError, "X-Headless-Modules-Sha256|mismatch"):
+                apt_repo._verify_deb_kernel_payload(
+                    deb_bytes,
+                    pkg=f"headless-phone-kernel-raven-{kver}",
+                    arch="arm64",
+                    deb_label=ver_debs[0].name,
+                    declared_modules_sha256="0" * 64,
+                )
+
+    def test_pkg_common_version_resolution(self) -> None:
+        pkg_common = REPO_ROOT / "packages/_pkg_common.sh"
+        versions_env = (REPO_ROOT / "packages/VERSIONS.env").read_text(encoding="utf-8")
+        m_next = re.search(r'^HEADLESS_NEXT_RELEASE="([^"]+)"$', versions_env, re.MULTILINE)
+        self.assertIsNotNone(m_next, "HEADLESS_NEXT_RELEASE missing from packages/VERSIONS.env")
+        expected_next = m_next.group(1)
+
+        clean_env = {k: v for k, v in os.environ.items() if k not in ("HEADLESS_PKG_VERSION", "HEADLESS_VERSION", "HEADLESS_NEXT_RELEASE")}
+        ver_res = subprocess.run(
+            ["bash", "-euo", "pipefail", "-c", 'source "$1"; resolve_headless_pkg_version "$2"', "_", str(pkg_common), str(REPO_ROOT)],
+            env=clean_env, capture_output=True, text=True, check=True,
+        )
+        resolved_ver = ver_res.stdout.strip()
+        self.assertRegex(resolved_ver, rf"^{re.escape(expected_next)}~git\d{{12}}\.[0-9a-f]+$")
+        if shutil.which("dpkg"):
+            self.assertEqual(subprocess.run(["dpkg", "--compare-versions", resolved_ver, "gt", "0.8.0"], check=False).returncode, 0)
+            self.assertEqual(subprocess.run(["dpkg", "--compare-versions", resolved_ver, "lt", expected_next], check=False).returncode, 0)
+
+        with tempfile.TemporaryDirectory(prefix="headless-pkg-ver-") as td:
+            fail_ver = subprocess.run(
+                ["bash", "-euo", "pipefail", "-c", 'source "$1"; resolve_headless_pkg_version "$2"', "_", str(pkg_common), td],
+                env=clean_env, capture_output=True, text=True,
+            )
+            self.assertNotEqual(fail_ver.returncode, 0)
+
+    def test_pkg_common_kernel_manifest_integrity_and_release_bundle(self) -> None:
+        pkg_common = REPO_ROOT / "packages/_pkg_common.sh"
+        kver = "6.1.145-ut"
+        with tempfile.TemporaryDirectory(prefix="headless-pkg-manifest-") as td:
+            base = pathlib.Path(td)
+
+            def _make_boot_dir(name: str, *, with_release_extras: bool = False) -> pathlib.Path:
+                bd = base / name
+                bd.mkdir()
+                (bd / "boot.img").write_bytes(b"BOOTDATA")
+                (bd / f"modules-{kver}.tar.zst").write_bytes(b"MODTAR")
+                (bd / "boot-manifest.json").write_text(
+                    json.dumps({
+                        "schema_version": 1,
+                        "device": "raven",
+                        "kernel_release": kver,
+                        "images": [{"partition": "boot", "file": "boot.img", "size": 8, "sha256": hashlib.sha256(b"BOOTDATA").hexdigest()}],
+                    }) + "\n",
+                    encoding="utf-8",
+                )
+                rel_files = ["boot.img", "boot-manifest.json", f"modules-{kver}.tar.zst"]
+                if with_release_extras:
+                    (bd / "sources" / "patches").mkdir(parents=True)
+                    (bd / "sources" / "device.env").write_text('DEVICE_SOC="gs101"\n', encoding="utf-8")
+                    (bd / "sources" / "patches" / "0001-fix.patch").write_text("diff\n", encoding="utf-8")
+                    (bd / "licenses").mkdir()
+                    (bd / "licenses" / "GPL-2.0.txt").write_text("GPL\n", encoding="utf-8")
+                    (bd / "SOURCES-AND-LICENSES.txt").write_text("notice\n", encoding="utf-8")
+                    rel_files.extend([
+                        "SOURCES-AND-LICENSES.txt",
+                        "licenses/GPL-2.0.txt",
+                        "sources/device.env",
+                        "sources/patches/0001-fix.patch",
+                    ])
+                sums = [
+                    f"{hashlib.sha256((bd / f).read_bytes()).hexdigest()}  {f}"
+                    for f in rel_files
+                ]
+                (bd / "SHA256SUMS.txt").write_text("\n".join(sums) + "\n", encoding="utf-8")
+                return bd
+
+            def _run_parse(bd: pathlib.Path) -> subprocess.CompletedProcess[str]:
+                return subprocess.run(
+                    [
+                        "bash", "-euo", "pipefail", "-c",
+                        'source "$1"; pkg_kernel_parse_manifest "$2" raven; printf "%s|%s|%s\\n" "$KVER" "$KVER_PKG" "$IMG_FILES"',
+                        "_", str(pkg_common), str(bd),
+                    ],
+                    capture_output=True, text=True,
+                )
+
+            # Release-shaped CI boot bundle with sources/ and licenses/ subdirs passes cleanly.
+            rel_bd = _make_boot_dir("release-ok", with_release_extras=True)
+            rel_res = _run_parse(rel_bd)
+            self.assertEqual(rel_res.returncode, 0, rel_res.stderr)
+            self.assertEqual(rel_res.stdout.strip(), f"{kver}|{kver}|boot.img")
+
+            # Missing modules tarball or boot-manifest.json from SHA256SUMS.txt -> rejected
+            for tag, omit in (("no-mod-sum", "modules-"), ("no-man-sum", "boot-manifest.json")):
+                bd_miss = _make_boot_dir(tag)
+                (bd_miss / "SHA256SUMS.txt").write_text(
+                    "\n".join(ln for ln in (bd_miss / "SHA256SUMS.txt").read_text(encoding="utf-8").splitlines() if omit not in ln) + "\n",
+                    encoding="utf-8",
+                )
+                self.assertNotEqual(_run_parse(bd_miss).returncode, 0, tag)
+
+            # Duplicate SHA256SUMS.txt entry -> rejected
+            bd_dup = _make_boot_dir("dup-sum")
+            orig_sums = (bd_dup / "SHA256SUMS.txt").read_text(encoding="utf-8")
+            (bd_dup / "SHA256SUMS.txt").write_text(orig_sums + orig_sums.splitlines()[0] + "\n", encoding="utf-8")
+            self.assertNotEqual(_run_parse(bd_dup).returncode, 0)
+
+            # Unsafe paths & unexpected subdirs in SHA256SUMS.txt (backed by real files & matching digests) -> rejected
+            (base / "escape").write_bytes(b"ESCAPED")
+            esc_sha = hashlib.sha256(b"ESCAPED").hexdigest()
+            for tag, bad_name, expected_err in (
+                ("dotdot", "../escape", "unexpected subdirectory"),
+                ("sources-dotdot", "sources/../escape", "unsafe path component"),
+                ("unexpected-subdir", "sub/boot.img", "unexpected subdirectory"),
+                ("dash", "-flag.img", "unsafe SHA256SUMS.txt entry"),
+            ):
+                bd_bad = _make_boot_dir(f"bad-sum-{tag}")
+                if tag == "sources-dotdot":
+                    (bd_bad / "sources").mkdir()
+                    (bd_bad / "escape").write_bytes(b"ESCAPED")
+                elif tag == "unexpected-subdir":
+                    (bd_bad / "sub").mkdir()
+                    (bd_bad / "sub" / "boot.img").write_bytes(b"ESCAPED")
+                elif tag == "dash":
+                    (bd_bad / "-flag.img").write_bytes(b"ESCAPED")
+                (bd_bad / "SHA256SUMS.txt").write_text(
+                    (bd_bad / "SHA256SUMS.txt").read_text(encoding="utf-8") + f"{esc_sha}  {bad_name}\n",
+                    encoding="utf-8",
+                )
+                bad_res = _run_parse(bd_bad)
+                self.assertNotEqual(bad_res.returncode, 0, tag)
+                self.assertIn(expected_err, bad_res.stderr, tag)
+
+            # Symlinked artifact OR symlinked parent directory under sources/ -> rejected
+            bd_sym = _make_boot_dir("sym-boot")
+            real_target = base / "real-boot.img"
+            real_target.write_bytes(b"BOOTDATA")
+            (bd_sym / "boot.img").unlink()
+            (bd_sym / "boot.img").symlink_to(real_target)
+            sym_res = _run_parse(bd_sym)
+            self.assertNotEqual(sym_res.returncode, 0)
+            self.assertIn("non-symlink regular file", sym_res.stderr)
+
+            bd_symdir = _make_boot_dir("sym-sources")
+            ext_dir = base / "ext-sources"
+            ext_dir.mkdir()
+            ext_env = ext_dir / "device.env"
+            ext_env.write_text("x\n", encoding="utf-8")
+            ext_sha = hashlib.sha256(ext_env.read_bytes()).hexdigest()
+            (bd_symdir / "sources").symlink_to(ext_dir)
+            (bd_symdir / "SHA256SUMS.txt").write_text(
+                (bd_symdir / "SHA256SUMS.txt").read_text(encoding="utf-8")
+                + f"{ext_sha}  sources/device.env\n",
+                encoding="utf-8",
+            )
+            symdir_res = _run_parse(bd_symdir)
+            self.assertNotEqual(symdir_res.returncode, 0)
+            self.assertIn("non-symlink directory", symdir_res.stderr)
+
+    def test_pkg_common_spaces_in_checkout_and_read_list_file(self) -> None:
+        pkg_common = REPO_ROOT / "packages/_pkg_common.sh"
+        with tempfile.TemporaryDirectory(prefix="headless-pkg-paths-") as td:
+            base = pathlib.Path(td)
+
+            # pkg_read_list_file succeeds under set -e on comments-only and trailing-comment/blank files.
+            comments_only = base / "comments.txt"
+            comments_only.write_text("# comment 1\n\n# trailing comment", encoding="utf-8")
+            mixed = base / "mixed.txt"
+            mixed.write_text("pkg-a # inline\n# trailing comment\n\n", encoding="utf-8")
+            rl_res = subprocess.run(
+                [
+                    "bash", "-euo", "pipefail", "-c",
+                    'source "$1"; a=(); pkg_read_list_file "$2" a; b=(); pkg_read_list_file "$3" b; printf "%d|%s\\n" "${#a[@]}" "${b[*]}"',
+                    "_", str(pkg_common), str(comments_only), str(mixed),
+                ],
+                capture_output=True, text=True, check=True,
+            )
+            self.assertEqual(rl_res.stdout.strip(), "0|pkg-a")
+
+            # pkg_stage_system_common handles checkout paths containing spaces and preserves nullglob.
+            spaced_repo = base / "repo with spaces"
+            shutil.copytree(REPO_ROOT / "rootfs/overlay", spaced_repo / "rootfs/overlay", symlinks=True)
+            shutil.copytree(REPO_ROOT / "rootfs/arch/overlay", spaced_repo / "rootfs/arch/overlay", symlinks=True)
+            shutil.copytree(REPO_ROOT / "packages/migrate", spaced_repo / "packages/migrate", symlinks=True)
+            for distro, expect_net in (("debian", True), ("arch", False)):
+                pkg_root = base / f"stage-{distro}"
+                for d in (
+                    "usr/bin", "usr/sbin", "usr/lib/headless-phone",
+                    "usr/lib/systemd/system", "usr/lib/systemd/system.conf.d",
+                    "usr/lib/systemd/journald.conf.d", "usr/lib/systemd/logind.conf.d",
+                    "usr/lib/systemd/network", "usr/lib/udev/rules.d",
+                    "usr/lib/sysctl.d", "usr/lib/tmpfiles.d", "usr/lib/modules-load.d",
+                ):
+                    (pkg_root / d).mkdir(parents=True)
+                st_res = subprocess.run(
+                    [
+                        "bash", "-euo", "pipefail", "-c",
+                        'source "$1"; shopt -u nullglob; pkg_stage_system_common "$2" "$3" "$4"; shopt -q nullglob && echo NG=on || echo NG=off',
+                        "_", str(pkg_common), distro, str(spaced_repo), str(pkg_root),
+                    ],
+                    capture_output=True, text=True, check=True,
+                )
+                self.assertEqual(st_res.stdout.strip(), "NG=off")
+                staged_net = {p.name for p in (pkg_root / "usr/lib/systemd/network").iterdir()}
+                self.assertTrue(any(n.endswith(".link") for n in staged_net))
+                self.assertEqual(any(n.endswith(".network") for n in staged_net), expect_net)
 
 
 if __name__ == "__main__":

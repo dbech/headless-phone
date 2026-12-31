@@ -2,8 +2,6 @@
  * Typed main-thread RPC client for image-pipeline.worker.ts.
  */
 
-import type { NoCloudSeedFiles } from "../config/seed";
-import type { DevicePartitionLimits, Distro } from "../types/devices";
 import type {
   BootBundleResult,
   UserdataPrepareResult,
@@ -14,6 +12,7 @@ import type {
 
 type DistributiveOmit<T, K extends PropertyKey> = T extends unknown ? Omit<T, K> : never;
 type WorkerRequestPayload = DistributiveOmit<WorkerRequest, "id">;
+type WorkerRequestParams<T extends WorkerRequest["type"]> = Omit<Extract<WorkerRequest, { type: T }>, "id" | "type">;
 
 interface PendingCall {
   resolve: (val: unknown) => void;
@@ -47,12 +46,16 @@ export class ImagePipelineClient {
       }
     };
     this.worker.onerror = (ev) => {
-      const err = new Error(ev.message || "Image pipeline Web Worker crashed");
-      for (const entry of this.pending.values()) {
-        entry.reject(err);
-      }
-      this.pending.clear();
+      this.terminated = true;
+      this.rejectAllPending(new Error(ev.message || "Image pipeline Web Worker crashed"));
     };
+  }
+
+  private rejectAllPending(err: Error): void {
+    for (const entry of this.pending.values()) {
+      entry.reject(err);
+    }
+    this.pending.clear();
   }
 
   private call<T>(
@@ -79,65 +82,17 @@ export class ImagePipelineClient {
   }
 
   prepareBootBundle(
-    params: {
-      source:
-        | { kind: "url"; url: string; expectedSize?: number; expectedSha256?: string }
-        | { kind: "file"; file: File; expectedSha256?: string };
-      expectedDevice?: string;
-      connectedProduct?: string;
-      partitionLimits: DevicePartitionLimits;
-      requireInitBoot: boolean;
-      requireVendorBoot: boolean;
-      requireVendorKernelBoot: boolean;
-      requireDtbo: boolean;
-    },
+    params: WorkerRequestParams<"prepare_boot_bundle">,
     onProgress?: (ev: WorkerProgressEvent) => void
   ): Promise<BootBundleResult> {
-    return this.call(
-      {
-        type: "prepare_boot_bundle",
-        source: params.source,
-        expectedDevice: params.expectedDevice,
-        connectedProduct: params.connectedProduct,
-        partitionLimits: params.partitionLimits,
-        requireInitBoot: params.requireInitBoot,
-        requireVendorBoot: params.requireVendorBoot,
-        requireVendorKernelBoot: params.requireVendorKernelBoot,
-        requireDtbo: params.requireDtbo,
-      },
-      onProgress
-    );
+    return this.call({ ...params, type: "prepare_boot_bundle" }, onProgress);
   }
 
   prepareUserdata(
-    params: {
-      source:
-        | { kind: "url"; url: string; format: "simg.zst"; expectedSize?: number; expectedSha256?: string }
-        | { kind: "file"; file: File; format: "simg.zst" | "simg" | "ext4"; expectedSha256?: string };
-      maxLogicalBytes: number;
-      maxDownloadSize: number;
-      expectedDevice?: string;
-      expectedDistro: Distro;
-      seedFiles?: NoCloudSeedFiles;
-      seedAccountCheck?: { username: string; hasCredentials: boolean };
-      requireFrigateCaps?: { internalCamera: boolean; pinnedRef?: string; deviceSoc?: string };
-    },
+    params: WorkerRequestParams<"prepare_userdata">,
     onProgress?: (ev: WorkerProgressEvent) => void
   ): Promise<UserdataPrepareResult> {
-    return this.call(
-      {
-        type: "prepare_userdata",
-        source: params.source,
-        maxLogicalBytes: params.maxLogicalBytes,
-        maxDownloadSize: params.maxDownloadSize,
-        expectedDevice: params.expectedDevice,
-        expectedDistro: params.expectedDistro,
-        seedFiles: params.seedFiles,
-        seedAccountCheck: params.seedAccountCheck,
-        requireFrigateCaps: params.requireFrigateCaps,
-      },
-      onProgress
-    );
+    return this.call({ ...params, type: "prepare_userdata" }, onProgress);
   }
 
   /**
@@ -160,16 +115,11 @@ export class ImagePipelineClient {
 
   abortAndTerminate(reason = "Cancelled by user"): void {
     this.terminated = true;
-    const err = new Error(reason);
-    for (const entry of this.pending.values()) {
-      entry.reject(err);
-    }
-    this.pending.clear();
+    this.rejectAllPending(new Error(reason));
     this.worker.terminate();
   }
 
   terminate(): void {
-    this.terminated = true;
-    this.worker.terminate();
+    this.abortAndTerminate("Image pipeline worker was terminated");
   }
 }

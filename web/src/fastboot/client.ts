@@ -175,10 +175,6 @@ export class WebUsbFastbootClient {
     return this.activeSessionId;
   }
 
-  get usbDevice(): USBDevice | null {
-    return this.device;
-  }
-
   private log(level: FastbootLogEntry["level"], message: string): void {
     this.onLog?.({
       timestamp: new Date().toISOString().slice(11, 19),
@@ -204,10 +200,10 @@ export class WebUsbFastbootClient {
   }
 
   async connectDevice(device: USBDevice): Promise<void> {
+    const match = findFastbootInterface(device);
     if (this.device && this.device !== device) {
       await this.disconnect().catch(() => undefined);
     }
-    const match = findFastbootInterface(device);
     try {
       if (!device.opened) {
         await device.open();
@@ -220,7 +216,11 @@ export class WebUsbFastbootClient {
         await device.selectAlternateInterface(match.interfaceNumber, match.alternateSetting);
       }
     } catch (err) {
-      await device.close().catch(() => undefined);
+      if (this.device === device) {
+        await this.resetAndCloseHandle("disconnected");
+      } else {
+        await device.close().catch(() => undefined);
+      }
       throw new FastbootProtocolError("USB_IO", describeWebUsbError(err));
     }
 
@@ -236,47 +236,33 @@ export class WebUsbFastbootClient {
     );
   }
 
-  async disconnect(): Promise<void> {
+  private async resetAndCloseHandle(nextState: "disconnected" | "uncertain"): Promise<void> {
     const dev = this.device;
     const iface = this.interfaceNumber;
     this.device = null;
     this.interfaceNumber = -1;
     this.epIn = -1;
     this.epOut = -1;
-    this.state = "disconnected";
+    this.state = nextState;
     this.activeSessionId = 0;
-    if (!dev) return;
-    try {
-      if (dev.opened) {
-        if (iface >= 0) {
-          await dev.releaseInterface(iface).catch(() => undefined);
-        }
-        await dev.close().catch(() => undefined);
-      }
-    } catch {
-      // Ignore close cleanup errors
-    }
-  }
-
-  private async enterUncertainState(reason: string): Promise<never> {
-    this.state = "uncertain";
-    this.activeSessionId = 0;
-    this.log(
-      "error",
-      `Session entered UNCERTAIN state (${reason}). Closing USB handle — reconnect and re-run preflight before retrying.`
-    );
-    const dev = this.device;
-    const iface = this.interfaceNumber;
-    this.device = null;
-    this.interfaceNumber = -1;
-    this.epIn = -1;
-    this.epOut = -1;
     if (dev?.opened) {
       if (iface >= 0) {
         await dev.releaseInterface(iface).catch(() => undefined);
       }
       await dev.close().catch(() => undefined);
     }
+  }
+
+  async disconnect(): Promise<void> {
+    await this.resetAndCloseHandle("disconnected");
+  }
+
+  private async enterUncertainState(reason: string): Promise<never> {
+    this.log(
+      "error",
+      `Session entered UNCERTAIN state (${reason}). Closing USB handle — reconnect and re-run preflight before retrying.`
+    );
+    await this.resetAndCloseHandle("uncertain");
     throw new FastbootProtocolError(
       "UNCERTAIN",
       `Fastboot USB transfer failed in an uncertain state: ${reason}. Reconnect the device and re-verify state before retrying.`
@@ -300,15 +286,9 @@ export class WebUsbFastbootClient {
     const dev = this.assertReady();
     let res: USBOutTransferResult;
     try {
-      // Pass a clean copy-free BufferSource slice matching exact byte bounds
-      const payload =
-        data.byteOffset === 0 && data.byteLength === data.buffer.byteLength
-          ? (data as BufferSource)
-          : (data.subarray(0, data.byteLength) as BufferSource);
-      res = await withTimeout(dev.transferOut(this.epOut, payload), timeoutMs, label);
+      res = await withTimeout(dev.transferOut(this.epOut, data as BufferSource), timeoutMs, label);
     } catch (err) {
-      await this.enterUncertainState(err instanceof Error ? err.message : String(err));
-      throw err; // unreachable
+      return await this.enterUncertainState(err instanceof Error ? err.message : String(err));
     }
     if (res.status !== "ok") {
       await this.enterUncertainState(`USB OUT status '${res.status}' during ${label}`);
@@ -334,8 +314,7 @@ export class WebUsbFastbootClient {
       try {
         res = await withTimeout(dev.transferIn(this.epIn, RESPONSE_MAX_BYTES), timeoutMs, label);
       } catch (err) {
-        await this.enterUncertainState(err instanceof Error ? err.message : String(err));
-        throw err; // unreachable
+        return await this.enterUncertainState(err instanceof Error ? err.message : String(err));
       }
 
       if (res.status !== "ok" || !res.data || res.data.byteLength < 4) {

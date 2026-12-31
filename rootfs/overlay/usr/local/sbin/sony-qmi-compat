@@ -93,19 +93,12 @@ def sd_notify(state: str, notify_socket: str | None = None) -> bool:
     addr: str | bytes = addr_str
     if addr_str.startswith("@"):
         addr = b"\x00" + addr_str[1:].encode("utf-8")
-    sock: socket.socket | None = None
     try:
-        sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
-        sock.sendto(state.encode("utf-8"), addr)
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sock:
+            sock.sendto(state.encode("utf-8"), addr)
         return True
     except OSError:
         return False
-    finally:
-        if sock is not None:
-            try:
-                sock.close()
-            except OSError:
-                pass
 
 
 class SonyQmiCompatServer:
@@ -181,8 +174,6 @@ class SonyQmiCompatServer:
         svc, _ver, _inst, status_code, label = meta
         try:
             data, addr = sock.recvfrom(65535)
-        except BlockingIOError:
-            return False
         except OSError:
             return False
         if not isinstance(addr, tuple) or len(addr) < 2:
@@ -227,10 +218,7 @@ class SonyQmiCompatServer:
             sd_notify("READY=1")
             while True:
                 watch: list[Any] = [r_fd, *self._socks.keys()]
-                try:
-                    ready, _, _ = select.select(watch, [], [], 5.0)
-                except InterruptedError:
-                    continue
+                ready, _, _ = select.select(watch, [], [], 5.0)
                 if r_fd in ready:
                     break
                 for sock in ready:

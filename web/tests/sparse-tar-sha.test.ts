@@ -1,8 +1,9 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { extractAndVerifyBootBundleTar } from "../src/archive/boot-bundle";
 import { StreamingTarExtractor } from "../src/archive/tar";
 import { assertSha256Match, parseSha256Sums, sha256Hex, StreamingSha256 } from "../src/crypto/sha256";
 import type { DevicePartitionLimits } from "../src/types/devices";
+import { ImagePipelineClient } from "../src/workers/client";
 import {
   BLOCK_DONT_CARE,
   BLOCK_SIZE,
@@ -573,5 +574,132 @@ describe("SparseBlockStore byte I/O & AOSP full-partition resparse", () => {
 
     const dec = new StreamingSparseDecoder((tb) => new SparseBlockStore(tb, new MemoryBackingStore()));
     expect(() => dec.push(img)).toThrow(/CHUNK_TYPE_CRC32 mismatch/);
+  });
+
+  it("recycles physical backing slots when overwriting an allocated block with zeros (BUG237)", () => {
+    const backing = new MemoryBackingStore();
+    const writeAtSpy = vi.spyOn(backing, "writeAt");
+    const store = new SparseBlockStore(8, backing);
+
+    const blkA = new Uint8Array(BLOCK_SIZE).fill(0xaa);
+    const blkB = new Uint8Array(BLOCK_SIZE).fill(0xbb);
+    const zeros = new Uint8Array(BLOCK_SIZE);
+
+    store.writeFullBlock(0, blkA);
+    const slot0 = store.getBlockState(0);
+    expect(slot0).toBe(0);
+    expect(store.getStats().allocatedBlocks).toBe(1);
+    expect(writeAtSpy).toHaveBeenCalledTimes(1);
+    expect(writeAtSpy).toHaveBeenLastCalledWith(0, blkA);
+
+    // Overwriting block 0 with all zeros marks BLOCK_ZERO_FILL without dead backing I/O and frees slot 0
+    store.writeFullBlock(0, zeros);
+    expect(store.getBlockState(0)).toBe(BLOCK_ZERO_FILL);
+    expect(store.getStats().allocatedBlocks).toBe(0);
+    expect(writeAtSpy).toHaveBeenCalledTimes(1);
+
+    // Writing a new non-zero block reuses freed slot 0 at offset 0 instead of leaking backing storage
+    store.writeFullBlock(3, blkB);
+    expect(store.getBlockState(3)).toBe(slot0);
+    expect(store.getStats().allocatedBlocks).toBe(1);
+    expect(writeAtSpy).toHaveBeenCalledTimes(2);
+    expect(writeAtSpy).toHaveBeenLastCalledWith(0, blkB);
+
+    const readZero = new Uint8Array(BLOCK_SIZE).fill(0xff);
+    store.readBytes(0n, readZero);
+    expect(readZero.every((b) => b === 0)).toBe(true);
+
+    const readB = new Uint8Array(BLOCK_SIZE);
+    store.readBytes(BigInt(3 * BLOCK_SIZE), readB);
+    expect(readB).toEqual(blkB);
+    store.close();
+  });
+
+  it("leaves blockMap, allocatedSlots, and freeSlots untouched when backing.writeAt throws", () => {
+    const backing = new MemoryBackingStore();
+    const store = new SparseBlockStore(8, backing);
+    const blkA = new Uint8Array(BLOCK_SIZE).fill(0xaa);
+    const blkB = new Uint8Array(BLOCK_SIZE).fill(0xbb);
+    const zeros = new Uint8Array(BLOCK_SIZE);
+
+    // 1. Fresh allocation path (freeSlots empty): throwing writeAt leaves block DONT_CARE and does not leak slot 0.
+    const writeSpy = vi.spyOn(backing, "writeAt");
+    writeSpy.mockImplementationOnce(() => {
+      throw new DOMException("Simulated quota error", "QuotaExceededError");
+    });
+    expect(() => store.writeFullBlock(1, blkA)).toThrow(/Simulated quota error/);
+    expect(store.getBlockState(1)).toBe(BLOCK_DONT_CARE);
+    expect(store.getStats().allocatedBlocks).toBe(0);
+
+    // Subsequent successful write must allocate slot 0 (not 1), proving allocatedSlots was untouched.
+    store.writeFullBlock(1, blkA);
+    expect(store.getBlockState(1)).toBe(0);
+    expect(store.getStats().allocatedBlocks).toBe(1);
+
+    // 2. Recycled free-slot path: free slot 0 by zeroing block 1, then fail writing block 2.
+    store.writeFullBlock(1, zeros);
+    expect(store.getBlockState(1)).toBe(BLOCK_ZERO_FILL);
+    expect(store.getStats().allocatedBlocks).toBe(0);
+
+    writeSpy.mockImplementationOnce(() => {
+      throw new DOMException("Simulated quota error on free slot", "QuotaExceededError");
+    });
+    expect(() => store.writeFullBlock(2, blkB)).toThrow(/Simulated quota error on free slot/);
+    expect(store.getBlockState(2)).toBe(BLOCK_DONT_CARE);
+    expect(store.getStats().allocatedBlocks).toBe(0);
+
+    // Subsequent successful write must still pop and reuse slot 0 from freeSlots (not allocate slot 1).
+    store.writeFullBlock(2, blkB);
+    expect(store.getBlockState(2)).toBe(0);
+    expect(store.getStats().allocatedBlocks).toBe(1);
+    const verifyB = new Uint8Array(BLOCK_SIZE);
+    store.readFullBlock(2, verifyB);
+    expect(verifyB).toEqual(blkB);
+
+    store.close();
+  });
+});
+
+describe("ImagePipelineClient lifecycle (BUG241)", () => {
+  it("rejects in-flight calls on terminate() and marks client terminated on worker onerror", async () => {
+    const createdWorkers: Array<{
+      onmessage: ((ev: MessageEvent) => void) | null;
+      onerror: ((ev: ErrorEvent) => void) | null;
+      postMessage: ReturnType<typeof vi.fn>;
+      terminate: ReturnType<typeof vi.fn>;
+    }> = [];
+
+    class FakeWorker {
+      onmessage: ((ev: MessageEvent) => void) | null = null;
+      onerror: ((ev: ErrorEvent) => void) | null = null;
+      postMessage = vi.fn();
+      terminate = vi.fn();
+      constructor() {
+        createdWorkers.push(this);
+      }
+    }
+
+    vi.stubGlobal("Worker", FakeWorker);
+    try {
+      // 1. terminate() rejects pending calls immediately (and cleanup() settles instead of hanging forever)
+      const client1 = new ImagePipelineClient();
+      const pendingSweep = client1.sweepStaleScratch();
+      const pendingCleanup = client1.cleanup();
+      client1.terminate();
+      await expect(pendingSweep).rejects.toThrow(/worker was terminated/i);
+      await expect(pendingCleanup).resolves.toBeUndefined();
+      await expect(client1.sweepStaleScratch()).rejects.toThrow(/terminated/i);
+      expect(createdWorkers[0]!.terminate).toHaveBeenCalledTimes(1);
+
+      // 2. worker.onerror rejects pending calls AND marks client terminated so follow-up calls don't hang
+      const client2 = new ImagePipelineClient();
+      const pending2 = client2.sweepStaleScratch();
+      createdWorkers[1]!.onerror?.({ message: "Simulated worker crash" } as ErrorEvent);
+      await expect(pending2).rejects.toThrow(/Simulated worker crash/);
+      await expect(client2.sweepStaleScratch()).rejects.toThrow(/terminated/i);
+      expect(createdWorkers[1]!.postMessage).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });

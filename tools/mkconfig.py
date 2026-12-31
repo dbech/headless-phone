@@ -246,6 +246,23 @@ def _format_wpa_ssid(ssid: str) -> str:
     return ssid.encode("utf-8").hex()
 
 
+def _validate_wired_network(
+    static_ip: str,
+    gateway: str,
+    dns: list[str],
+) -> tuple[str, str, list[ipaddress.IPv4Address | ipaddress.IPv6Address]]:
+    """Validate wired static_ip (IPv4 CIDR), optional IPv4 gateway, and optional IPv4/IPv6 DNS servers."""
+    if "/" not in static_ip:
+        raise SystemExit(f"ERROR: static_ip must be an IPv4 CIDR (for example: 192.0.2.50/24): {static_ip!r}")
+    try:
+        cidr = ipaddress.IPv4Interface(static_ip).with_prefixlen
+        gw = str(ipaddress.IPv4Address(gateway)) if gateway else ""
+        servers = [ipaddress.ip_address(item) for item in dns]
+    except ValueError as exc:
+        raise SystemExit(f"ERROR: invalid static_ip, gateway or dns: {exc}") from exc
+    return cidr, gw, servers
+
+
 def _build_wifi_ap_files(
     ssid: str,
     security: str,
@@ -276,23 +293,14 @@ def _build_wifi_ap_files(
     )
     if security == "open":
         wpa_lines.append("    key_mgmt=NONE")
-    elif security == "wpa3":
-        wpa_lines.extend(
-            [
-                "    proto=RSN",
-                "    key_mgmt=SAE",
-                "    pairwise=CCMP",
-                "    ieee80211w=2",
-                f'    psk="{psk}"',
-            ]
-        )
     else:
+        key_mgmt, pmf = ("SAE", "2") if security == "wpa3" else ("WPA-PSK SAE", "1")
         wpa_lines.extend(
             [
                 "    proto=RSN",
-                "    key_mgmt=WPA-PSK SAE",
+                f"    key_mgmt={key_mgmt}",
                 "    pairwise=CCMP",
-                "    ieee80211w=1",
+                f"    ieee80211w={pmf}",
                 f'    psk="{psk}"',
             ]
         )
@@ -416,11 +424,6 @@ def _nm_wifi_security(security: str, psk: str, *, ap: bool) -> list[tuple[str, l
 
 
 def _build_nm_wifi_client_file(ssid: str, security: str, psk: str) -> tuple[str, str, str, str]:
-    # NetworkManager ignores the whole profile if the passphrase is invalid, so check it here.
-    if security == "wpa2" and not (
-        WPA_RAW_PSK_RE.match(psk) or (8 <= len(psk) <= 63 and PRINTABLE_ASCII_RE.match(psk))
-    ):
-        raise SystemExit("ERROR: wifi_psk must be 8-63 printable ASCII characters or 64 hex digits")
     return _nm_file(
         "headless-wifi",
         [
@@ -465,15 +468,8 @@ def _build_nm_wifi_ap_file(ssid: str, security: str, psk: str, band: str, ap_cid
 
 
 def _build_nm_wired_file(static_ip: str, gateway: str, dns: list[str]) -> tuple[str, str, str, str]:
-    if "/" not in static_ip:
-        raise SystemExit(f"ERROR: static_ip must be an IPv4 CIDR (for example: 192.0.2.50/24): {static_ip!r}")
-    try:
-        address = ipaddress.IPv4Interface(static_ip).with_prefixlen
-        if gateway:
-            address += f",{ipaddress.IPv4Address(gateway)}"
-        servers = [ipaddress.ip_address(item) for item in dns]
-    except ValueError as exc:
-        raise SystemExit(f"ERROR: invalid static_ip, gateway or dns: {exc}") from exc
+    cidr, gw, servers = _validate_wired_network(static_ip, gateway, dns)
+    address = f"{cidr},{gw}" if gw else cidr
     dns4 = "".join(f"{ip};" for ip in servers if ip.version == 4)
     dns6 = "".join(f"{ip};" for ip in servers if ip.version == 6)
     return _nm_file(
@@ -637,14 +633,18 @@ def build_seed(
             raise SystemExit("ERROR: wifi_ssid cannot exceed 32 UTF-8 bytes")
         if wifi_security != "open" and not wifi_psk:
             raise SystemExit("ERROR: wifi_psk is required for wpa2/wpa3 security")
+        if wifi_security != "open":
+            if CONTROL_CHAR_RE.search(wifi_psk):
+                raise SystemExit("ERROR: wifi_psk cannot contain control characters or newlines")
+            allow_raw_hex = has_wifi_client and wifi_security == "wpa2"
+            is_valid_ascii = 8 <= len(wifi_psk) <= 63 and bool(PRINTABLE_ASCII_RE.match(wifi_psk))
+            is_valid_raw = allow_raw_hex and bool(WPA_RAW_PSK_RE.match(wifi_psk))
+            if not (is_valid_ascii or is_valid_raw):
+                suffix = " or 64 hex digits" if allow_raw_hex else ""
+                raise SystemExit(f"ERROR: wifi_psk must be 8-63 printable ASCII characters{suffix}")
+            if has_wifi_ap and not uses_nm and ('"' in wifi_psk or "\\" in wifi_psk):
+                raise SystemExit('ERROR: wifi_psk in Debian AP mode cannot contain double quotes (") or backslashes (\\)')
         if has_wifi_ap:
-            if wifi_security != "open":
-                if len(wifi_psk) < 8 or len(wifi_psk) > 63:
-                    raise SystemExit("ERROR: wifi_psk in AP mode must be 8–63 characters")
-                if CONTROL_CHAR_RE.search(wifi_psk) or not PRINTABLE_ASCII_RE.match(wifi_psk):
-                    raise SystemExit("ERROR: wifi_psk in AP mode must contain printable ASCII characters only")
-                if '"' in wifi_psk:
-                    raise SystemExit('ERROR: wifi_psk in AP mode cannot contain double quotes (")')
             if wifi_ap_band not in WIFI_AP_BAND_FREQ:
                 raise SystemExit(f"ERROR: invalid wifi_ap_band {wifi_ap_band!r} (expected '2.4ghz' or '5ghz')")
             if wifi_ap_band == "5ghz" and not wifi_country:
@@ -654,6 +654,15 @@ def build_seed(
     static_ip = cfg.get("static_ip")
     gateway = cfg.get("gateway")
     dns = list(cfg.get("dns") or [])
+    if static_ip:
+        static_ip_norm, gateway_norm, dns_addrs = _validate_wired_network(
+            str(static_ip).strip(),
+            str(gateway or "").strip(),
+            [str(d).strip() for d in dns],
+        )
+        static_ip = static_ip_norm
+        gateway = gateway_norm or None
+        dns = [str(ip) for ip in dns_addrs]
 
     write_files: list[tuple[str, str, str, str]] = []
     nm_profiles: list[str] = []
@@ -801,11 +810,10 @@ def write_seed_dir(out_dir: Path, files: dict[str, str]) -> None:
         os.chmod(out_dir, 0o700)
     # Remove obsolete optional seed files (such as stale Wi-Fi credentials in network-config)
     # when regenerating into an existing seed directory.
-    for obsolete in ("network-config",):
-        if obsolete not in files:
-            stale = out_dir / obsolete
-            if stale.exists() or stale.is_symlink():
-                stale.unlink()
+    if "network-config" not in files:
+        stale = out_dir / "network-config"
+        if stale.exists() or stale.is_symlink():
+            stale.unlink()
     for name, content in files.items():
         p = out_dir / name
         p.write_text(content, encoding="utf-8", newline="\n")

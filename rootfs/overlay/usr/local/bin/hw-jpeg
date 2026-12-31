@@ -29,13 +29,25 @@ import errno
 import json
 import os
 import pathlib
-import re
 import select
 import struct
 import sys
 import time
 from typing import Any
 
+for _lib_dir in (
+    pathlib.Path(__file__).resolve().parent.parent / "lib" / "headless-phone",
+    pathlib.Path(__file__).resolve().parent.parent / "lib",
+    pathlib.Path("/usr/lib/headless-phone"),
+    pathlib.Path("/usr/local/lib"),
+):
+    if (_lib_dir / "headless_sysfs.py").is_file():
+        if str(_lib_dir) not in sys.path:
+            sys.path.insert(0, str(_lib_dir))
+        break
+
+import headless_sysfs as _hsys  # noqa: E402
+import headless_v4l2 as _hv4l2  # noqa: E402
 
 try:
     import fcntl
@@ -44,29 +56,20 @@ except ImportError:
 
 
 def _default_vpu_lib_dir() -> pathlib.Path:
-    fhs = pathlib.Path("/usr/lib/headless-phone/vpu")
-    legacy = pathlib.Path("/usr/local/lib/headless-vpu")
-    return fhs if fhs.is_dir() or not legacy.is_dir() else legacy
+    return _hsys.resolve_lib_dir("vpu")
 
 
 DEFAULT_DEVICE = "/dev/video12"
 DEFAULT_VPU_LIB_DIR = _default_vpu_lib_dir()
-WAVE6_ENCODERS: tuple[str, ...] = ("h264", "hevc", "av1")
-WAVE6_DECODERS: tuple[str, ...] = ("h264", "hevc", "vp9", "av1")
-PAGE_SIZE = 4096
-VIDEO_MAX_PLANES = 8
+WAVE6_ENCODERS: tuple[str, ...] = _hv4l2.WAVE6_ENCODERS
+WAVE6_DECODERS: tuple[str, ...] = _hv4l2.WAVE6_DECODERS
+PAGE_SIZE = _hv4l2.PAGE_SIZE
+VIDEO_MAX_PLANES = _hv4l2.VIDEO_MAX_PLANES
 MIN_DIM = 16
 MAX_DIM = 16384
 
-_VIDEO_NUM_RE = re.compile(r"^video(\d+)$")
-
-
-def fourcc(code: str) -> int:
-    if len(code) != 4 or not code.isascii():
-        raise ValueError(f"fourcc must be 4 ASCII characters, got {code!r}")
-    raw = code.encode("ascii")
-    return raw[0] | (raw[1] << 8) | (raw[2] << 16) | (raw[3] << 24)
-
+fourcc = _hv4l2.fourcc
+align_up = _hv4l2.align_up
 
 PIX_FORMATS: dict[str, tuple[int, str]] = {
     "nv12": (fourcc("NV12"), "1.5 bytes/px (4:2:0 Y + interleaved UV)"),
@@ -74,283 +77,45 @@ PIX_FORMATS: dict[str, tuple[int, str]] = {
     "bgr24": (fourcc("BGR3"), "3 bytes/px packed BGR888"),
     "yuyv": (fourcc("YUYV"), "2 bytes/px packed YUYV 4:2:2"),
 }
-PIX_FMT_JPEG = fourcc("JPEG")
-_COMPRESSED_VIDEO_FOURCCS = frozenset(
-    {fourcc("H264"), fourcc("HEVC"), fourcc("VP80"), fourcc("VP90"), fourcc("AV01")}
-)
-_RAW_YUV_FOURCCS = frozenset({fourcc("NV12"), fourcc("NM12"), fourcc("NN12"), fourcc("YU12")})
+PIX_FMT_JPEG = _hv4l2.PIX_FMT_JPEG
 
-VIDIOC_QUERYCAP = 0x80685600
-VIDIOC_ENUM_FMT = 0xC0405602
-VIDIOC_S_FMT = 0xC0D05605
-VIDIOC_REQBUFS = 0xC0145608
-VIDIOC_QBUF = 0xC058560F
-VIDIOC_DQBUF = 0xC0585611
-VIDIOC_STREAMON = 0x40045612
-VIDIOC_STREAMOFF = 0x40045613
-VIDIOC_S_CTRL = 0xC008561C
+VIDIOC_QUERYCAP = _hv4l2.VIDIOC_QUERYCAP
+VIDIOC_ENUM_FMT = _hv4l2.VIDIOC_ENUM_FMT
+VIDIOC_S_FMT = _hv4l2.VIDIOC_S_FMT
+VIDIOC_REQBUFS = _hv4l2.VIDIOC_REQBUFS
+VIDIOC_QBUF = _hv4l2.VIDIOC_QBUF
+VIDIOC_DQBUF = _hv4l2.VIDIOC_DQBUF
+VIDIOC_STREAMON = _hv4l2.VIDIOC_STREAMON
+VIDIOC_STREAMOFF = _hv4l2.VIDIOC_STREAMOFF
+VIDIOC_S_CTRL = _hv4l2.VIDIOC_S_CTRL
 
-V4L2_CAP_VIDEO_M2M_MPLANE = 0x00004000
-V4L2_CAP_VIDEO_M2M = 0x00008000
-V4L2_CAP_DEVICE_CAPS = 0x80000000
+V4L2_CAP_VIDEO_M2M_MPLANE = _hv4l2.V4L2_CAP_VIDEO_M2M_MPLANE
+V4L2_CAP_VIDEO_M2M = _hv4l2.V4L2_CAP_VIDEO_M2M
+V4L2_CAP_DEVICE_CAPS = _hv4l2.V4L2_CAP_DEVICE_CAPS
 
-V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE = 9
-V4L2_BUF_FLAG_ERROR = 0x00000040
+V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE = _hv4l2.V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE
+V4L2_BUF_FLAG_ERROR = _hv4l2.V4L2_BUF_FLAG_ERROR
 DEFAULT_M2M_TIMEOUT_S = 5.0
-V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE = 10
-V4L2_MEMORY_USERPTR = 2
+V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE = _hv4l2.V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE
+V4L2_MEMORY_USERPTR = _hv4l2.V4L2_MEMORY_USERPTR
 V4L2_CID_JPEG_COMPRESSION_QUALITY = 0x009D0903
-O_CLOEXEC = getattr(os, "O_CLOEXEC", 0x80000)
-O_NONBLOCK = getattr(os, "O_NONBLOCK", 0x800)
+O_CLOEXEC = _hv4l2.O_CLOEXEC
+O_NONBLOCK = _hv4l2.O_NONBLOCK
 
-
-class V4L2Capability(ctypes.Structure):
-    _fields_ = [
-        ("driver", ctypes.c_char * 16),
-        ("card", ctypes.c_char * 32),
-        ("bus_info", ctypes.c_char * 32),
-        ("version", ctypes.c_uint32),
-        ("capabilities", ctypes.c_uint32),
-        ("device_caps", ctypes.c_uint32),
-        ("reserved", ctypes.c_uint32 * 3),
-    ]
-
-
-class V4L2FmtDesc(ctypes.Structure):
-    _fields_ = [
-        ("index", ctypes.c_uint32),
-        ("type", ctypes.c_uint32),
-        ("flags", ctypes.c_uint32),
-        ("description", ctypes.c_uint8 * 32),
-        ("pixelformat", ctypes.c_uint32),
-        ("mbus_code", ctypes.c_uint32),
-        ("reserved", ctypes.c_uint32 * 3),
-    ]
-
-
-class V4L2PlanePixFormat(ctypes.Structure):
-    _pack_ = 1
-    _fields_ = [
-        ("sizeimage", ctypes.c_uint32),
-        ("bytesperline", ctypes.c_uint32),
-        ("reserved", ctypes.c_uint16 * 6),
-    ]
-
-
-class V4L2PixFormatMplane(ctypes.Structure):
-    _pack_ = 1
-    _fields_ = [
-        ("width", ctypes.c_uint32),
-        ("height", ctypes.c_uint32),
-        ("pixelformat", ctypes.c_uint32),
-        ("field", ctypes.c_uint32),
-        ("colorspace", ctypes.c_uint32),
-        ("plane_fmt", V4L2PlanePixFormat * VIDEO_MAX_PLANES),
-        ("num_planes", ctypes.c_uint8),
-        ("flags", ctypes.c_uint8),
-        ("ycbcr_enc", ctypes.c_uint8),
-        ("quantization", ctypes.c_uint8),
-        ("xfer_func", ctypes.c_uint8),
-        ("reserved", ctypes.c_uint8 * 7),
-    ]
-
-
-class V4L2FormatUnion(ctypes.Union):
-    _fields_ = [
-        ("pix_mp", V4L2PixFormatMplane),
-        ("raw_data", ctypes.c_uint8 * 200),
-    ]
-
-
-class V4L2Format(ctypes.Structure):
-    _fields_ = [
-        ("type", ctypes.c_uint32),
-        ("_pad", ctypes.c_uint32),
-        ("fmt", V4L2FormatUnion),
-    ]
-
-
-class V4L2RequestBuffers(ctypes.Structure):
-    _fields_ = [
-        ("count", ctypes.c_uint32),
-        ("type", ctypes.c_uint32),
-        ("memory", ctypes.c_uint32),
-        ("capabilities", ctypes.c_uint32),
-        ("flags", ctypes.c_uint8),
-        ("reserved", ctypes.c_uint8 * 3),
-    ]
-
-
-class V4L2PlaneM(ctypes.Union):
-    _fields_ = [
-        ("mem_offset", ctypes.c_uint32),
-        ("userptr", ctypes.c_uint64),
-        ("fd", ctypes.c_int32),
-    ]
-
-
-class V4L2Plane(ctypes.Structure):
-    _fields_ = [
-        ("bytesused", ctypes.c_uint32),
-        ("length", ctypes.c_uint32),
-        ("m", V4L2PlaneM),
-        ("data_offset", ctypes.c_uint32),
-        ("reserved", ctypes.c_uint32 * 11),
-    ]
-
-
-class V4L2Timeval(ctypes.Structure):
-    _fields_ = [("tv_sec", ctypes.c_int64), ("tv_usec", ctypes.c_int64)]
-
-
-class V4L2Timecode(ctypes.Structure):
-    _fields_ = [
-        ("type", ctypes.c_uint32),
-        ("flags", ctypes.c_uint32),
-        ("frames", ctypes.c_uint8),
-        ("seconds", ctypes.c_uint8),
-        ("minutes", ctypes.c_uint8),
-        ("hours", ctypes.c_uint8),
-        ("userbits", ctypes.c_uint8 * 4),
-    ]
-
-
-class V4L2BufferM(ctypes.Union):
-    _fields_ = [
-        ("offset", ctypes.c_uint32),
-        ("userptr", ctypes.c_uint64),
-        ("planes", ctypes.POINTER(V4L2Plane)),
-        ("fd", ctypes.c_int32),
-    ]
-
-
-class V4L2Buffer(ctypes.Structure):
-    _fields_ = [
-        ("index", ctypes.c_uint32),
-        ("type", ctypes.c_uint32),
-        ("bytesused", ctypes.c_uint32),
-        ("flags", ctypes.c_uint32),
-        ("field", ctypes.c_uint32),
-        ("timestamp", V4L2Timeval),
-        ("timecode", V4L2Timecode),
-        ("sequence", ctypes.c_uint32),
-        ("memory", ctypes.c_uint32),
-        ("m", V4L2BufferM),
-        ("length", ctypes.c_uint32),
-        ("reserved2", ctypes.c_uint32),
-        ("request_fd", ctypes.c_int32),
-    ]
-
-
-class V4L2Control(ctypes.Structure):
-    _fields_ = [("id", ctypes.c_uint32), ("value", ctypes.c_int32)]
-
-
-def align_up(value: int, alignment: int) -> int:
-    return ((value + alignment - 1) // alignment) * alignment
-
-
-def _read_loaded_modules(proc_modules: pathlib.Path) -> set[str]:
-    mods: set[str] = set()
-    if proc_modules.is_file():
-        for ln in proc_modules.read_text(encoding="utf-8", errors="replace").splitlines():
-            m = ln.split(" ", 1)[0].strip()
-            if m:
-                mods.add(m)
-    return mods
-
-
-def _discover_class_devices(
-    class_dir: pathlib.Path,
-    dev_dir: pathlib.Path,
-    dev_globs: tuple[str, ...],
-) -> tuple[list[str], list[str]]:
-    entries: list[str] = []
-    devs: set[str] = set()
-    if class_dir.is_dir():
-        for entry in sorted(class_dir.iterdir(), key=lambda p: p.name):
-            entries.append(entry.name)
-            uevent = entry / "uevent"
-            devname: str | None = None
-            if uevent.is_file():
-                for ln in uevent.read_text(encoding="utf-8", errors="replace").splitlines():
-                    if ln.startswith("DEVNAME="):
-                        devname = ln.split("=", 1)[1].strip()
-                        break
-            if devname:
-                cand = dev_dir / devname
-                if cand.exists():
-                    devs.add(str(cand))
-            direct = dev_dir / entry.name
-            if direct.exists():
-                devs.add(str(direct))
-    if dev_dir.is_dir():
-        for pat in dev_globs:
-            for match in dev_dir.glob(pat):
-                devs.add(str(match))
-    return entries, sorted(devs)
-
-
-def _probe_v4l2_m2m_role(dev_path: str) -> str | None:
-    if fcntl is None:
-        return None
-    fd = -1
-    try:
-        fd = os.open(dev_path, os.O_RDWR | O_NONBLOCK | O_CLOEXEC)
-        cap = V4L2Capability()
-        fcntl.ioctl(fd, VIDIOC_QUERYCAP, cap)
-        caps = cap.device_caps if (cap.capabilities & V4L2_CAP_DEVICE_CAPS) else cap.capabilities
-        if not (caps & (V4L2_CAP_VIDEO_M2M_MPLANE | V4L2_CAP_VIDEO_M2M)):
-            return None
-
-        def _enum_fmts(buf_type: int) -> set[int]:
-            fmts: set[int] = set()
-            for idx in range(64):
-                fdsc = V4L2FmtDesc(index=idx, type=buf_type)
-                try:
-                    fcntl.ioctl(fd, VIDIOC_ENUM_FMT, fdsc)
-                except OSError:
-                    break
-                fmts.add(int(fdsc.pixelformat))
-            return fmts
-
-        out_fmts = _enum_fmts(V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE)
-        cap_fmts = _enum_fmts(V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE)
-        if (PIX_FMT_JPEG in out_fmts or PIX_FMT_JPEG in cap_fmts) and not (
-            (out_fmts | cap_fmts) & _COMPRESSED_VIDEO_FOURCCS
-        ):
-            return "jpeg"
-        if (out_fmts & _COMPRESSED_VIDEO_FOURCCS) and (cap_fmts & _RAW_YUV_FOURCCS):
-            return "decoder"
-        if (cap_fmts & _COMPRESSED_VIDEO_FOURCCS) and (out_fmts & _RAW_YUV_FOURCCS):
-            return "encoder"
-        return None
-    except OSError:
-        return None
-    finally:
-        if fd >= 0:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
-
-
-def _classify_v4l2_sysfs_node(name: str, driver: str, dev_path: str, *, probe_ioctl: bool) -> str | None:
-    nl = name.lower()
-    dl = driver.lower()
-    if "secure" in nl:
-        return None
-    if any(tok in nl or tok in dl for tok in ("smfc", "jpeg", "mjpeg", "jpu")):
-        return "jpeg"
-    has_dec = any(tok in nl for tok in ("-dec", "_dec", "decode", "decoder"))
-    has_enc = any(tok in nl for tok in ("-enc", "_enc", "encode", "encoder"))
-    if has_dec and not has_enc:
-        return "decoder"
-    if has_enc and not has_dec:
-        return "encoder"
-    if probe_ioctl and any(tok in dl or tok in nl for tok in ("mfc", "venus", "codec", "vpu", "vicodec", "wave")):
-        return _probe_v4l2_m2m_role(dev_path)
-    return None
+V4L2Capability = _hv4l2.V4L2Capability
+V4L2FmtDesc = _hv4l2.V4L2FmtDesc
+V4L2PlanePixFormat = _hv4l2.V4L2PlanePixFormat
+V4L2PixFormatMplane = _hv4l2.V4L2PixFormatMplane
+V4L2FormatUnion = _hv4l2.V4L2FormatUnion
+V4L2Format = _hv4l2.V4L2Format
+V4L2RequestBuffers = _hv4l2.V4L2RequestBuffers
+V4L2PlaneM = _hv4l2.V4L2PlaneM
+V4L2Plane = _hv4l2.V4L2Plane
+V4L2Timeval = _hv4l2.V4L2Timeval
+V4L2Timecode = _hv4l2.V4L2Timecode
+V4L2BufferM = _hv4l2.V4L2BufferM
+V4L2Buffer = _hv4l2.V4L2Buffer
+V4L2Control = _hv4l2.V4L2Control
 
 
 def discover_video_backends(
@@ -363,133 +128,15 @@ def discover_video_backends(
     probe_ioctl: bool = False,
 ) -> dict[str, Any]:
     """Discover Linux V4L2 M2M JPEG/video nodes and Tensor G5 WAVE6 VPU / custom codec backends."""
-    v4l2_dec: list[dict[str, str]] = []
-    v4l2_enc: list[dict[str, str]] = []
-    v4l2_jpeg: list[dict[str, str]] = []
-
-    v4l2_sysfs = sysfs_root / "class" / "video4linux"
-    if v4l2_sysfs.is_dir():
-        video_entries: list[tuple[int, pathlib.Path]] = []
-        for entry in v4l2_sysfs.iterdir():
-            m = _VIDEO_NUM_RE.match(entry.name)
-            if m:
-                video_entries.append((int(m.group(1)), entry))
-        video_entries.sort(key=lambda item: item[0])
-        for _num, entry in video_entries:
-            dev_node = dev_dir / entry.name
-            if not dev_node.exists():
-                continue
-            name_file = entry / "name"
-            vname = name_file.read_text(encoding="utf-8", errors="replace").strip() if name_file.is_file() else ""
-            drv_link = entry / "device" / "driver"
-            driver = ""
-            if drv_link.exists():
-                try:
-                    driver = drv_link.resolve().name
-                except OSError:
-                    pass
-            role = _classify_v4l2_sysfs_node(vname, driver, str(dev_node), probe_ioctl=probe_ioctl)
-            rec = {"device": str(dev_node), "name": vname, "driver": driver}
-            if role == "decoder":
-                v4l2_dec.append(rec)
-            elif role == "encoder":
-                v4l2_enc.append(rec)
-            elif role == "jpeg":
-                v4l2_jpeg.append(rec)
-
-    mods = _read_loaded_modules(proc_modules)
-    vpu_entries, vpu_devs = _discover_class_devices(sysfs_root / "class" / "vpu_codec", dev_dir, ("vpu*",))
-    bigo_entries, bigo_devs = _discover_class_devices(sysfs_root / "class" / "video_codec", dev_dir, ("bigo*",))
-    jpu_entries, jpu_devs = _discover_class_devices(sysfs_root / "class" / "jpu_codec", dev_dir, ("jpu*",))
-
-    c2_lib = vendor_root / "lib64" / "libgc2_vdi_vpu.so"
-    c2_svc = vendor_root / "bin" / "hw" / "google.hardware.media.c2@3.0-service"
-    hwjpeg_lib = vendor_root / "lib64" / "libhwjpeg.so"
-    worker_path = vpu_lib_dir / "headless-vpu-worker"
-    worker_present = worker_path.is_file()
-
-    vpu_present = bool(vpu_entries or vpu_devs or "vpu" in mods)
-    bigo_present = bool(bigo_entries or bigo_devs or "bigo" in mods)
-    jpu_present = bool(jpu_entries or jpu_devs or "jpu" in mods)
-    tg5_present = vpu_present or bigo_present or jpu_present
-    wave6_ready = bool(vpu_present and vpu_devs and c2_lib.is_file() and worker_present)
-
-    has_v4l2 = bool(v4l2_dec or v4l2_enc or v4l2_jpeg)
-    if has_v4l2:
-        backend = "v4l2-m2m"
-    elif jpu_present:
-        backend = "tensor-g5-custom"
-    elif wave6_ready:
-        backend = "wave6-vpu"
-    elif tg5_present:
-        backend = "tensor-g5-custom"
-    else:
-        backend = "none"
-
-    note: str | None = None
-    if not has_v4l2 and vpu_present and not jpu_present:
-        note = (
-            "Tensor G5 (lga) has no dedicated hardware JPEG (JPU) block; "
-            "/dev/vpu provides Chips&Media WAVE6 video encode/decode (H.264/HEVC/VP9/AV1) "
-            "via mfc-encode/mfc-decode only."
-        )
-
-    return {
-        "backend": backend,
-        "jpeg_hardware_available": bool(v4l2_jpeg),
-        "note": note,
-        "v4l2_m2m": {
-            "decoders": v4l2_dec,
-            "encoders": v4l2_enc,
-            "jpeg": v4l2_jpeg,
-        },
-        "wave6_vpu": {
-            "ready": wave6_ready,
-            "device": vpu_devs[0] if vpu_devs else None,
-            "devices": vpu_devs,
-            "vdi_lib": str(c2_lib),
-            "vdi_lib_present": c2_lib.is_file(),
-            "worker": str(worker_path),
-            "worker_present": worker_present,
-            "encoders": list(WAVE6_ENCODERS),
-            "decoders": list(WAVE6_DECODERS),
-        },
-        "tensor_g5": {
-            "present": tg5_present,
-            "vpu": {
-                "present": vpu_present,
-                "ready": wave6_ready,
-                "sysfs_class": str(sysfs_root / "class" / "vpu_codec"),
-                "sysfs_entries": vpu_entries,
-                "devices": vpu_devs,
-                "module_loaded": "vpu" in mods,
-                "codec2_lib": str(c2_lib),
-                "codec2_lib_present": c2_lib.is_file(),
-                "codec2_service": str(c2_svc),
-                "codec2_service_present": c2_svc.is_file(),
-                "worker": str(worker_path),
-                "worker_present": worker_present,
-                "encoders": list(WAVE6_ENCODERS),
-                "decoders": list(WAVE6_DECODERS),
-            },
-            "bigocean": {
-                "present": bigo_present,
-                "sysfs_class": str(sysfs_root / "class" / "video_codec"),
-                "sysfs_entries": bigo_entries,
-                "devices": bigo_devs,
-                "module_loaded": "bigo" in mods,
-            },
-            "jpu": {
-                "present": jpu_present,
-                "sysfs_class": str(sysfs_root / "class" / "jpu_codec"),
-                "sysfs_entries": jpu_entries,
-                "devices": jpu_devs,
-                "module_loaded": "jpu" in mods,
-                "libhwjpeg": str(hwjpeg_lib),
-                "libhwjpeg_present": hwjpeg_lib.is_file(),
-            },
-        },
-    }
+    return _hv4l2.discover_video_backends(
+        sysfs_root=sysfs_root,
+        dev_dir=dev_dir,
+        proc_modules=proc_modules,
+        vendor_root=vendor_root,
+        vpu_lib_dir=vpu_lib_dir,
+        probe_ioctl=probe_ioctl,
+        jpeg_mode=True,
+    )
 
 
 def format_tensor_g5_jpeg_diagnostic(info: dict[str, Any]) -> str:
@@ -517,30 +164,6 @@ def format_tensor_g5_no_jpu_diagnostic(info: dict[str, Any]) -> str:
         f"(libjpeg-turbo / Pillow / ffmpeg) for still images. "
         f"Run `hw-jpeg info --json` for details."
     )
-
-
-def discover_v4l2_jpeg(
-    *,
-    sysfs_root: pathlib.Path = pathlib.Path("/sys"),
-    dev_dir: pathlib.Path = pathlib.Path("/dev"),
-    proc_modules: pathlib.Path = pathlib.Path("/proc/modules"),
-    vendor_root: pathlib.Path = pathlib.Path("/vendor"),
-    vpu_lib_dir: pathlib.Path = DEFAULT_VPU_LIB_DIR,
-    probe_ioctl: bool = True,
-) -> str | None:
-    """Return the first discovered non-secure V4L2 M2M JPEG device path, or None."""
-    info = discover_video_backends(
-        sysfs_root=sysfs_root,
-        dev_dir=dev_dir,
-        proc_modules=proc_modules,
-        vendor_root=vendor_root,
-        vpu_lib_dir=vpu_lib_dir,
-        probe_ioctl=probe_ioctl,
-    )
-    jpegs = info["v4l2_m2m"]["jpeg"]
-    if jpegs:
-        return str(jpegs[0]["device"])
-    return None
 
 
 def resolve_jpeg_device(

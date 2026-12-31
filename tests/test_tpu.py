@@ -5,11 +5,8 @@ from __future__ import annotations
 
 import base64
 import contextlib
-import importlib.machinery
-import importlib.util
 import io
 import json
-import math
 import os
 import pathlib
 import struct
@@ -19,14 +16,16 @@ import unittest
 from unittest import mock
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
-SCRIPT_PATH = REPO_ROOT / "rootfs" / "overlay" / "usr" / "local" / "bin" / "tpu-ctl"
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+from tests._helpers import (  # noqa: E402
+    create_fake_buenos_tree,
+    load_script_module,
+    make_bionic_slot_fallback_harness,
+)
 
-_loader = importlib.machinery.SourceFileLoader("headless_tpu", str(SCRIPT_PATH))
-_spec = importlib.util.spec_from_file_location("headless_tpu", SCRIPT_PATH, loader=_loader)
-assert _spec and _spec.loader
-tpu = importlib.util.module_from_spec(_spec)
-sys.modules[_spec.name] = tpu
-_spec.loader.exec_module(tpu)
+SCRIPT_PATH = REPO_ROOT / "rootfs" / "overlay" / "usr" / "local" / "bin" / "tpu-ctl"
+tpu = load_script_module(SCRIPT_PATH, "headless_tpu")
 
 
 # ---------------------------------------------------------------------------
@@ -85,61 +84,6 @@ class _MiniFB:
         for v in vals:
             self.buf.extend(struct.pack("<q", v))
         return off
-
-    def add_table_vec(self, target_offs: list[int]) -> int:
-        self._pad(4)
-        off = len(self.buf)
-        self.buf.extend(struct.pack("<I", len(target_offs)))
-        for tgt in target_offs:
-            slot = len(self.buf)
-            # In FlatBuffers, uoffset32 is forward from slot, so ensure targets are written AFTER vectors
-            # OR write vectors first and patch targets below.
-            self.buf.extend(struct.pack("<I", tgt - slot))
-        return off
-
-    def add_table(self, num_fields: int, fields: dict[int, tuple[str, int]]) -> int:
-        """Emit a FlatBuffer table where `fields` maps field_idx -> (kind, value).
-
-        Kinds: 'u8', 'u32', 'i32', 'off' (uoffset32 to target >= table_end).
-        """
-        self._pad(4)
-        vtable_off = len(self.buf)
-        vtable_size = 4 + 2 * num_fields
-        self.buf.extend(b"\x00" * vtable_size)
-        self._pad(4)
-        tbl_off = len(self.buf)
-        self.buf.extend(struct.pack("<i", tbl_off - vtable_off))
-
-        field_offsets = [0] * num_fields
-        for fi in range(num_fields):
-            if fi not in fields:
-                continue
-            kind, val = fields[fi]
-            if kind == "u8":
-                field_offsets[fi] = len(self.buf) - tbl_off
-                self.buf.append(val & 0xFF)
-            elif kind == "u32":
-                self._pad(4)
-                field_offsets[fi] = len(self.buf) - tbl_off
-                self.buf.extend(struct.pack("<I", val))
-            elif kind == "i32":
-                self._pad(4)
-                field_offsets[fi] = len(self.buf) - tbl_off
-                self.buf.extend(struct.pack("<i", val))
-            elif kind == "off":
-                self._pad(4)
-                slot = len(self.buf)
-                field_offsets[fi] = slot - tbl_off
-                self.buf.extend(struct.pack("<I", val - slot))
-            else:
-                raise ValueError(kind)
-
-        self._pad(4)
-        obj_size = len(self.buf) - tbl_off
-        struct.pack_into("<HH", self.buf, vtable_off, vtable_size, obj_size)
-        for fi, fo in enumerate(field_offsets):
-            struct.pack_into("<H", self.buf, vtable_off + 4 + 2 * fi, fo)
-        return tbl_off
 
 
 def _build_flexbuffers_map(entries: dict[str, object]) -> bytes:
@@ -242,10 +186,8 @@ def build_synthetic_ssd_tflite(
       3: DEQUANTIZE (builtin=6)        4 -> 5
       4: CUSTOM TFLite_Detection_PostProcess [3, 5, 1] -> [6, 7, 8, 9]
     """
-    # Use a two-pass layout with flatbuffers-style forward offsets by building from leaves upward
-    # in reverse? Even cleaner: write placeholders at start and fill payload after!
-    # Wait: _FlatBufReader uses UNSIGNED u32 forward offsets (pos + u32(pos)), so every referenced
-    # child MUST live at a HIGHER offset than the table/vector slot referencing it!
+    # _FlatBufReader uses unsigned u32 forward offsets (pos + u32(pos)), so every referenced
+    # child MUST live at a higher offset than the table/vector slot referencing it.
     fb = _MiniFB()
     # Header: u32 root_offset, char[4] "TFL3"
     fb.buf.extend(struct.pack("<I4s", 0, b"TFL3"))
@@ -759,24 +701,22 @@ class TestSsdDecodeAndNms(unittest.TestCase):
 
 
 class TestRuntimeHelpersAndCli(unittest.TestCase):
-    def test_resolve_system_extents_prefers_active_slot_and_falls_back(self) -> None:
+    def test_resolve_system_candidates_prefers_active_slot_and_falls_back(self) -> None:
+        bio = tpu._load_bionic_helper()
         fake_vendor = mock.Mock()
         # Active slot _b empty, falls back to _a
         fake_vendor.parse_lp_slot_with_backup.side_effect = [
             {"vendor_b": [(100, 0, 4096)]},
             {"system_a": [(2048, 0, 8192)]},
         ]
-        stderr = io.StringIO()
-        with contextlib.redirect_stderr(stderr):
-            name, exts = tpu.resolve_system_extents(fake_vendor, pathlib.Path("/dev/sda99"), "_b")
-        self.assertEqual(name, "system_a")
-        self.assertEqual(exts, [(2048, 0, 8192)])
-        self.assertIn("falling back to metadata slot 0", stderr.getvalue())
+        cands = bio.resolve_system_candidates(fake_vendor, pathlib.Path("/dev/sda99"), "_b")
+        self.assertEqual(len(cands), 1)
+        self.assertEqual(cands[0][:3], (0, "system_a", [(2048, 0, 8192)]))
 
         # Both slots invalid -> RuntimeError
         fake_vendor.parse_lp_slot_with_backup.side_effect = ValueError("bad super")
         with self.assertRaises(RuntimeError):
-            tpu.resolve_system_extents(fake_vendor, pathlib.Path("/dev/sda99"), "_a")
+            bio.resolve_system_candidates(fake_vendor, pathlib.Path("/dev/sda99"), "_a")
 
     def test_build_worker_command_checks_files_and_builds_namespaced_invocation(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -839,25 +779,40 @@ class TestRuntimeHelpersAndCli(unittest.TestCase):
 
     @unittest.skipIf(os.name != "posix", "atomic directory symlink replacement requires POSIX")
     def test_publish_bionic_generation_atomic_swap_and_prunes_old(self) -> None:
+        bio = tpu._load_bionic_helper()
+        prof = tpu._tpu_profile(bio)
         with tempfile.TemporaryDirectory() as td:
             rt = pathlib.Path(td) / "rt"
-            rt.mkdir()
+            rt.mkdir(mode=0o755)
+            os.chmod(rt, 0o755)
+            (rt / tpu.RUNTIME_MARKER_FILE).write_text(tpu.RUNTIME_MARKER_CONTENT, encoding="utf-8")
+            os.chmod(rt / tpu.RUNTIME_MARKER_FILE, 0o644)
             old_gen = rt / ".bionic.1.1"
-            old_gen.mkdir()
-            for _, fname, _ in tpu.BIONIC_FILES:
-                (old_gen / fname).write_bytes(b"OLD")
+            old_gen.mkdir(mode=0o755)
+            os.chmod(old_gen, 0o755)
+            (old_gen / prof.gen_marker_file).write_text(prof.gen_marker_content, encoding="utf-8")
+            os.chmod(old_gen / prof.gen_marker_file, 0o644)
+            for _, fname, mode in tpu.BIONIC_FILES:
+                f = old_gen / fname
+                f.write_bytes(b"OLD")
+                os.chmod(f, mode)
 
-            tpu._publish_bionic_generation(rt, old_gen)
+            bio._publish_generation_locked(rt, old_gen, profile=prof)
             self.assertTrue((rt / "bionic").is_symlink())
             self.assertTrue(tpu.is_runtime_ready(rt))
             self.assertEqual((rt / "bionic" / "linker64").read_bytes(), b"OLD")
 
             new_gen = rt / ".bionic.2.2"
-            new_gen.mkdir()
-            for _, fname, _ in tpu.BIONIC_FILES:
-                (new_gen / fname).write_bytes(b"NEW")
+            new_gen.mkdir(mode=0o755)
+            os.chmod(new_gen, 0o755)
+            (new_gen / prof.gen_marker_file).write_text(prof.gen_marker_content, encoding="utf-8")
+            os.chmod(new_gen / prof.gen_marker_file, 0o644)
+            for _, fname, mode in tpu.BIONIC_FILES:
+                f = new_gen / fname
+                f.write_bytes(b"NEW")
+                os.chmod(f, mode)
 
-            tpu._publish_bionic_generation(rt, new_gen)
+            bio._publish_generation_locked(rt, new_gen, profile=prof)
             self.assertTrue((rt / "bionic").is_symlink())
             self.assertEqual((rt / "bionic" / "linker64").read_bytes(), b"NEW")
             self.assertFalse(old_gen.exists())
@@ -868,21 +823,28 @@ class TestRuntimeHelpersAndCli(unittest.TestCase):
             live_target.mkdir()
             for idx, bad_target in enumerate((str(live_target), "/nonexistent/dangling-target")):
                 rt2 = pathlib.Path(td) / f"rt_bad_{idx}"
-                rt2.mkdir()
+                rt2.mkdir(mode=0o755)
+                os.chmod(rt2, 0o755)
                 gen_ok = rt2 / ".bionic.3.3"
-                gen_ok.mkdir()
-                for _, fname, _ in tpu.BIONIC_FILES:
-                    (gen_ok / fname).write_bytes(b"ELF")
+                gen_ok.mkdir(mode=0o755)
+                os.chmod(gen_ok, 0o755)
+                (gen_ok / prof.gen_marker_file).write_text(prof.gen_marker_content, encoding="utf-8")
+                os.chmod(gen_ok / prof.gen_marker_file, 0o644)
+                for _, fname, mode in tpu.BIONIC_FILES:
+                    f = gen_ok / fname
+                    f.write_bytes(b"ELF")
+                    os.chmod(f, mode)
                 os.symlink(bad_target, rt2 / "bionic")
                 if idx == 0:
                     self.assertTrue((rt2 / "bionic").exists())
                 else:
                     self.assertFalse((rt2 / "bionic").exists())
-                with self.assertRaisesRegex(RuntimeError, "refusing to replace non-runtime path"):
-                    tpu._publish_bionic_generation(rt2, gen_ok)
+                with self.assertRaisesRegex(RuntimeError, "refusing to overwrite unowned runtime entry"):
+                    bio._publish_generation_locked(rt2, gen_ok, profile=prof)
                 self.assertEqual(os.readlink(rt2 / "bionic"), bad_target)
 
     def test_setup_runtime_preserves_stage_dir_and_reports_error_when_umount_fails(self) -> None:
+        bio = tpu._load_bionic_helper()
         with tempfile.TemporaryDirectory() as td:
             rt = pathlib.Path(td) / "rt"
             fake_vendor = mock.Mock()
@@ -903,15 +865,21 @@ class TestRuntimeHelpersAndCli(unittest.TestCase):
                     return mock.Mock(returncode=32, stdout="", stderr="target is busy")
                 return mock.Mock(returncode=0, stdout="", stderr="")
 
+            stderr_buf = io.StringIO()
             with (
                 mock.patch.object(tpu, "_require_root"),
-                mock.patch.object(tpu, "_load_vendor_lp_module", return_value=fake_vendor),
-                mock.patch.object(tpu, "_mount_readonly"),
-                mock.patch.object(tpu, "is_mountpoint_active", return_value=True),
-                mock.patch.object(tpu.subprocess, "run", side_effect=fake_run),
+                mock.patch.object(bio, "verify_trusted_path", side_effect=lambda p, **_kw: p),
+                mock.patch.object(bio, "_load_vendor_lp_module", return_value=fake_vendor),
+                mock.patch.object(bio, "_mount_ro"),
+                mock.patch.object(bio, "get_exact_mountinfo_entries", return_value=[{"mount_id": 42}]),
+                mock.patch.object(bio, "verify_stage_sys_mount", return_value=(True, "ok")),
+                mock.patch.object(bio, "is_mountpoint_active", return_value=True),
+                mock.patch.object(bio.subprocess, "run", side_effect=fake_run),
+                contextlib.redirect_stderr(stderr_buf),
             ):
-                with self.assertRaisesRegex(RuntimeError, "cleanup failed.*preserving stage directory"):
+                with self.assertRaisesRegex(RuntimeError, "missing com.android.runtime.apex"):
                     tpu.setup_runtime(rt, force=True)
+            self.assertIn("stage cleanup errors", stderr_buf.getvalue())
 
             # dmsetup remove must NOT be invoked while sys_mnt is still mounted
             self.assertFalse(any(c[:2] == ["dmsetup", "remove"] for c in dm_calls))
@@ -919,65 +887,33 @@ class TestRuntimeHelpersAndCli(unittest.TestCase):
             stage_dirs = [p for p in rt.iterdir() if p.name.startswith(".stage-")]
             self.assertEqual(len(stage_dirs), 1)
             self.assertTrue((stage_dirs[0] / "sys").is_dir())
-            self.assertTrue((stage_dirs[0] / tpu.STAGE_DM_NAME_FILE).is_file())
+            self.assertTrue((stage_dirs[0] / bio.STAGE_META_FILE).is_file())
             self.assertFalse(tpu.is_runtime_ready(rt))
 
     def test_setup_runtime_falls_back_when_active_system_slot_fails_mount(self) -> None:
-        import zipfile
-
+        bio = tpu._load_bionic_helper()
         with tempfile.TemporaryDirectory() as td:
             rt = pathlib.Path(td) / "rt"
-            fake_vendor = mock.Mock()
-            fake_vendor.find_unique_part_block_device.return_value = pathlib.Path("/dev/sda99")
-            fake_vendor.read_slot_suffix.return_value = "_b"
-            fake_vendor.parse_lp_slot_with_backup.side_effect = [
-                {"system_b": [(2000, 0, 4096)]},
-                {"system_a": [(1000, 0, 2048)]},
-            ]
-            fake_vendor.build_dm_table.side_effect = lambda _dev, exts: f"0 {exts[0][0]} linear 259:10 {exts[0][2]}\n"
-            fake_vendor.verify_readonly_dm.return_value = True
-
-            cmds: list[list[str]] = []
-            tables: list[str] = []
-            sys_mount_attempts = 0
-
-            def fake_run(cmd: list[str], input=None, **_kwargs: object) -> mock.Mock:
-                cmds.append(cmd)
-                if cmd[:3] == ["dmsetup", "create", "--readonly"]:
-                    tables.append(input or "")
-                return mock.Mock(returncode=0, stdout="", stderr="")
-
-            def fake_mount(src: pathlib.Path, target: pathlib.Path, *, loop: bool = False) -> None:
-                nonlocal sys_mount_attempts
-                if not loop:
-                    sys_mount_attempts += 1
-                    if sys_mount_attempts == 1:
-                        raise RuntimeError("bad geometry: block count exceeds size of device")
-                    apex_path = target / "system" / "apex" / "com.android.runtime.apex"
-                    apex_path.parent.mkdir(parents=True, exist_ok=True)
-                    with zipfile.ZipFile(apex_path, "w", compression=zipfile.ZIP_STORED) as zf:
-                        zf.writestr("apex_payload.img", b"FAKE_APEX")
-                else:
-                    for rel_src, _, _ in tpu.BIONIC_FILES:
-                        f = target / rel_src
-                        f.parent.mkdir(parents=True, exist_ok=True)
-                        f.write_bytes(b"ELF_BIONIC")
-
+            h = make_bionic_slot_fallback_harness(bionic_files=tpu.BIONIC_FILES)
             stderr = io.StringIO()
             with (
                 mock.patch.object(tpu, "_require_root"),
-                mock.patch.object(tpu, "_load_vendor_lp_module", return_value=fake_vendor),
-                mock.patch.object(tpu, "_mount_readonly", side_effect=fake_mount),
-                mock.patch.object(tpu, "is_mountpoint_active", return_value=False),
-                mock.patch.object(tpu.subprocess, "run", side_effect=fake_run),
+                mock.patch.object(bio, "verify_trusted_path", side_effect=lambda p, **_kw: p),
+                mock.patch.object(bio, "_load_vendor_lp_module", return_value=h["fake_vendor"]),
+                mock.patch.object(bio, "_mount_ro", side_effect=h["fake_mount"]),
+                mock.patch.object(bio, "get_exact_mountinfo_entries", return_value=[{"mount_id": 42}]),
+                mock.patch.object(bio, "verify_stage_sys_mount", return_value=(True, "ok")),
+                mock.patch.object(bio, "verify_stage_apex_mount", return_value=(True, "ok")),
+                mock.patch.object(bio, "is_mountpoint_active", return_value=False),
+                mock.patch.object(bio.subprocess, "run", side_effect=h["fake_run"]),
                 contextlib.redirect_stderr(stderr),
             ):
                 bionic_link = tpu.setup_runtime(rt, force=True)
 
             self.assertTrue(tpu.is_runtime_ready(rt))
             self.assertTrue(bionic_link.is_symlink())
-            self.assertEqual(tables, ["0 2000 linear 259:10 4096\n", "0 1000 linear 259:10 2048\n"])
-            dm_ops = [c[:2] for c in cmds if c[0] == "dmsetup"]
+            self.assertEqual(h["tables"], ["0 2000 linear 259:10 4096\n", "0 1000 linear 259:10 2048\n"])
+            dm_ops = [c[:2] for c in h["cmds"] if c[0] == "dmsetup"]
             self.assertEqual(
                 dm_ops,
                 [["dmsetup", "create"], ["dmsetup", "remove"], ["dmsetup", "create"], ["dmsetup", "remove"]],
@@ -987,35 +923,28 @@ class TestRuntimeHelpersAndCli(unittest.TestCase):
 
             # If removing the failed DM fails, setup_runtime must fail closed without creating a second DM.
             rt2 = pathlib.Path(td) / "rt2"
-            fake_vendor.parse_lp_slot_with_backup.side_effect = [
-                {"system_b": [(2000, 0, 4096)]},
-                {"system_a": [(1000, 0, 2048)]},
-            ]
-            fail_cmds: list[list[str]] = []
-
-            def fail_rm_run(cmd: list[str], **_kwargs: object) -> mock.Mock:
-                fail_cmds.append(cmd)
-                if cmd[:2] == ["dmsetup", "remove"]:
-                    return mock.Mock(returncode=1, stdout="", stderr="device busy")
-                return mock.Mock(returncode=0, stdout="", stderr="")
-
+            h["reset_slots"]()
             with (
                 mock.patch.object(tpu, "_require_root"),
-                mock.patch.object(tpu, "_load_vendor_lp_module", return_value=fake_vendor),
-                mock.patch.object(tpu, "_mount_readonly", side_effect=RuntimeError("bad geometry")),
-                mock.patch.object(tpu, "is_mountpoint_active", return_value=False),
-                mock.patch.object(tpu.subprocess, "run", side_effect=fail_rm_run),
+                mock.patch.object(bio, "verify_trusted_path", side_effect=lambda p, **_kw: p),
+                mock.patch.object(bio, "_load_vendor_lp_module", return_value=h["fake_vendor"]),
+                mock.patch.object(bio, "_mount_ro", side_effect=RuntimeError("bad geometry")),
+                mock.patch.object(bio, "is_mountpoint_active", return_value=False),
+                mock.patch.object(bio.subprocess, "run", side_effect=h["fail_rm_run"]),
             ):
                 with self.assertRaisesRegex(RuntimeError, "failed to remove DM"):
                     tpu.setup_runtime(rt2, force=True)
-            self.assertEqual(sum(1 for c in fail_cmds if c[:2] == ["dmsetup", "create"]), 1)
+            self.assertEqual(sum(1 for c in h["fail_cmds"] if c[:2] == ["dmsetup", "create"]), 1)
 
     def test_teardown_and_setup_ownership_guards_preserve_unrelated_files_and_lock_inode(self) -> None:
+        bio = tpu._load_bionic_helper()
+        prof = tpu._tpu_profile(bio)
         with tempfile.TemporaryDirectory() as td:
             # 1. Unrelated directory with lookalike names (`.stage-notes`, `.bionic.foo`, `.bionic.1.2` with
             #    extra file, unowned `cache`, unowned `bionic`): teardown must touch NOTHING and not create `.lock`.
             unrelated = pathlib.Path(td) / "unrelated"
-            unrelated.mkdir()
+            unrelated.mkdir(mode=0o755)
+            os.chmod(unrelated, 0o755)
             (unrelated / "keep.txt").write_text("precious", encoding="utf-8")
             (unrelated / ".stage-notes").write_text("my notes", encoding="utf-8")
             (unrelated / ".stage-unrelated").mkdir()
@@ -1027,7 +956,8 @@ class TestRuntimeHelpersAndCli(unittest.TestCase):
             (unrelated / "bionic").mkdir()
             (unrelated / "bionic" / "user_file.txt").write_text("not-tpu", encoding="utf-8")
 
-            tpu.teardown_runtime(unrelated)
+            with mock.patch.object(tpu, "_require_root"):
+                tpu.teardown_runtime(unrelated)
             self.assertEqual((unrelated / "keep.txt").read_text(encoding="utf-8"), "precious")
             self.assertEqual((unrelated / ".stage-notes").read_text(encoding="utf-8"), "my notes")
             self.assertEqual((unrelated / ".stage-unrelated" / "work.txt").read_text(encoding="utf-8"), "keep")
@@ -1047,15 +977,21 @@ class TestRuntimeHelpersAndCli(unittest.TestCase):
             # 2. Owned runtime directory with mixed unrelated files: removes ONLY verified owned artifacts
             #    and preserves unrelated files, unowned `.bionic.*`, and `.lock` inode.
             rt = pathlib.Path(td) / "rt"
-            rt.mkdir()
+            rt.mkdir(mode=0o755)
+            os.chmod(rt, 0o755)
             lock_file = rt / ".lock"
             lock_file.write_bytes(b"")
+            os.chmod(lock_file, 0o644)
             lock_ino_before = lock_file.stat().st_ino
             (rt / tpu.RUNTIME_MARKER_FILE).write_text(tpu.RUNTIME_MARKER_CONTENT, encoding="utf-8")
             gen = rt / ".bionic.42.999"
-            gen.mkdir()
-            for _, fname, _ in tpu.BIONIC_FILES:
-                (gen / fname).write_bytes(b"ELF")
+            gen.mkdir(mode=0o755)
+            os.chmod(gen, 0o755)
+            (gen / prof.gen_marker_file).write_text(prof.gen_marker_content, encoding="utf-8")
+            for _, fname, mode in tpu.BIONIC_FILES:
+                f = gen / fname
+                f.write_bytes(b"ELF")
+                os.chmod(f, mode)
             foreign_bionic = rt / ".bionic.99.100"
             foreign_bionic.mkdir()
             (foreign_bionic / "extra_user_file").write_text("do-not-delete", encoding="utf-8")
@@ -1072,7 +1008,8 @@ class TestRuntimeHelpersAndCli(unittest.TestCase):
             (rt / "other_dir").mkdir()
             (rt / "other_dir" / "item").write_text("safe", encoding="utf-8")
 
-            tpu.teardown_runtime(rt)
+            with mock.patch.object(tpu, "_require_root"):
+                tpu.teardown_runtime(rt)
             self.assertFalse((rt / "bionic").exists() or (rt / "bionic").is_symlink())
             self.assertFalse(gen.exists())
             self.assertFalse((rt / "cache").exists())
@@ -1084,6 +1021,8 @@ class TestRuntimeHelpersAndCli(unittest.TestCase):
             self.assertEqual(lock_file.stat().st_ino, lock_ino_before)
 
     def test_is_mountpoint_active_handles_relative_escaped_paths_and_unreadable_mounts(self) -> None:
+        bio = tpu._load_bionic_helper()
+        prof = tpu._tpu_profile(bio)
         with tempfile.TemporaryDirectory() as td:
             spaced_dir = pathlib.Path(td) / "my tpu dir" / ".stage-abc"
             sys_mnt = spaced_dir / "sys"
@@ -1098,36 +1037,39 @@ class TestRuntimeHelpersAndCli(unittest.TestCase):
             )
 
             # Exact match via escaped space path, AND relative path match, AND parent-dir check
-            self.assertTrue(tpu.is_mountpoint_active(sys_mnt, proc_mounts=proc_mounts))
-            self.assertTrue(tpu.is_mountpoint_active(spaced_dir, proc_mounts=proc_mounts))
+            self.assertTrue(bio.is_mountpoint_active(sys_mnt, proc_mounts=proc_mounts))
+            self.assertTrue(bio.is_mountpoint_active(spaced_dir, proc_mounts=proc_mounts))
             old_cwd = os.getcwd()
             try:
                 os.chdir(td)
                 rel_sys = pathlib.Path("my tpu dir") / ".stage-abc" / "sys"
-                self.assertTrue(tpu.is_mountpoint_active(rel_sys, proc_mounts=proc_mounts))
+                self.assertTrue(bio.is_mountpoint_active(rel_sys, proc_mounts=proc_mounts))
             finally:
                 os.chdir(old_cwd)
 
             # Unreadable /proc/mounts must raise OSError, and _cleanup_stage_dir must fail closed & preserve stage
             missing_mounts = pathlib.Path(td) / "no_such_proc_mounts"
             with self.assertRaises(OSError):
-                tpu.is_mountpoint_active(sys_mnt, proc_mounts=missing_mounts)
+                bio.is_mountpoint_active(sys_mnt, proc_mounts=missing_mounts)
 
             (spaced_dir / tpu.STAGE_MARKER_FILE).write_text(tpu.STAGE_MARKER_CONTENT, encoding="utf-8")
-            with mock.patch.object(tpu, "is_mountpoint_active", side_effect=OSError("procfs unavailable")):
-                errs = tpu._cleanup_stage_dir(spaced_dir)
+            with mock.patch.object(bio, "is_mountpoint_active", side_effect=OSError("procfs unavailable")):
+                errs = bio._cleanup_stage_dir(spaced_dir, profile=prof)
             self.assertTrue(any("cannot verify mount state" in e for e in errs))
-            self.assertTrue(any("preserving stage directory" in e for e in errs))
             self.assertTrue(spaced_dir.is_dir())
 
     def test_cleanup_stage_skips_dm_remove_on_apex_failure_or_other_stage_mount(self) -> None:
+        bio = tpu._load_bionic_helper()
+        prof = tpu._tpu_profile(bio)
         with tempfile.TemporaryDirectory() as td:
             # Case 1: apex unmount fails while sys unmounts -> dmsetup remove MUST NOT run
             st1 = pathlib.Path(td) / ".stage-1"
             (st1 / "apex").mkdir(parents=True)
             (st1 / "sys").mkdir(parents=True)
             (st1 / tpu.STAGE_MARKER_FILE).write_text(tpu.STAGE_MARKER_CONTENT, encoding="utf-8")
-            (st1 / tpu.STAGE_DM_NAME_FILE).write_text("headless-tpu-sys-101\n", encoding="utf-8")
+            (st1 / bio.STAGE_META_FILE).write_text(
+                json.dumps({"dm_name": "headless-tpu-sys-101"}), encoding="utf-8"
+            )
 
             calls1: list[list[str]] = []
 
@@ -1137,18 +1079,21 @@ class TestRuntimeHelpersAndCli(unittest.TestCase):
                     return mock.Mock(returncode=32, stdout="", stderr="busy")
                 return mock.Mock(returncode=0, stdout="", stderr="")
 
-            def active1(p: pathlib.Path) -> bool:
+            def active1(p: pathlib.Path, **_kw: object) -> bool:
                 return p.name == "apex"
 
             with (
-                mock.patch.object(tpu.subprocess, "run", side_effect=run1),
-                mock.patch.object(tpu, "is_mountpoint_active", side_effect=active1),
+                mock.patch.object(bio.subprocess, "run", side_effect=run1),
+                mock.patch.object(bio, "is_mountpoint_active", side_effect=active1),
+                mock.patch.object(bio, "verify_stage_apex_mount", return_value=(True, "ok")),
+                mock.patch.object(bio, "verify_stage_sys_mount", return_value=(True, "ok")),
             ):
-                errs1 = tpu._cleanup_stage_dir(
+                errs1 = bio._cleanup_stage_dir(
                     st1,
                     known_dm_name="headless-tpu-sys-101",
                     assume_mounted_apex=True,
                     assume_mounted_sys=True,
+                    profile=prof,
                 )
             self.assertFalse(any(c[:2] == ["dmsetup", "remove"] for c in calls1))
             self.assertTrue(any("skipping dmsetup remove" in e for e in errs1))
@@ -1160,7 +1105,9 @@ class TestRuntimeHelpersAndCli(unittest.TestCase):
             (st2 / "sys").mkdir(parents=True)
             (st2 / "extra").mkdir(parents=True)
             (st2 / tpu.STAGE_MARKER_FILE).write_text(tpu.STAGE_MARKER_CONTENT, encoding="utf-8")
-            (st2 / tpu.STAGE_DM_NAME_FILE).write_text("headless-tpu-sys-202\n", encoding="utf-8")
+            (st2 / bio.STAGE_META_FILE).write_text(
+                json.dumps({"dm_name": "headless-tpu-sys-202"}), encoding="utf-8"
+            )
 
             calls2: list[list[str]] = []
 
@@ -1168,15 +1115,14 @@ class TestRuntimeHelpersAndCli(unittest.TestCase):
                 calls2.append(cmd)
                 return mock.Mock(returncode=0, stdout="", stderr="")
 
-            def active2(p: pathlib.Path) -> bool:
-                # Only stage_dir itself reports an active child mount (e.g. under st2/extra)
+            def active2(p: pathlib.Path, **_kw: object) -> bool:
                 return os.path.abspath(str(p)) == os.path.abspath(str(st2))
 
             with (
-                mock.patch.object(tpu.subprocess, "run", side_effect=run2),
-                mock.patch.object(tpu, "is_mountpoint_active", side_effect=active2),
+                mock.patch.object(bio.subprocess, "run", side_effect=run2),
+                mock.patch.object(bio, "is_mountpoint_active", side_effect=active2),
             ):
-                errs2 = tpu._cleanup_stage_dir(st2, known_dm_name="headless-tpu-sys-202")
+                errs2 = bio._cleanup_stage_dir(st2, known_dm_name="headless-tpu-sys-202", profile=prof)
             self.assertFalse(any(c[:2] == ["dmsetup", "remove"] for c in calls2))
             self.assertTrue(any("skipping dmsetup remove" in e for e in errs2))
             self.assertTrue(st2.is_dir())
@@ -1184,6 +1130,7 @@ class TestRuntimeHelpersAndCli(unittest.TestCase):
     def test_setup_cleanup_failure_skips_publish_and_teardown_recovers_mounts_and_dm(self) -> None:
         import zipfile as _zf
 
+        bio = tpu._load_bionic_helper()
         with tempfile.TemporaryDirectory() as td:
             rt = pathlib.Path(td) / "rt"
             fake_vendor = mock.Mock()
@@ -1198,7 +1145,7 @@ class TestRuntimeHelpersAndCli(unittest.TestCase):
             active_dms: set[str] = set()
             umount_should_fail = True
 
-            def fake_mount(src: pathlib.Path, target: pathlib.Path, *, loop: bool = False) -> None:
+            def fake_mount(src: pathlib.Path, target: pathlib.Path, *, loop: bool = False, **_kw: object) -> None:
                 active_mounts.add(os.path.abspath(str(target)))
                 if not loop:
                     apex_path = target / "system" / "apex" / "com.android.runtime.apex"
@@ -1211,7 +1158,7 @@ class TestRuntimeHelpersAndCli(unittest.TestCase):
                         f.parent.mkdir(parents=True, exist_ok=True)
                         f.write_bytes(b"ELF")
 
-            def fake_is_mounted(target: pathlib.Path) -> bool:
+            def fake_is_mounted(target: pathlib.Path, **_kw: object) -> bool:
                 t = os.path.abspath(str(target))
                 return any(m == t or m.startswith(t + os.sep) for m in active_mounts)
 
@@ -1235,13 +1182,17 @@ class TestRuntimeHelpersAndCli(unittest.TestCase):
 
             with (
                 mock.patch.object(tpu, "_require_root"),
-                mock.patch.object(tpu, "_load_vendor_lp_module", return_value=fake_vendor),
-                mock.patch.object(tpu, "_mount_readonly", side_effect=fake_mount),
-                mock.patch.object(tpu, "is_mountpoint_active", side_effect=fake_is_mounted),
-                mock.patch.object(tpu.subprocess, "run", side_effect=fake_run),
+                mock.patch.object(bio, "verify_trusted_path", side_effect=lambda p, **_kw: p),
+                mock.patch.object(bio, "_load_vendor_lp_module", return_value=fake_vendor),
+                mock.patch.object(bio, "_mount_ro", side_effect=fake_mount),
+                mock.patch.object(bio, "get_exact_mountinfo_entries", return_value=[{"mount_id": 42}]),
+                mock.patch.object(bio, "verify_stage_sys_mount", return_value=(True, "ok")),
+                mock.patch.object(bio, "verify_stage_apex_mount", return_value=(True, "ok")),
+                mock.patch.object(bio, "is_mountpoint_active", side_effect=fake_is_mounted),
+                mock.patch.object(bio.subprocess, "run", side_effect=fake_run),
             ):
                 # 1. Extraction succeeds, but umount fails -> must NOT publish bionic!
-                with self.assertRaisesRegex(RuntimeError, "setup cleanup failed"):
+                with self.assertRaisesRegex(RuntimeError, "cleanup failed"):
                     tpu.setup_runtime(rt, force=True)
 
                 self.assertFalse(tpu.is_runtime_ready(rt))
@@ -1251,7 +1202,7 @@ class TestRuntimeHelpersAndCli(unittest.TestCase):
                 self.assertEqual(len(active_mounts), 2)
 
                 # 2. Teardown while still busy must fail and preserve stage dir + DM
-                with self.assertRaisesRegex(RuntimeError, "teardown cleanup failed"):
+                with self.assertRaisesRegex(RuntimeError, "teardown encountered errors"):
                     tpu.teardown_runtime(rt)
                 self.assertEqual(len([p for p in rt.iterdir() if p.name.startswith(".stage-")]), 1)
                 self.assertEqual(len(active_dms), 1)
@@ -1262,6 +1213,159 @@ class TestRuntimeHelpersAndCli(unittest.TestCase):
                 self.assertEqual(active_mounts, set())
                 self.assertEqual(active_dms, set())
                 self.assertEqual([p for p in rt.iterdir() if p.name.startswith(".stage-")], [])
+
+    @unittest.skipIf(os.name != "posix", "POSIX O_NOFOLLOW and permission checks require POSIX")
+    def test_tpu_runtime_hardening_rejects_symlink_lock_and_writable_bionic(self) -> None:
+        """Regression test for BUG266: tpu-ctl delegates to hardened headless_bionic runtime."""
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            rt = root / "rt"
+            rt.mkdir(mode=0o755)
+            os.chmod(rt, 0o755)
+            victim = root / "victim"
+            victim.write_text("do-not-touch", encoding="utf-8")
+            os.symlink(str(victim), rt / ".lock")
+            with mock.patch.object(tpu, "_require_root"):
+                with self.assertRaises(OSError):
+                    tpu.setup_runtime(rt)
+            self.assertEqual(victim.read_text(encoding="utf-8"), "do-not-touch")
+
+            # World-writable linker64 fails runtime readiness (BUG266)
+            bio = tpu._load_bionic_helper()
+            prof = tpu._tpu_profile(bio)
+            rt2 = root / "rt2"
+            rt2.mkdir(mode=0o755)
+            os.chmod(rt2, 0o755)
+            (rt2 / tpu.RUNTIME_MARKER_FILE).write_text(tpu.RUNTIME_MARKER_CONTENT, encoding="utf-8")
+            os.chmod(rt2 / tpu.RUNTIME_MARKER_FILE, 0o644)
+            gen = rt2 / ".bionic.1.2"
+            gen.mkdir(mode=0o755)
+            os.chmod(gen, 0o755)
+            (gen / prof.gen_marker_file).write_text(prof.gen_marker_content, encoding="utf-8")
+            os.chmod(gen / prof.gen_marker_file, 0o644)
+            for _, fname, mode in tpu.BIONIC_FILES:
+                f = gen / fname
+                f.write_bytes(b"ELF")
+                os.chmod(f, mode)
+            os.symlink(gen.name, rt2 / "bionic")
+            self.assertTrue(tpu.is_runtime_ready(rt2))
+            os.chmod(gen / "linker64", 0o777)
+            self.assertFalse(tpu.is_runtime_ready(rt2))
+
+    def test_pre_upgrade_unmarked_bionic_generation_teardown_and_setup_succeed(self) -> None:
+        bio = tpu._load_bionic_helper()
+
+        def _seed_pre_upgrade_rt(rt: pathlib.Path, *, include_root_marker: bool = True) -> pathlib.Path:
+            rt.mkdir(mode=0o755)
+            os.chmod(rt, 0o755)
+            if include_root_marker:
+                marker = rt / tpu.RUNTIME_MARKER_FILE
+                marker.write_text(tpu.RUNTIME_MARKER_CONTENT, encoding="utf-8")
+                os.chmod(marker, 0o644)
+            legacy_gen = rt / ".bionic.1234.56789"
+            legacy_gen.mkdir(mode=0o755)
+            os.chmod(legacy_gen, 0o755)
+            for _, fname, mode in tpu.BIONIC_FILES:
+                f = legacy_gen / fname
+                f.write_bytes(b"LEGACY_ELF")
+                os.chmod(f, mode)
+            os.symlink(legacy_gen.name, rt / "bionic")
+            return legacy_gen
+
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+
+            # 1. Pre-upgrade /run/headless-tpu -> recognized as ready, teardown removes cleanly, setup recreates marked gen!
+            rt1 = root / "rt_teardown_then_setup"
+            legacy1 = _seed_pre_upgrade_rt(rt1, include_root_marker=True)
+            self.assertTrue(tpu.is_runtime_ready(rt1))
+            with mock.patch.object(tpu, "_require_root"):
+                tpu.teardown_runtime(rt1)
+            self.assertFalse(legacy1.exists())
+            self.assertFalse((rt1 / "bionic").exists() or (rt1 / "bionic").is_symlink())
+            self.assertFalse((rt1 / tpu.RUNTIME_MARKER_FILE).exists())
+
+            h1 = make_bionic_slot_fallback_harness(bionic_files=tpu.BIONIC_FILES)
+            with (
+                mock.patch.object(tpu, "_require_root"),
+                mock.patch.object(bio, "verify_trusted_path", side_effect=lambda p, **_kw: p),
+                mock.patch.object(bio, "_load_vendor_lp_module", return_value=h1["fake_vendor"]),
+                mock.patch.object(bio, "_mount_ro", side_effect=h1["fake_mount"]),
+                mock.patch.object(bio, "get_exact_mountinfo_entries", return_value=[{"mount_id": 42}]),
+                mock.patch.object(bio, "verify_stage_sys_mount", return_value=(True, "ok")),
+                mock.patch.object(bio, "verify_stage_apex_mount", return_value=(True, "ok")),
+                mock.patch.object(bio, "is_mountpoint_active", return_value=False),
+                mock.patch.object(bio.subprocess, "run", side_effect=h1["fake_run"]),
+                contextlib.redirect_stderr(io.StringIO()),
+            ):
+                bionic_link1 = tpu.setup_runtime(rt1, force=False)
+            self.assertTrue(bionic_link1.is_symlink())
+            self.assertTrue(tpu.is_runtime_ready(rt1))
+            self.assertTrue((rt1 / os.readlink(bionic_link1) / tpu.GEN_MARKER_FILE).is_file())
+
+            # 2. Pre-upgrade /run/headless-tpu -> force setup upgrades seamlessly and prunes legacy unmarked gen!
+            rt2 = root / "rt_direct_setup"
+            legacy2 = _seed_pre_upgrade_rt(rt2, include_root_marker=True)
+            self.assertTrue(tpu.is_runtime_ready(rt2))
+            h2 = make_bionic_slot_fallback_harness(bionic_files=tpu.BIONIC_FILES)
+            with (
+                mock.patch.object(tpu, "_require_root"),
+                mock.patch.object(bio, "verify_trusted_path", side_effect=lambda p, **_kw: p),
+                mock.patch.object(bio, "_load_vendor_lp_module", return_value=h2["fake_vendor"]),
+                mock.patch.object(bio, "_mount_ro", side_effect=h2["fake_mount"]),
+                mock.patch.object(bio, "get_exact_mountinfo_entries", return_value=[{"mount_id": 42}]),
+                mock.patch.object(bio, "verify_stage_sys_mount", return_value=(True, "ok")),
+                mock.patch.object(bio, "verify_stage_apex_mount", return_value=(True, "ok")),
+                mock.patch.object(bio, "is_mountpoint_active", return_value=False),
+                mock.patch.object(bio.subprocess, "run", side_effect=h2["fake_run"]),
+                contextlib.redirect_stderr(io.StringIO()),
+            ):
+                bionic_link2 = tpu.setup_runtime(rt2, force=True)
+            self.assertTrue(bionic_link2.is_symlink())
+            self.assertTrue(tpu.is_runtime_ready(rt2))
+            self.assertFalse(legacy2.exists())
+            self.assertTrue((rt2 / os.readlink(bionic_link2) / tpu.GEN_MARKER_FILE).is_file())
+
+            # 3. Unowned dir WITHOUT .headless-tpu-runtime must STILL fail closed on both teardown and setup!
+            rt3 = root / "rt_unowned"
+            legacy3 = _seed_pre_upgrade_rt(rt3, include_root_marker=False)
+            with mock.patch.object(tpu, "_require_root"):
+                tpu.teardown_runtime(rt3)
+                self.assertTrue(legacy3.is_dir())
+                self.assertTrue((rt3 / "bionic").is_symlink())
+                with self.assertRaisesRegex(RuntimeError, "refusing to claim"):
+                    tpu.setup_runtime(rt3)
+            self.assertTrue(legacy3.is_dir())
+
+            # 4. Owned dir with .bionic.<digits>.<digits> containing an unrelated file must STILL preserve it!
+            rt4 = root / "rt_owned_foreign"
+            legacy4 = _seed_pre_upgrade_rt(rt4, include_root_marker=True)
+            foreign = rt4 / ".bionic.9999.1111"
+            foreign.mkdir(mode=0o755)
+            os.chmod(foreign, 0o755)
+            (foreign / "user_notes.txt").write_text("keep", encoding="utf-8")
+            with mock.patch.object(tpu, "_require_root"):
+                tpu.teardown_runtime(rt4)
+            self.assertFalse(legacy4.exists())
+            self.assertEqual((foreign / "user_notes.txt").read_text(encoding="utf-8"), "keep")
+
+    def test_select_ssd_output_tensors_disambiguates_4_class_by_name(self) -> None:
+        """Regression test for BUG177: 4-class SSD models have identical boxes & scores sizes."""
+        meta = {
+            "num_anchors": 2,
+            "num_classes": 4,
+            "boxes": {"name": "box_encodings", "dtype": "uint8"},
+            "scores": {"name": "class_predictions", "dtype": "uint8"},
+        }
+        # Worker returns [scores, boxes] in reversed order, both 2 * 4 = 8 bytes
+        outs = [
+            {"name": "class_predictions", "dtype": "uint8", "bytes": 8},
+            {"name": "box_encodings", "dtype": "uint8", "bytes": 8},
+        ]
+        raws = [b"SCORES_8", b"BOXES__8"]
+        box_raw, score_raw = tpu._select_ssd_output_tensors(outs, raws, meta)
+        self.assertEqual(box_raw, b"BOXES__8")
+        self.assertEqual(score_raw, b"SCORES_8")
 
     def test_inspect_tflite_model_and_cli(self) -> None:
         ssd_raw = build_synthetic_ssd_tflite(
@@ -1286,12 +1390,6 @@ class TestRuntimeHelpersAndCli(unittest.TestCase):
         self.assertFalse(non_ssd_info["has_edgetpu_custom_op"])
         self.assertEqual(non_ssd_info["custom_ops"], [])
 
-        # Detect Coral edgetpu-custom-op (same custom op name check)
-        edgetpu_raw = ssd_raw.replace(
-            tpu.POSTPROCESS_CUSTOM_CODE.encode("ascii"),
-            tpu.EDGETPU_CUSTOM_CODE.encode("ascii") + b"\x00" * (len(tpu.POSTPROCESS_CUSTOM_CODE) - len(tpu.EDGETPU_CUSTOM_CODE)),
-        )
-        # Note: FlatBuffer string length prefix still covers original length; verify cleanly via helper test
         # Build a clean edgetpu-custom-op FlatBuffer by swapping the string length prefix too.
         old_s = tpu.POSTPROCESS_CUSTOM_CODE.encode("ascii")
         new_s = tpu.EDGETPU_CUSTOM_CODE.encode("ascii")
@@ -1329,30 +1427,15 @@ class TestBuenosAndMultiSocDiscovery(unittest.TestCase):
             root = pathlib.Path(td)
 
             # 1. Tensor G5 (rango) via /sys/class/edgetpu/edgetpu-soc/device -> *.buenos
-            sys1 = root / "sys1"
-            dev1 = root / "dev1"
-            plat1 = sys1 / "devices" / "platform" / "38000000.buenos"
-            plat1.mkdir(parents=True)
-            dev1.mkdir(parents=True)
-            (dev1 / "edgetpu-soc").write_text("", encoding="utf-8")
-            cls1 = sys1 / "class" / "edgetpu" / "edgetpu-soc"
-            cls1.mkdir(parents=True)
-            if os.name == "posix":
-                os.symlink(plat1, cls1 / "device")
-                os.symlink("/sys/bus/platform/drivers/buenos", plat1 / "driver")
-            else:
-                (cls1 / "uevent").write_text("DEVNAME=edgetpu-soc\n", encoding="utf-8")
-                (plat1 / "uevent").write_text("DRIVER=buenos\n", encoding="utf-8")
-            (plat1 / "firmware_version").write_text("buenos-1.2.3\n", encoding="utf-8")
-
-            d1 = tpu.discover_tpu_device(sysfs_root=sys1, dev_root=dev1)
+            t1 = create_fake_buenos_tree(root / "t1", firmware_version="buenos-1.2.3")
+            d1 = tpu.discover_tpu_device(sysfs_root=t1["sysfs"], dev_root=t1["dev"])
             self.assertEqual(d1["backend"], "buenos")
             self.assertEqual(d1["driver"], "buenos")
             self.assertTrue(d1["device_present"])
-            self.assertEqual(d1["devnode"], dev1 / "edgetpu-soc")
-            self.assertEqual(d1["class_path"], cls1)
+            self.assertEqual(d1["devnode"], t1["dev"] / "edgetpu-soc")
+            self.assertEqual(d1["class_path"], t1["cls"])
             if os.name == "posix":
-                self.assertEqual(d1["sysfs_path"], plat1.resolve())
+                self.assertEqual(d1["sysfs_path"], t1["plat"].resolve())
 
             # 2. Tensor G5 via platform fallback /sys/devices/platform/*.buenos + /dev/buenos
             sys2 = root / "sys2"
@@ -1455,54 +1538,19 @@ class TestBuenosAndMultiSocDiscovery(unittest.TestCase):
     def test_buenos_status_info_json_human_and_worker_env(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = pathlib.Path(td)
-            sysfs = root / "sys"
-            dev = root / "dev"
-            vendor_lib = root / "vendor" / "lib64"
-            vendor_fw = root / "vendor" / "firmware"
-            lib_dir = root / "lib"
-            rt_dir = root / "rt"
-            dconf = root / "device.conf"
-
-            plat = sysfs / "devices" / "platform" / "38000000.buenos"
-            plat.mkdir(parents=True)
-            (plat / "firmware_type").write_text("prod\n", encoding="utf-8")
-            (plat / "firmware_version").write_text("buenos-2026.06\n", encoding="utf-8")
-            (plat / "tpu_utilization").write_text("0 40 0\n", encoding="utf-8")
-            (plat / "device_utilization").write_text("17\n", encoding="utf-8")
-            (plat / "tpu_active_cycle_count").write_text("987654\n", encoding="utf-8")
-            (plat / "firmware_crash_count").write_text("0\n", encoding="utf-8")
-            (plat / "watchdog_timeout_count").write_text("0\n", encoding="utf-8")
-
-            cls = sysfs / "class" / "edgetpu" / "edgetpu-soc"
-            cls.mkdir(parents=True)
-            if os.name == "posix":
-                os.symlink(plat, cls / "device")
-                os.symlink("/sys/bus/platform/drivers/buenos", plat / "driver")
-            else:
-                (plat / "uevent").write_text("DRIVER=buenos\n", encoding="utf-8")
-
-            tz = sysfs / "class" / "thermal" / "thermal_zone7"
-            tz.mkdir(parents=True)
-            (tz / "type").write_text("TPU\n", encoding="utf-8")
-            (tz / "temp").write_text("41500\n", encoding="utf-8")
-
-            dev.mkdir(parents=True)
-            (dev / "edgetpu-soc").write_text("", encoding="utf-8")
-
-            (vendor_fw / "google").mkdir(parents=True)
-            (vendor_fw / "google" / "edgetpu-buenos.fw").write_bytes(b"FW")
-
-            vendor_lib.mkdir(parents=True)
-            for lib_name in tpu.VENDOR_TPU_RUNTIME_LIBS:
-                (vendor_lib / lib_name).write_bytes(b"\x7fELF")
-
-            (lib_dir / "shim").mkdir(parents=True)
-            (lib_dir / "headless-tpu-worker").write_bytes(b"\x7fELF")
-            (lib_dir / "shim" / "libedgetpu_client.google.so").write_bytes(b"\x7fELF")
-            (rt_dir / "bionic").mkdir(parents=True)
-            (rt_dir / "bionic" / "linker64").write_bytes(b"\x7fELF")
-
-            dconf.write_text("DEVICE_CODENAME=rango\nDEVICE_SOC=lga\n", encoding="utf-8")
+            tree = create_fake_buenos_tree(
+                root,
+                firmware_version="buenos-2026.06",
+                extra_plat_attrs={"device_utilization": "17", "tpu_active_cycle_count": "987654"},
+                vendor_libs=tpu.VENDOR_TPU_RUNTIME_LIBS,
+                worker_bin_name="headless-tpu-worker",
+                shim_files=("libedgetpu_client.google.so",),
+                thermal_temp_mc=41500,
+                firmware_relpath="google/edgetpu-buenos.fw",
+                create_runtime_linker=True,
+            )
+            sysfs, dev, vendor_lib, vendor_fw = tree["sysfs"], tree["dev"], tree["vendor_lib"], tree["vendor_fw"]
+            lib_dir, rt_dir, dconf = tree["lib_dir"], tree["rt_dir"], tree["dconf"]
 
             st = tpu.read_tpu_status(
                 runtime_dir=rt_dir,
@@ -1613,36 +1661,99 @@ class TestBuenosAndMultiSocDiscovery(unittest.TestCase):
             self.assertIn("libedgetpu_client.google.so", cmd_gs101[4])
             self.assertIn("libmetrics_logger.so", cmd_gs101[4])
 
-    def test_tpu_sources_lf_and_worker_env_support(self) -> None:
-        tpu_files = [
-            SCRIPT_PATH,
-            REPO_ROOT / "tools" / "tpu" / "shim_client.c",
-            REPO_ROOT / "tools" / "tpu" / "shim_metrics.c",
-            REPO_ROOT / "tools" / "tpu" / "worker.c",
-            REPO_ROOT / "tools" / "tpu" / "build.sh",
-        ]
-        for path in tpu_files:
-            self.assertNotIn(b"\r", path.read_bytes(), f"CRLF detected in {path}")
+    def test_teardown_runtime_mountpoint_guard_and_locked_marker_recheck(self) -> None:
+        bio = tpu._load_bionic_helper()
+        prof = tpu._tpu_profile(bio)
+        with tempfile.TemporaryDirectory() as td:
+            rt = pathlib.Path(td) / "rt"
+            rt.mkdir(mode=0o755)
+            os.chmod(rt, 0o755)
+            (rt / tpu.RUNTIME_MARKER_FILE).write_text(tpu.RUNTIME_MARKER_CONTENT, encoding="utf-8")
+            os.chmod(rt / tpu.RUNTIME_MARKER_FILE, 0o644)
+            cache_dir = rt / "cache"
+            cache_dir.mkdir(mode=0o755)
+            os.chmod(cache_dir, 0o755)
+            (cache_dir / tpu.CACHE_MARKER_FILE).write_text(tpu.CACHE_MARKER_CONTENT, encoding="utf-8")
+            os.chmod(cache_dir / tpu.CACHE_MARKER_FILE, 0o644)
+            (cache_dir / "model.dgc").write_bytes(b"DGC")
 
-        shim_src = (REPO_ROOT / "tools" / "tpu" / "shim_client.c").read_text(encoding="utf-8")
-        metrics_src = (REPO_ROOT / "tools" / "tpu" / "shim_metrics.c").read_text(encoding="utf-8")
-        worker_src = (REPO_ROOT / "tools" / "tpu" / "worker.c").read_text(encoding="utf-8")
-        build_sh = (REPO_ROOT / "tools" / "tpu" / "build.sh").read_text(encoding="utf-8")
-        for src in (shim_src, worker_src):
-            self.assertIn("HEADLESS_TPU_DEVNODE", src)
-            self.assertIn("/dev/edgetpu-soc", src)
-            self.assertIn("/dev/buenos", src)
-            self.assertIn("/dev/abrolhos", src)
-            self.assertIn("access(", src)
-        self.assertIn("HEADLESS_TPU_CHIP_TYPE", worker_src)
-        self.assertIn("DarwinnDelegate_GetDefaultDeviceSpec", worker_src)
-        self.assertIn("DarwinnApi2_VirtualDevice_CreateWakeLock", worker_src)
-        self.assertIn("DarwinnApi2_VirtualDevice_CreateAcquireWakeLockRequest", worker_src)
-        self.assertIn("DarwinnApi2_VirtualDevice_CreateReleaseWakeLockRequest", worker_src)
-        self.assertIn("poll(", worker_src)
-        self.assertIn("return 0;", metrics_src)
-        self.assertIn("int access(void)", build_sh)
-        self.assertIn("int poll(void)", build_sh)
+            # 1. Mounted cache directory must NEVER be rmtree'd and runtime marker must stay intact.
+            with (
+                mock.patch.object(tpu, "_require_root"),
+                mock.patch.object(bio, "is_mountpoint_active", side_effect=lambda p, **_kw: p == cache_dir),
+            ):
+                with self.assertRaisesRegex(RuntimeError, "refusing to delete mounted cache"):
+                    tpu.teardown_runtime(rt)
+            self.assertTrue((cache_dir / "model.dgc").is_file())
+            self.assertTrue((rt / tpu.RUNTIME_MARKER_FILE).is_file())
+
+            # 2. If runtime marker vanishes before lock is acquired, re-check inside lock exits cleanly.
+            orig_lock = bio._runtime_lock
+
+            @contextlib.contextmanager
+            def _racing_lock(*args: object, **kwargs: object):
+                with orig_lock(*args, **kwargs):
+                    (rt / tpu.RUNTIME_MARKER_FILE).unlink()
+                    yield
+
+            with (
+                mock.patch.object(tpu, "_require_root"),
+                mock.patch.object(bio, "_runtime_lock", side_effect=_racing_lock),
+            ):
+                tpu.teardown_runtime(rt)
+            # Cache dir must NOT have been touched once marker was gone inside lock!
+            self.assertTrue((cache_dir / "model.dgc").is_file())
+
+            # 3. main() validates cache under runtime read lock and never calls unlocked ensure_trusted_dir.
+            (rt / tpu.RUNTIME_MARKER_FILE).write_text(tpu.RUNTIME_MARKER_CONTENT, encoding="utf-8")
+            os.chmod(rt / tpu.RUNTIME_MARKER_FILE, 0o644)
+            gen = rt / ".bionic.1.1"
+            gen.mkdir(mode=0o755)
+            os.chmod(gen, 0o755)
+            (gen / prof.gen_marker_file).write_text(prof.gen_marker_content, encoding="utf-8")
+            os.chmod(gen / prof.gen_marker_file, 0o644)
+            for _, fname, mode in tpu.BIONIC_FILES:
+                f = gen / fname
+                f.write_bytes(b"ELF")
+                os.chmod(f, mode)
+            os.symlink(gen.name, rt / "bionic")
+            # Remove cache ownership marker to simulate tampered/unowned cache under read lock
+            (cache_dir / tpu.CACHE_MARKER_FILE).unlink()
+
+            stderr_buf = io.StringIO()
+            with (
+                mock.patch.object(tpu, "_require_root"),
+                mock.patch.object(tpu, "setup_runtime", return_value=rt / "bionic"),
+                mock.patch.object(bio, "ensure_trusted_dir", side_effect=AssertionError("must not call unlocked ensure_trusted_dir")),
+                mock.patch.object(tpu.subprocess, "run", side_effect=AssertionError("must not run worker with unowned cache")),
+                contextlib.redirect_stderr(stderr_buf),
+            ):
+                rc = tpu.main(["--runtime-dir", str(rt), "infer", str(rt / "m.dgc")])
+            self.assertEqual(rc, 1)
+            self.assertIn("unowned TPU cache", stderr_buf.getvalue())
+
+            # Same check for `serve`: must release lock_fd and fail closed without execvpe.
+            stderr_buf2 = io.StringIO()
+            released: list[int] = []
+            orig_release = bio.release_runtime_lock_fd
+
+            def _track_release(fd: int | None) -> None:
+                if fd is not None:
+                    released.append(fd)
+                orig_release(fd)
+
+            with (
+                mock.patch.object(tpu, "_require_root"),
+                mock.patch.object(tpu, "setup_runtime", return_value=rt / "bionic"),
+                mock.patch.object(bio, "ensure_trusted_dir", side_effect=AssertionError("must not call unlocked ensure_trusted_dir")),
+                mock.patch.object(bio, "release_runtime_lock_fd", side_effect=_track_release),
+                mock.patch.object(tpu.os, "execvpe", side_effect=AssertionError("must not execvpe with unowned cache")),
+                contextlib.redirect_stderr(stderr_buf2),
+            ):
+                rc_serve = tpu.main(["--runtime-dir", str(rt), "serve", str(rt / "m.dgc")])
+            self.assertEqual(rc_serve, 1)
+            self.assertEqual(len(released), 1)
+            self.assertIn("unowned TPU cache", stderr_buf2.getvalue())
 
 
 if __name__ == "__main__":

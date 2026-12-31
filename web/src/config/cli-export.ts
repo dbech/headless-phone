@@ -14,6 +14,9 @@ import {
   type Distro,
 } from "../types/devices";
 import {
+  assertKismetOperatorUser,
+  buildConfigOptionsForDevice,
+  buildKismetOperatorGroupGuardLines,
   buildKismetSetupArgs,
   DEFAULT_CHARGE_START,
   DEFAULT_CHARGE_STOP,
@@ -21,19 +24,34 @@ import {
   expectedFactoryUserForRelease,
   FACTORY_USER,
   isPossibleFactoryUser,
+  joinShellOneLine,
+  KISMET_LEGACY_CHMOD_GUARD_LINES,
+  KISMET_LEGACY_PRE_GUARD_LINES,
   parseApIpv4Cidr,
   resolveChargeThresholds,
   resolveTargetUsername,
   validateHeadlessConfig,
+  yamlScalar,
   type HeadlessConfig,
 } from "./schema";
 import type { VbmetaMode } from "../types/image-selection";
 
-function formatShellPathArg(raw: string | null | undefined, fallback: string): string {
-  const cleaned = (raw ?? "").replace(/[\r\n\0]/g, "").trim();
-  if (!cleaned) return fallback;
+function shellQuote(arg: string): string {
+  const cleaned = arg.replace(/[\r\n\0]/g, "");
   if (/^[A-Za-z0-9._/@:+-]+$/.test(cleaned)) return cleaned;
   return `'${cleaned.replace(/'/g, "'\\''")}'`;
+}
+
+function formatShellPathArg(raw: string | null | undefined, fallback: string): string {
+  const cleaned = (raw ?? "").replace(/[\r\n\0]/g, "").trim();
+  return cleaned ? shellQuote(cleaned) : fallback;
+}
+
+function buildSha256SumsAwkExpr(printMatch: boolean): string {
+  const body = printMatch
+    ? "{ print; found=1; exit 0 } } END { if (!found) exit 1 }"
+    : "ok=1 } END { exit !ok }";
+  return `'{ sub(/\\r$/, ""); h=substr($0, 1, 64); s=substr($0, 65, 2); n=substr($0, 67); f=ENVIRON["TARGET_FILE"]; if (length(h) == 64 && h ~ /^[0-9a-fA-F]+$/ && (s == "  " || s == " *") && (n == f || n == "./" f)) ${body}'`;
 }
 
 export interface CliExportDeviceOptions {
@@ -44,10 +62,6 @@ export interface CliExportDeviceOptions {
     supportsChargeLimit?: boolean;
   };
   selectedReleaseTag?: string | null;
-}
-
-function yamlScalar(val: string): string {
-  return JSON.stringify(val);
 }
 
 /**
@@ -64,10 +78,10 @@ export function buildKismetPostBootCommand(
   const knownFactoryUser = options?.selectedReleaseTag
     ? expectedFactoryUserForRelease(options.selectedReleaseTag)
     : null;
-  const operatorUser = resolveTargetUsername(cfg.username, knownFactoryUser);
-  if (!/^[a-z_][a-z0-9_-]{0,31}$/.test(operatorUser) || operatorUser === "root" || operatorUser === "kismet") {
-    throw new Error(`Invalid operator username for Kismet post-boot command: '${operatorUser}'`);
-  }
+  const operatorUser = assertKismetOperatorUser(cfg.username, knownFactoryUser, "Kismet post-boot command");
+  const preGuard = joinShellOneLine(KISMET_LEGACY_PRE_GUARD_LINES).replace(/'/g, "");
+  const chmodGuard = joinShellOneLine(KISMET_LEGACY_CHMOD_GUARD_LINES);
+  const groupGuard = joinShellOneLine(buildKismetOperatorGroupGuardLines(operatorUser, "sudo"));
   return (
     `(set -euo pipefail; ` +
     `TMP_DIR="$(mktemp -d /tmp/headless-kismet-src-XXXXXX)"; ` +
@@ -75,10 +89,10 @@ export function buildKismetPostBootCommand(
     `curl -fsSL "https://github.com/dbech/headless-phone/archive/${ref}.tar.gz" -o "$TMP_DIR/repo.tar.gz"; ` +
     `printf '%s  %s\\n' '${sha}' "$TMP_DIR/repo.tar.gz" | sha256sum -c -; ` +
     `tar -xzf "$TMP_DIR/repo.tar.gz" -C "$TMP_DIR" --strip-components=1; ` +
-    `sudo sh -c 'if id kismet >/dev/null 2>&1 && id -nG kismet 2>/dev/null | grep -qw sudo; then echo "ERROR: refusing to run kismet.service as sudo-privileged account kismet" >&2; exit 1; fi; if ! id kismet >/dev/null 2>&1 && getent group kismet >/dev/null 2>&1; then useradd --system --home-dir /var/lib/headless-kismet --shell /usr/sbin/nologin -g kismet kismet; fi'; ` +
+    `sudo sh -c '${preGuard}'; ` +
     `sudo env HEADLESS_OPERATOR_USER=${operatorUser} bash "$TMP_DIR/examples/kismet/setup.sh" ${args}; ` +
-    `sudo sh -c 'if [ -d /var/lib/headless-kismet/.kismet ] && [ ! -L /var/lib/headless-kismet/.kismet ]; then chmod 0700 /var/lib/headless-kismet/.kismet; fi'; ` +
-    `if id ${operatorUser} >/dev/null 2>&1 && getent group kismet >/dev/null 2>&1; then sudo usermod -aG kismet ${operatorUser}; fi)`
+    `sudo sh -c '${chmodGuard}'; ` +
+    `${groupGuard})`
   );
 }
 
@@ -171,17 +185,14 @@ export function buildFlashPyNodeYaml(
 ): string {
   const mask = Boolean(options?.maskSecrets);
   const dev = options?.device;
-  const validation = validateHeadlessConfig(cfg, {
-    deviceCodename: dev?.codename,
-    deviceSoc: dev?.soc,
-    allowedCameraIds: dev?.cameras.map((c) => c.id),
-    frigateSupported: dev ? supportsFrigatePreset(dev) : undefined,
-    frigateInternalCameraSupported: dev ? supportsFrigateInternalCamera(dev) : undefined,
-    kismetSupported: dev?.supportsKismet,
-    distro: options?.distro,
-    kdeDesktopSupported: dev?.supportsKdeDesktop,
-    selectedReleaseTag: options?.selectedReleaseTag,
-  });
+  const validation = validateHeadlessConfig(
+    cfg,
+    buildConfigOptionsForDevice(dev, {
+      distro: options?.distro,
+      selectedReleaseTag: options?.selectedReleaseTag,
+      supportsChargeLimit: options?.supportsChargeLimit,
+    })
+  );
   const gaps = getNodeYamlUnsupportedSettings(cfg, {
     device: dev,
     distro: options?.distro,
@@ -279,12 +290,6 @@ export function buildFlashPyNodeYaml(
   return lines.join("\n") + "\n";
 }
 
-function shellQuote(arg: string): string {
-  const cleaned = arg.replace(/[\r\n\0]/g, "");
-  if (/^[A-Za-z0-9._/@:+-]+$/.test(cleaned)) return cleaned;
-  return `'${cleaned.replace(/'/g, "'\\''")}'`;
-}
-
 export interface LocalCliImageSelection {
   bootBundleName?: string | null;
   looseBootFiles?: Array<{ partition: string; fileName: string }>;
@@ -300,12 +305,9 @@ export function buildFlashPyCliCommands(params: {
   slot: "a" | "b" | null;
   customize: boolean;
   vbmetaMode?: VbmetaMode;
-  includeVbmeta?: boolean;
   customVbmetaFileName?: string | null;
-  vbmetaFileName?: string | null;
   includeUserdata: boolean;
   keepStockPartitions?: string[];
-  avbHashFooter?: boolean;
   experimentalDistro?: boolean;
   sourceMode?: "release" | "local";
   local?: LocalCliImageSelection;
@@ -316,10 +318,8 @@ export function buildFlashPyCliCommands(params: {
   const distroMeta = getDistroMetadata(effectiveDistro);
   const isLocal = params.sourceMode === "local";
   const local = params.local;
-  const effectiveVbmetaMode: VbmetaMode =
-    params.vbmetaMode ?? (params.includeVbmeta ? "custom" : "skip");
-  const resolvedVbmeta =
-    (params.customVbmetaFileName ?? params.vbmetaFileName ?? local?.vbmetaFileName ?? "").trim() || null;
+  const effectiveVbmetaMode: VbmetaMode = params.vbmetaMode ?? "skip";
+  const resolvedVbmeta = (params.customVbmetaFileName ?? local?.vbmetaFileName ?? "").trim() || null;
 
   const cmds: string[] = ["set -euo pipefail", ""];
   if (params.experimentalDistro && effectiveDistro !== DEFAULT_DISTRO) {
@@ -351,7 +351,7 @@ export function buildFlashPyCliCommands(params: {
     cmds.push(
       `# ${stepNum}. Verify exact SHA-256 digests for required release assets and extract matched boot bundle`,
       `for f in ${requiredFiles.map(shellQuote).join(" ")}; do`,
-      `  line="$(TARGET_FILE="$f" awk '{ sub(/\\r$/, ""); h=substr($0, 1, 64); s=substr($0, 65, 2); n=substr($0, 67); f=ENVIRON["TARGET_FILE"]; if (length(h) == 64 && h ~ /^[0-9a-fA-F]+$/ && (s == "  " || s == " *") && (n == f || n == "./" f)) { print; found=1; exit 0 } } END { if (!found) exit 1 }' SHA256SUMS.txt)" || { echo "ERROR: missing SHA-256 digest for $f in SHA256SUMS.txt" >&2; exit 1; }`,
+      `  line="$(TARGET_FILE="$f" awk ${buildSha256SumsAwkExpr(true)} SHA256SUMS.txt)" || { echo "ERROR: missing SHA-256 digest for $f in SHA256SUMS.txt" >&2; exit 1; }`,
       `  printf '%s\\n' "$line" | sha256sum -c -`,
       "done",
       `BOOT_DIR="$(mktemp -d "./boot-${device}-XXXXXX")"`,
@@ -374,7 +374,7 @@ export function buildFlashPyCliCommands(params: {
       "    for f in *.img; do",
       '      [ -e "$f" ] || continue',
       "      found=1",
-      `      TARGET_FILE="$f" awk '{ h=substr($0, 1, 64); s=substr($0, 65, 2); n=substr($0, 67); f=ENVIRON["TARGET_FILE"]; if (length(h) == 64 && h ~ /^[0-9a-fA-F]+$/ && (s == "  " || s == " *") && (n == f || n == "./" f)) ok=1 } END { exit !ok }' SHA256SUMS.txt || { echo "ERROR: missing SHA-256 digest for $f in SHA256SUMS.txt" >&2; exit 1; }`,
+      `      TARGET_FILE="$f" awk ${buildSha256SumsAwkExpr(false)} SHA256SUMS.txt || { echo "ERROR: missing SHA-256 digest for $f in SHA256SUMS.txt" >&2; exit 1; }`,
       "    done",
       '    if [ "$found" -ne 1 ]; then',
       '      echo "ERROR: no *.img files found in boot bundle" >&2',
@@ -404,55 +404,36 @@ export function buildFlashPyCliCommands(params: {
 
   let userdataArg = "";
   if (includeUserdata) {
-    if (!isLocal) {
-      cmds.push("", `# ${stepNum}. Decompress rootfs image`);
-      stepNum += 1;
-      cmds.push(`zstd -d userdata-${imageName}.simg.zst`);
-      if (customize) {
-        cmds.push(
-          "# tools/flash.py requires raw .ext4 (not .simg) when injecting --config node.yaml:",
-          `simg2img userdata-${imageName}.simg rootfs-${imageName}.ext4`
-        );
-        userdataArg = ` \\\n  --userdata rootfs-${imageName}.ext4 \\\n  --config node.yaml`;
-      } else {
-        userdataArg = ` \\\n  --userdata userdata-${imageName}.simg`;
-      }
-    } else {
-      const udFile = local?.userdataFileName?.trim() || "";
-      const udFmt = local?.userdataFormat ?? null;
-      if (udFile && udFmt === "ext4") {
-        userdataArg = customize
-          ? ` \\\n  --userdata ${shellQuote(udFile)} \\\n  --config node.yaml`
-          : ` \\\n  --userdata ${shellQuote(udFile)}`;
-      } else if (udFile && udFmt === "simg") {
-        if (customize) {
-          cmds.push(
-            "",
-            `# ${stepNum}. Convert local sparse rootfs to raw .ext4 (required for --config node.yaml)`,
-            `simg2img ${shellQuote(udFile)} rootfs-${imageName}.ext4`
-          );
-          stepNum += 1;
-          userdataArg = ` \\\n  --userdata rootfs-${imageName}.ext4 \\\n  --config node.yaml`;
-        } else {
-          userdataArg = ` \\\n  --userdata ${shellQuote(udFile)}`;
-        }
-      } else if (udFile && udFmt === "simg.zst") {
-        const decompressed = udFile.replace(/\.zst$/i, "");
-        cmds.push("", `# ${stepNum}. Decompress local rootfs image`, `zstd -d ${shellQuote(udFile)}`);
+    const formatUserdataFlag = (imgArg: string, withConfig = customize): string =>
+      withConfig ? ` \\\n  --userdata ${imgArg} \\\n  --config node.yaml` : ` \\\n  --userdata ${imgArg}`;
+    const appendSparseRootfsSteps = (zstFile: string | null, simgFile: string, heading: string) => {
+      if (zstFile) {
+        cmds.push("", `# ${stepNum}. ${heading}`, `zstd -d ${shellQuote(zstFile)}`);
+        stepNum += 1;
         if (customize) {
           cmds.push(
             "# tools/flash.py requires raw .ext4 (not .simg) when injecting --config node.yaml:",
-            `simg2img ${shellQuote(decompressed)} rootfs-${imageName}.ext4`
+            `simg2img ${shellQuote(simgFile)} rootfs-${imageName}.ext4`
           );
-          userdataArg = ` \\\n  --userdata rootfs-${imageName}.ext4 \\\n  --config node.yaml`;
-        } else {
-          userdataArg = ` \\\n  --userdata ${shellQuote(decompressed)}`;
         }
+      } else if (customize) {
+        cmds.push("", `# ${stepNum}. ${heading}`, `simg2img ${shellQuote(simgFile)} rootfs-${imageName}.ext4`);
         stepNum += 1;
+      }
+      userdataArg = formatUserdataFlag(customize ? `rootfs-${imageName}.ext4` : shellQuote(simgFile));
+    };
+
+    if (!isLocal) {
+      appendSparseRootfsSteps(`userdata-${imageName}.simg.zst`, `userdata-${imageName}.simg`, "Decompress rootfs image");
+    } else {
+      const udFile = local?.userdataFileName?.trim() || "";
+      const udFmt = local?.userdataFormat ?? null;
+      if (udFile && udFmt === "simg.zst") {
+        appendSparseRootfsSteps(udFile, udFile.replace(/\.zst$/i, ""), "Decompress local rootfs image");
+      } else if (udFile && udFmt === "simg") {
+        appendSparseRootfsSteps(null, udFile, "Convert local sparse rootfs to raw .ext4 (required for --config node.yaml)");
       } else if (udFile) {
-        userdataArg = customize
-          ? ` \\\n  --userdata ${shellQuote(udFile)} \\\n  --config node.yaml`
-          : ` \\\n  --userdata ${shellQuote(udFile)}`;
+        userdataArg = formatUserdataFlag(shellQuote(udFile));
       } else {
         cmds.push(
           "",
@@ -462,9 +443,9 @@ export function buildFlashPyCliCommands(params: {
           cmds.push(
             `# Local builds write out/${device}/${rootfsSubdir}/rootfs-${imageName}.ext4 directly (or convert .simg via: simg2img out/${device}/${rootfsSubdir}/userdata-${imageName}.simg out/${device}/${rootfsSubdir}/rootfs-${imageName}.ext4)`
           );
-          userdataArg = ` \\\n  --userdata out/${device}/${rootfsSubdir}/rootfs-${imageName}.ext4 \\\n  --config node.yaml`;
+          userdataArg = formatUserdataFlag(`out/${device}/${rootfsSubdir}/rootfs-${imageName}.ext4`);
         } else {
-          userdataArg = ` \\\n  --userdata out/${device}/${rootfsSubdir}/userdata-${imageName}.simg`;
+          userdataArg = formatUserdataFlag(`out/${device}/${rootfsSubdir}/userdata-${imageName}.simg`, false);
         }
         stepNum += 1;
       }

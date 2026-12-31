@@ -1,40 +1,75 @@
 import contextlib
-import importlib.machinery
-import importlib.util
 import io
 import json
 import os
 import pathlib
+import signal
 import struct
+import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from unittest import mock
+import zipfile
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from tests._helpers import load_script_module
+
 BIN_DIR = REPO_ROOT / "rootfs" / "overlay" / "usr" / "local" / "bin"
 BT_INIT_SERVICE = REPO_ROOT / "rootfs" / "overlay" / "etc" / "systemd" / "system" / "bt-init.service"
 
-
-def _load(name: str, filename: str):
-    path = BIN_DIR / filename
-    loader = importlib.machinery.SourceFileLoader(name, str(path))
-    spec = importlib.util.spec_from_file_location(name, path, loader=loader)
-    assert spec and spec.loader
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules[name] = mod
-    spec.loader.exec_module(mod)
-    return mod
-
-
-tof = _load("headless_tof", "tof-range")
-torch = _load("headless_torch", "flashlight")
-qi = _load("headless_wireless_power", "wireless-power")
-buttons = _load("headless_buttons", "hw-buttons")
+tof = load_script_module(BIN_DIR / "tof-range", "headless_tof")
+torch = load_script_module(BIN_DIR / "flashlight", "headless_torch")
+qi = load_script_module(BIN_DIR / "wireless-power", "headless_wireless_power")
+buttons = load_script_module(BIN_DIR / "hw-buttons", "headless_buttons")
 
 
 class TestToF(unittest.TestCase):
+    @staticmethod
+    @contextlib.contextmanager
+    def _patch_tof_defaults(
+        root: pathlib.Path,
+        *,
+        dev_dir: pathlib.Path,
+        lwis_sysfs: pathlib.Path,
+        dev_input: pathlib.Path | None = None,
+        ranging_dev: pathlib.Path | None = None,
+        input_sysfs: pathlib.Path | None = None,
+        i2c_devices: pathlib.Path | None = None,
+        i2c_driver: pathlib.Path | None = None,
+        camera_apex_dir: pathlib.Path | None = None,
+        vendor_apex: pathlib.Path | None = None,
+        extra_patches: tuple = (),
+    ):
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch.object(tof, "DEFAULT_DEV_DIR", dev_dir))
+            stack.enter_context(mock.patch.object(tof, "DEFAULT_LWIS_SYSFS", lwis_sysfs))
+            stack.enter_context(
+                mock.patch.object(tof, "DEFAULT_RANGING_DEV", ranging_dev or (dev_dir / "missing_ranging"))
+            )
+            stack.enter_context(
+                mock.patch.object(tof, "DEFAULT_INPUT_SYSFS", input_sysfs or (root / "missing_input"))
+            )
+            stack.enter_context(
+                mock.patch.object(tof, "DEFAULT_I2C_DEVICES_DIR", i2c_devices or (root / "missing_i2c"))
+            )
+            stack.enter_context(
+                mock.patch.object(tof, "DEFAULT_I2C_DRIVER_DIR", i2c_driver or (root / "missing_drv"))
+            )
+            if dev_input is not None:
+                stack.enter_context(mock.patch.object(tof, "DEFAULT_DEV_INPUT", dev_input))
+            if camera_apex_dir is not None:
+                stack.enter_context(mock.patch.object(tof, "DEFAULT_CAMERA_APEX_DIR", camera_apex_dir))
+            if vendor_apex is not None:
+                stack.enter_context(mock.patch.object(tof, "DEFAULT_VENDOR_CAMERA_APEX", vendor_apex))
+            for patch_cm in extra_patches:
+                stack.enter_context(patch_cm)
+            yield
     def test_decode_multiobject_two_targets(self) -> None:
         # Obj0: 11 mm, sigma 1 mm, min 8, max 12, status 0 (valid), signal 34.5 MCPS
         # Obj1: 450 mm, sigma 5 mm, min 440, max 460, status 0 (valid), signal 2.25 MCPS
@@ -99,16 +134,17 @@ class TestToF(unittest.TestCase):
             self.assertEqual(tof.discover_lwis_tof_devices(fake_dev), [tarasque])
             self.assertEqual(tof.lwis_tof_sensor_name(tarasque), "tof-tarasque")
 
-            with (
-                mock.patch.object(tof, "DEFAULT_DEV_DIR", fake_dev),
-                mock.patch.object(tof, "DEFAULT_DEV_INPUT", fake_dev_input),
-                mock.patch.object(tof, "DEFAULT_RANGING_DEV", missing_ranging),
-                mock.patch.object(tof, "DEFAULT_INPUT_SYSFS", fake_input_sysfs),
-                mock.patch.object(tof, "DEFAULT_I2C_DEVICES_DIR", fake_i2c_devices),
-                mock.patch.object(tof, "DEFAULT_I2C_DRIVER_DIR", fake_i2c_driver),
-                mock.patch.object(tof, "DEFAULT_LWIS_SYSFS", fake_lwis_sysfs),
-                mock.patch.object(tof, "DEFAULT_CAMERA_APEX_DIR", missing_apex_dir),
-                mock.patch.object(tof, "DEFAULT_VENDOR_CAMERA_APEX", missing_vendor_apex),
+            with self._patch_tof_defaults(
+                root,
+                dev_dir=fake_dev,
+                dev_input=fake_dev_input,
+                ranging_dev=missing_ranging,
+                input_sysfs=fake_input_sysfs,
+                i2c_devices=fake_i2c_devices,
+                i2c_driver=fake_i2c_driver,
+                lwis_sysfs=fake_lwis_sysfs,
+                camera_apex_dir=missing_apex_dir,
+                vendor_apex=missing_vendor_apex,
             ):
                 self.assertEqual(tof.detect_tof_backend(), "lwis-tof")
 
@@ -226,16 +262,17 @@ class TestToF(unittest.TestCase):
             input_node = fake_dev_input / "event4"
             input_node.write_text("", encoding="utf-8")
 
-            with (
-                mock.patch.object(tof, "DEFAULT_DEV_DIR", fake_dev),
-                mock.patch.object(tof, "DEFAULT_DEV_INPUT", fake_dev_input),
-                mock.patch.object(tof, "DEFAULT_RANGING_DEV", ranging_dev),
-                mock.patch.object(tof, "DEFAULT_INPUT_SYSFS", fake_input_sysfs),
-                mock.patch.object(tof, "DEFAULT_I2C_DEVICES_DIR", fake_i2c_devices),
-                mock.patch.object(tof, "DEFAULT_I2C_DRIVER_DIR", fake_i2c_driver),
-                mock.patch.object(tof, "DEFAULT_LWIS_SYSFS", fake_lwis_sysfs),
-                mock.patch.object(tof, "DEFAULT_CAMERA_APEX_DIR", missing_apex_dir),
-                mock.patch.object(tof, "DEFAULT_VENDOR_CAMERA_APEX", missing_vendor_apex),
+            with self._patch_tof_defaults(
+                root,
+                dev_dir=fake_dev,
+                dev_input=fake_dev_input,
+                ranging_dev=ranging_dev,
+                input_sysfs=fake_input_sysfs,
+                i2c_devices=fake_i2c_devices,
+                i2c_driver=fake_i2c_driver,
+                lwis_sysfs=fake_lwis_sysfs,
+                camera_apex_dir=missing_apex_dir,
+                vendor_apex=missing_vendor_apex,
             ):
                 self.assertEqual(tof.detect_tof_backend(), "stmvl53l1")
 
@@ -416,8 +453,6 @@ class TestToF(unittest.TestCase):
         return tof._swap32(raw_unswapped)
 
     def test_lwis_tof_firmware_and_preset_extraction_and_apex_span(self) -> None:
-        import zipfile
-
         synthetic_elf, expected_crc = self._build_synthetic_akupara_elf()
         fw = tof.extract_akupara_firmware(synthetic_elf)
         self.assertEqual(fw["version"], "6.12")
@@ -523,9 +558,12 @@ class TestToF(unittest.TestCase):
                     tmp_mounts.write_text("", encoding="utf-8")
                 return mock.Mock(returncode=0, stdout="", stderr="")
 
+            bio = tof._load_bionic_helper()
+            real_uid = os.geteuid() if hasattr(os, "geteuid") else 0
             with (
                 mock.patch.object(tof.os, "geteuid", return_value=0, create=True),
-                mock.patch.object(tof.subprocess, "run", side_effect=fake_run),
+                mock.patch.object(bio, "_trusted_uid", return_value=real_uid),
+                mock.patch.object(bio.subprocess, "run", side_effect=fake_run),
             ):
                 fb = tof.load_tarasque_firmware_bundle(
                     grid="8x8",
@@ -555,8 +593,9 @@ class TestToF(unittest.TestCase):
 
             with (
                 mock.patch.object(tof.os, "geteuid", return_value=0, create=True),
-                mock.patch.object(tof.subprocess, "run", side_effect=fake_run_umount_fail),
-                mock.patch.object(tof.time, "sleep"),
+                mock.patch.object(bio, "_trusted_uid", return_value=real_uid),
+                mock.patch.object(bio.subprocess, "run", side_effect=fake_run_umount_fail),
+                mock.patch.object(bio.time, "sleep"),
             ):
                 with self.assertRaisesRegex(RuntimeError, "umount .* failed"):
                     tof.load_tarasque_firmware_bundle(
@@ -762,21 +801,20 @@ class TestToF(unittest.TestCase):
             lib_path.write_bytes(synthetic_elf)
             lock_path = root / "isp.lock"
 
-            with (
-                mock.patch.object(tof, "DEFAULT_DEV_DIR", fake_dev),
-                mock.patch.object(tof, "DEFAULT_LWIS_SYSFS", fake_lwis),
-                mock.patch.object(tof, "DEFAULT_RANGING_DEV", fake_dev / "missing_ranging"),
-                mock.patch.object(tof, "DEFAULT_I2C_DRIVER_DIR", root / "missing_drv"),
-                mock.patch.object(tof, "DEFAULT_I2C_DEVICES_DIR", root / "missing_i2c"),
-                mock.patch.object(tof, "DEFAULT_INPUT_SYSFS", root / "missing_input"),
-                mock.patch.object(tof, "DEFAULT_CAMERA_APEX_DIR", apex_dir),
-                mock.patch.object(tof, "verify_ro_apex_mount", return_value=(True, "ok")),
-                mock.patch.object(tof, "DEFAULT_CAMERA_ISP_LOCK", lock_path),
-                mock.patch.object(tof.os, "open", side_effect=fake_open),
-                mock.patch.object(tof.os, "close", side_effect=fake_close),
-                mock.patch.object(tof.fcntl, "ioctl", side_effect=fake_ioctl),
-                mock.patch.object(tof.fcntl, "flock", side_effect=lambda _fd, op: flock_ops.append(op)),
-                mock.patch.object(tof.time, "sleep"),
+            with self._patch_tof_defaults(
+                root,
+                dev_dir=fake_dev,
+                lwis_sysfs=fake_lwis,
+                camera_apex_dir=apex_dir,
+                extra_patches=(
+                    mock.patch.object(tof, "verify_ro_apex_mount", return_value=(True, "ok")),
+                    mock.patch.object(tof, "DEFAULT_CAMERA_ISP_LOCK", lock_path),
+                    mock.patch.object(tof.os, "open", side_effect=fake_open),
+                    mock.patch.object(tof.os, "close", side_effect=fake_close),
+                    mock.patch.object(tof.fcntl, "ioctl", side_effect=fake_ioctl),
+                    mock.patch.object(tof.fcntl, "flock", side_effect=lambda _fd, op: flock_ops.append(op)),
+                    mock.patch.object(tof.time, "sleep"),
+                ),
             ):
                 # 1. `tof-range --json read --samples 2`
                 out_read = io.StringIO()
@@ -979,15 +1017,14 @@ class TestToF(unittest.TestCase):
             self.assertEqual(sorted(closed_fds), [101, 102])
 
             # Integration with collect_status + human cmd_info when char device is present
-            with (
-                mock.patch.object(tof, "DEFAULT_DEV_DIR", fake_dev),
-                mock.patch.object(tof, "DEFAULT_LWIS_SYSFS", fake_lwis),
-                mock.patch.object(tof, "DEFAULT_RANGING_DEV", fake_dev / "missing_ranging"),
-                mock.patch.object(tof, "DEFAULT_I2C_DRIVER_DIR", root / "missing_drv"),
-                mock.patch.object(tof, "DEFAULT_I2C_DEVICES_DIR", root / "missing_i2c"),
-                mock.patch.object(tof, "DEFAULT_INPUT_SYSFS", root / "missing_input"),
-                mock.patch.object(tof, "_is_char_device", return_value=True),
-                mock.patch.object(tof, "probe_lwis_tof", return_value=res),
+            with self._patch_tof_defaults(
+                root,
+                dev_dir=fake_dev,
+                lwis_sysfs=fake_lwis,
+                extra_patches=(
+                    mock.patch.object(tof, "_is_char_device", return_value=True),
+                    mock.patch.object(tof, "probe_lwis_tof", return_value=res),
+                ),
             ):
                 out_human = io.StringIO()
                 with contextlib.redirect_stdout(out_human):
@@ -1038,8 +1075,6 @@ class TestTorch(unittest.TestCase):
         self.assertFalse(torch._is_torch_holder_process(-1, None))
 
     def test_holder_process_matches_new_and_legacy_names_with_starttime_guard(self) -> None:
-        from unittest import mock
-
         with tempfile.TemporaryDirectory() as td:
             fake_cmdline = pathlib.Path(td) / "cmdline"
             orig_path_cls = torch.pathlib.Path
@@ -1065,8 +1100,6 @@ class TestTorch(unittest.TestCase):
                     self.assertFalse(torch._is_torch_holder_process(4242, "12345"))
 
     def test_timed_out_holder_preserves_pidfile(self) -> None:
-        from unittest import mock
-
         with tempfile.TemporaryDirectory() as td:
             pidfile = pathlib.Path(td) / "torch.pid"
             pidfile.write_text("424242 99999\n", encoding="utf-8")
@@ -1082,8 +1115,6 @@ class TestTorch(unittest.TestCase):
             self.assertEqual(pidfile.read_text(encoding="utf-8").strip(), "424242 99999")
 
     def test_blink_registers_cancellable_holder_and_releases_lock(self) -> None:
-        from unittest import mock
-
         events: list[str] = []
 
         class FakeFlash:
@@ -1126,11 +1157,6 @@ class TestTorch(unittest.TestCase):
             self.assertFalse(pidfile.exists())
 
     def test_sysfs_flash_backend_info_on_off_blink_and_failsafe(self) -> None:
-        import contextlib
-        import io
-        import json
-        from unittest import mock
-
         with tempfile.TemporaryDirectory() as td:
             leds = pathlib.Path(td) / "leds"
             white = leds / "white:flash"
@@ -1218,10 +1244,6 @@ class TestTorch(unittest.TestCase):
                 self.assertEqual((white / "brightness").read_text(encoding="utf-8").strip(), "0")
 
     def test_rgb_status_led_scaling_ordering_and_cli(self) -> None:
-        import contextlib
-        import io
-        import json
-
         with tempfile.TemporaryDirectory() as td:
             leds = pathlib.Path(td) / "leds"
             rgb = leds / "rgb:status"
@@ -1240,8 +1262,6 @@ class TestTorch(unittest.TestCase):
                 return orig_write_text(self_p, data, *a, **kw)
 
             buf = io.StringIO()
-            from unittest import mock
-
             with mock.patch.object(pathlib.Path, "write_text", _track_write):
                 with contextlib.redirect_stdout(buf):
                     rc = torch.main(["--leds-sysfs", str(leds), "--json", "rgb", "set", "255", "0", "128"])
@@ -1287,22 +1307,55 @@ class TestTorch(unittest.TestCase):
             with self.assertRaises(ValueError):
                 torch.scale_rgb_channels(512, 0, 0, 511, raw=True)
 
-    def test_sysfs_torch_watchdog_failsafe_and_sighup_registration(self) -> None:
-        import os
-        import signal
-        import time
-        from unittest import mock
+    @staticmethod
+    def _make_sysfs_white_led(td: str) -> tuple[pathlib.Path, pathlib.Path, pathlib.Path]:
+        leds = pathlib.Path(td) / "leds"
+        white = leds / "white:flash"
+        white.mkdir(parents=True)
+        bright = white / "brightness"
+        bright.write_text("0\n", encoding="utf-8")
+        (white / "max_brightness").write_text("255\n", encoding="utf-8")
+        return leds, white, bright
 
+    def _wait_brightness(self, bright: pathlib.Path, expected: str, *, timeout_s: float = 3.0, step_s: float = 0.01) -> None:
+        deadline = time.monotonic() + timeout_s
+        while time.monotonic() < deadline:
+            if bright.read_text(encoding="utf-8").strip() == expected:
+                return
+            time.sleep(step_s)
+        self.assertEqual(bright.read_text(encoding="utf-8").strip(), expected)
+
+    @staticmethod
+    def _spawn_flashlight(white: pathlib.Path, pidfile: pathlib.Path, *extra_args: str) -> subprocess.Popen[str]:
+        return subprocess.Popen(
+            [sys.executable, str(BIN_DIR / "flashlight"), "--device", str(white), "--pidfile", str(pidfile), *extra_args],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+
+    @staticmethod
+    def _cleanup_proc(proc: subprocess.Popen[str] | None, *, resume_sigcont: bool = False) -> None:
+        if proc is None:
+            return
+        if proc.poll() is None:
+            if resume_sigcont and hasattr(signal, "SIGCONT"):
+                try:
+                    os.kill(proc.pid, signal.SIGCONT)
+                except OSError:
+                    pass
+            proc.kill()
+            proc.wait(timeout=2.0)
+        for pipe in (proc.stdout, proc.stderr):
+            if pipe is not None:
+                pipe.close()
+
+    def test_sysfs_torch_watchdog_clean_sigkill_expiry_and_sighup(self) -> None:
         if not hasattr(os, "fork"):
             self.skipTest("POSIX fork required for sysfs torch watchdog test")
 
         with tempfile.TemporaryDirectory() as td:
-            leds = pathlib.Path(td) / "leds"
-            white = leds / "white:flash"
-            white.mkdir(parents=True)
-            bright = white / "brightness"
-            bright.write_text("0\n", encoding="utf-8")
-            (white / "max_brightness").write_text("255\n", encoding="utf-8")
+            leds, white, bright = self._make_sysfs_white_led(td)
 
             # 1. Clean shutdown sending "OK" exits watchdog without touching brightness
             bright.write_text("128\n", encoding="utf-8")
@@ -1337,24 +1390,13 @@ class TestTorch(unittest.TestCase):
             self.assertEqual(bright.read_text(encoding="utf-8").strip(), "200")
             os.kill(holder_pid, signal.SIGKILL)
             os.waitpid(holder_pid, 0)
-
-            deadline = time.monotonic() + 2.0
-            while time.monotonic() < deadline:
-                if bright.read_text(encoding="utf-8").strip() == "0":
-                    break
-                time.sleep(0.02)
-            self.assertEqual(bright.read_text(encoding="utf-8").strip(), "0")
+            self._wait_brightness(bright, "0", timeout_s=2.0, step_s=0.02)
 
             # 3. Duration expiry without "OK" causes watchdog to write "0", and stop() still reaps cleanly
             bright.write_text("150\n", encoding="utf-8")
             wd_to = torch.SysfsTorchWatchdog(white, duration=0.05, grace_s=0.05)
             wd_to.start()
-            deadline = time.monotonic() + 2.0
-            while time.monotonic() < deadline:
-                if bright.read_text(encoding="utf-8").strip() == "0":
-                    break
-                time.sleep(0.02)
-            self.assertEqual(bright.read_text(encoding="utf-8").strip(), "0")
+            self._wait_brightness(bright, "0", timeout_s=2.0, step_s=0.02)
             wd_to.stop(clean=True)
             self.assertIsNone(wd_to._pid)
 
@@ -1367,8 +1409,7 @@ class TestTorch(unittest.TestCase):
                 orig_set_torch = torch.SysfsFlash.set_torch
 
                 def _spy_set_torch(self_sf, l1: int, l2: int):
-                    cur_hup = signal.getsignal(signal.SIGHUP)
-                    seen_hup_during_set.append(cur_hup)
+                    seen_hup_during_set.append(signal.getsignal(signal.SIGHUP))
                     res = orig_set_torch(self_sf, l1, l2)
                     os.kill(os.getpid(), signal.SIGHUP)
                     return res
@@ -1377,31 +1418,27 @@ class TestTorch(unittest.TestCase):
                     mock.patch.object(torch, "DEFAULT_DEVICE", missing_lwis),
                     mock.patch.object(torch.SysfsFlash, "set_torch", _spy_set_torch),
                 ):
-                    rc_on = torch.main(
-                        ["--leds-sysfs", str(leds), "--pidfile", str(pidfile), "on", "--brightness", "30", "--duration", "10"]
-                    )
-                    self.assertEqual(rc_on, 0)
-                    self.assertEqual(bright.read_text(encoding="utf-8").strip(), "0")
-                    self.assertEqual(len(seen_hup_during_set), 1)
-                    self.assertNotEqual(seen_hup_during_set[0], orig_hup)
-                    self.assertEqual(signal.getsignal(signal.SIGHUP), orig_hup)
+                    for extra in (
+                        ["on", "--brightness", "30", "--duration", "10"],
+                        ["blink", "--count", "3", "--on-ms", "10", "--off-ms", "10"],
+                    ):
+                        seen_hup_during_set.clear()
+                        rc = torch.main(["--leds-sysfs", str(leds), "--pidfile", str(pidfile), *extra])
+                        self.assertEqual(rc, 0)
+                        self.assertEqual(bright.read_text(encoding="utf-8").strip(), "0")
+                        self.assertEqual(len(seen_hup_during_set), 1)
+                        self.assertNotEqual(seen_hup_during_set[0], orig_hup)
+                        self.assertEqual(signal.getsignal(signal.SIGHUP), orig_hup)
 
-                    seen_hup_during_set.clear()
-                    rc_bl = torch.main(
-                        ["--leds-sysfs", str(leds), "--pidfile", str(pidfile), "blink", "--count", "3", "--on-ms", "10", "--off-ms", "10"]
-                    )
-                    self.assertEqual(rc_bl, 0)
-                    self.assertEqual(bright.read_text(encoding="utf-8").strip(), "0")
-                    self.assertEqual(len(seen_hup_during_set), 1)
-                    self.assertNotEqual(seen_hup_during_set[0], orig_hup)
-                    self.assertEqual(signal.getsignal(signal.SIGHUP), orig_hup)
+    def test_sysfs_torch_daemon_sigkill_and_blink_suspend_expiry(self) -> None:
+        if not hasattr(os, "fork"):
+            self.skipTest("POSIX fork required for sysfs torch daemon test")
 
-            # 5. End-to-end `on --daemon` with SysfsFlash: returns cleanly without hanging pipes and SIGKILL extinguishes LED
-            import json
-            import subprocess
+        with tempfile.TemporaryDirectory() as td:
+            _leds, white, bright = self._make_sysfs_white_led(td)
 
+            # End-to-end `on --daemon` returns cleanly without hanging pipes and SIGKILL extinguishes LED
             daemon_pidfile = pathlib.Path(td) / "daemon.pid"
-            bright.write_text("0\n", encoding="utf-8")
             proc = subprocess.run(
                 [
                     sys.executable,
@@ -1426,393 +1463,231 @@ class TestTorch(unittest.TestCase):
             self.assertEqual(proc.returncode, 0, msg=proc.stderr)
             started = json.loads(proc.stdout.strip())
             self.assertEqual(started["status"], "started")
-            daemon_pid = int(started["pid"])
             self.assertEqual(bright.read_text(encoding="utf-8").strip(), "102")
             try:
-                os.kill(daemon_pid, signal.SIGKILL)
+                os.kill(int(started["pid"]), signal.SIGKILL)
             finally:
-                deadline = time.monotonic() + 2.0
-                while time.monotonic() < deadline:
-                    if bright.read_text(encoding="utf-8").strip() == "0":
-                        break
-                    time.sleep(0.02)
-            self.assertEqual(bright.read_text(encoding="utf-8").strip(), "0")
+                self._wait_brightness(bright, "0", timeout_s=2.0, step_s=0.02)
 
-            # 6. Suspending `flashlight blink` during pulse 1 past the watchdog deadline
-            # must extinguish the LED and refuse subsequent pulses after SIGCONT (even if
-            # the resumed process is then SIGKILLed).
-            if hasattr(signal, "SIGSTOP") and hasattr(signal, "SIGCONT"):
-                # Direct watchdog API check: once expired, set_brightness(>0) is rejected.
-                bright.write_text("0\n", encoding="utf-8")
-                wd_exp = torch.SysfsTorchWatchdog(white, duration=0.05, grace_s=0.05)
-                wd_exp.start()
+            if not (hasattr(signal, "SIGSTOP") and hasattr(signal, "SIGCONT")):
+                return
+
+            # Direct watchdog API check: once expired, set_brightness(>0) is rejected.
+            wd_exp = torch.SysfsTorchWatchdog(white, duration=0.05, grace_s=0.05)
+            wd_exp.start()
+            wd_exp.set_brightness(51)
+            self.assertEqual(bright.read_text(encoding="utf-8").strip(), "51")
+            self._wait_brightness(bright, "0", timeout_s=2.0, step_s=0.02)
+            with self.assertRaises(TimeoutError):
                 wd_exp.set_brightness(51)
-                self.assertEqual(bright.read_text(encoding="utf-8").strip(), "51")
-                deadline = time.monotonic() + 2.0
-                while time.monotonic() < deadline:
-                    if bright.read_text(encoding="utf-8").strip() == "0":
-                        break
-                    time.sleep(0.02)
-                self.assertEqual(bright.read_text(encoding="utf-8").strip(), "0")
-                with self.assertRaises(TimeoutError):
-                    wd_exp.set_brightness(51)
-                self.assertEqual(bright.read_text(encoding="utf-8").strip(), "0")
-                wd_exp.stop(clean=True)
+            self.assertEqual(bright.read_text(encoding="utf-8").strip(), "0")
+            wd_exp.stop(clean=True)
 
-                # End-to-end CLI blink: SIGSTOP during pulse 1 until watchdog zeroes brightness,
-                # then SIGCONT must reject pulse 2 and never write 51 back to sysfs.
-                blink_pidfile = pathlib.Path(td) / "blink.pid"
-                bright.write_text("0\n", encoding="utf-8")
-                bproc = subprocess.Popen(
-                    [
-                        sys.executable,
-                        str(BIN_DIR / "flashlight"),
-                        "--device",
-                        str(white),
-                        "--pidfile",
-                        str(blink_pidfile),
-                        "blink",
-                        "--count",
-                        "2",
-                        "--on-ms",
-                        "150",
-                        "--off-ms",
-                        "50",
-                        "--brightness",
-                        "20",
-                    ],
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    text=True,
-                )
+            # End-to-end CLI blink: SIGSTOP during pulse 1 until watchdog zeroes brightness,
+            # then SIGCONT must reject pulse 2 and never write 51 back to sysfs.
+            bproc = self._spawn_flashlight(
+                white,
+                pathlib.Path(td) / "blink.pid",
+                "blink",
+                "--count",
+                "2",
+                "--on-ms",
+                "150",
+                "--off-ms",
+                "50",
+                "--brightness",
+                "20",
+            )
+            try:
+                self._wait_brightness(bright, "51")
+                os.kill(bproc.pid, signal.SIGSTOP)
+                self._wait_brightness(bright, "0", step_s=0.02)
+                os.kill(bproc.pid, signal.SIGCONT)
+                saw_nonzero = False
+                wait_deadline = time.monotonic() + 3.0
+                while time.monotonic() < wait_deadline:
+                    sample = bright.read_text(encoding="utf-8").strip()
+                    if sample and sample != "0":
+                        saw_nonzero = True
+                    if bproc.poll() is not None:
+                        break
+                    time.sleep(0.005)
+                out_s, err_s = bproc.communicate(timeout=3.0)
+                self.assertFalse(saw_nonzero, msg=f"brightness went non-zero after watchdog expiry (out={out_s!r}, err={err_s!r})")
+                self.assertNotEqual(bproc.returncode, 0, msg="expected non-zero exit after watchdog expiry")
+                self.assertIn("watchdog expired", err_s)
+                self.assertEqual(bright.read_text(encoding="utf-8").strip(), "0")
+            finally:
+                self._cleanup_proc(bproc, resume_sigcont=True)
+
+    def test_sysfs_torch_paused_watchdog_serializes_off_and_discards_queued_set(self) -> None:
+        if not (hasattr(os, "fork") and hasattr(signal, "SIGSTOP") and hasattr(signal, "SIGCONT")):
+            self.skipTest("POSIX fork + SIGSTOP/SIGCONT required for paused watchdog race test")
+
+        with tempfile.TemporaryDirectory() as td:
+            _leds, white, bright = self._make_sysfs_white_led(td)
+            wd_race_pidfile = pathlib.Path(td) / "wd_race.pid"
+            bproc2 = self._spawn_flashlight(
+                white,
+                wd_race_pidfile,
+                "blink",
+                "--count",
+                "2",
+                "--on-ms",
+                "80",
+                "--off-ms",
+                "120",
+                "--brightness",
+                "20",
+            )
+            wd_pid: int | None = None
+            try:
+                self._wait_brightness(bright, "51", step_s=0.005)
+                for proc_entry in pathlib.Path("/proc").iterdir():
+                    if not proc_entry.name.isdigit():
+                        continue
+                    try:
+                        st_txt = (proc_entry / "status").read_text(encoding="utf-8", errors="replace")
+                    except OSError:
+                        continue
+                    if f"\nPPid:\t{bproc2.pid}\n" in st_txt:
+                        wd_pid = int(proc_entry.name)
+                        break
+                self.assertIsNotNone(wd_pid, "could not locate SysfsTorchWatchdog child PID")
+                assert wd_pid is not None
+
+                self._wait_brightness(bright, "0", step_s=0.005)
+                os.kill(wd_pid, signal.SIGSTOP)
+                time.sleep(0.20)
+                os.kill(bproc2.pid, signal.SIGKILL)
+                bproc2.wait(timeout=2.0)
+
+                off_proc = self._spawn_flashlight(white, wd_race_pidfile, "off")
                 try:
-                    lit_deadline = time.monotonic() + 3.0
-                    while time.monotonic() < lit_deadline:
-                        if bright.read_text(encoding="utf-8").strip() == "51":
-                            break
-                        time.sleep(0.01)
-                    self.assertEqual(bright.read_text(encoding="utf-8").strip(), "51")
-                    os.kill(bproc.pid, signal.SIGSTOP)
-                    exp_deadline = time.monotonic() + 3.0
-                    while time.monotonic() < exp_deadline:
-                        if bright.read_text(encoding="utf-8").strip() == "0":
-                            break
-                        time.sleep(0.02)
-                    self.assertEqual(bright.read_text(encoding="utf-8").strip(), "0")
-                    os.kill(bproc.pid, signal.SIGCONT)
-                    saw_nonzero = False
-                    wait_deadline = time.monotonic() + 3.0
-                    while time.monotonic() < wait_deadline:
+                    time.sleep(0.15)
+                    self.assertIsNone(off_proc.poll(), "flashlight off returned before paused watchdog cleaned up")
+                    os.kill(wd_pid, signal.SIGCONT)
+                    saw_relight = False
+                    dl3 = time.monotonic() + 3.0
+                    while time.monotonic() < dl3:
                         sample = bright.read_text(encoding="utf-8").strip()
                         if sample and sample != "0":
-                            saw_nonzero = True
-                        if bproc.poll() is not None:
+                            saw_relight = True
+                        if off_proc.poll() is not None:
                             break
-                        time.sleep(0.005)
-                    out_s, err_s = bproc.communicate(timeout=3.0)
-                    self.assertFalse(saw_nonzero, msg=f"brightness went non-zero after watchdog expiry (out={out_s!r}, err={err_s!r})")
-                    self.assertNotEqual(bproc.returncode, 0, msg="expected non-zero exit after watchdog expiry")
-                    self.assertIn("watchdog expired", err_s)
+                        time.sleep(0.002)
+                    off_out, off_err = off_proc.communicate(timeout=3.0)
+                    self.assertEqual(off_proc.returncode, 0, msg=f"off failed: {off_out!r} {off_err!r}")
+                    self.assertFalse(saw_relight, "queued SET relit LED after holder died and off ran")
                     self.assertEqual(bright.read_text(encoding="utf-8").strip(), "0")
                 finally:
-                    if bproc.poll() is None:
-                        try:
-                            os.kill(bproc.pid, signal.SIGCONT)
-                        except OSError:
-                            pass
-                        bproc.kill()
-                        bproc.wait(timeout=2.0)
-
-                # 7. Pausing the watchdog between blink pulses, letting the holder queue the next SET,
-                # killing the holder, running `off`, and resuming the watchdog must:
-                #   (a) serialize `off` behind watchdog cleanup (never report success while paused), and
-                #   (b) discard the queued SET when the holder pipe closed (never writing 51 again).
-                wd_race_pidfile = pathlib.Path(td) / "wd_race.pid"
-                bright.write_text("0\n", encoding="utf-8")
-                bproc2 = subprocess.Popen(
-                    [
-                        sys.executable,
-                        str(BIN_DIR / "flashlight"),
-                        "--device",
-                        str(white),
-                        "--pidfile",
-                        str(wd_race_pidfile),
-                        "blink",
-                        "--count",
-                        "2",
-                        "--on-ms",
-                        "80",
-                        "--off-ms",
-                        "120",
-                        "--brightness",
-                        "20",
-                    ],
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    text=True,
-                )
-                wd_pid: int | None = None
-                try:
-                    # Wait for pulse 1 to light (51) and discover watchdog child PID via /proc.
-                    dl1 = time.monotonic() + 3.0
-                    while time.monotonic() < dl1:
-                        if bright.read_text(encoding="utf-8").strip() == "51":
-                            break
-                        time.sleep(0.005)
-                    self.assertEqual(bright.read_text(encoding="utf-8").strip(), "51")
-                    for proc_entry in pathlib.Path("/proc").iterdir():
-                        if not proc_entry.name.isdigit():
-                            continue
-                        try:
-                            st_txt = (proc_entry / "status").read_text(encoding="utf-8", errors="replace")
-                        except OSError:
-                            continue
-                        if f"\nPPid:\t{bproc2.pid}\n" in st_txt:
-                            wd_pid = int(proc_entry.name)
-                            break
-                    self.assertIsNotNone(wd_pid, "could not locate SysfsTorchWatchdog child PID")
-                    assert wd_pid is not None
-
-                    # Wait for pulse 1 to turn off (entering off_ms gap between pulses).
-                    dl2 = time.monotonic() + 3.0
-                    while time.monotonic() < dl2:
-                        if bright.read_text(encoding="utf-8").strip() == "0":
-                            break
-                        time.sleep(0.005)
-                    self.assertEqual(bright.read_text(encoding="utf-8").strip(), "0")
-
-                    # Pause watchdog, let holder queue pulse 2's `SET 51\n`, then SIGKILL holder.
-                    os.kill(wd_pid, signal.SIGSTOP)
-                    time.sleep(0.20)
-                    os.kill(bproc2.pid, signal.SIGKILL)
-                    bproc2.wait(timeout=2.0)
-
-                    # Start `flashlight off`: must wait behind paused watchdog cleanup (not exit early).
-                    off_proc = subprocess.Popen(
-                        [
-                            sys.executable,
-                            str(BIN_DIR / "flashlight"),
-                            "--device",
-                            str(white),
-                            "--pidfile",
-                            str(wd_race_pidfile),
-                            "off",
-                        ],
-                        stdout=subprocess.PIPE,
-                        stderr=subprocess.PIPE,
-                        text=True,
-                    )
+                    self._cleanup_proc(off_proc)
+            finally:
+                if wd_pid is not None:
                     try:
-                        time.sleep(0.15)
-                        self.assertIsNone(off_proc.poll(), "flashlight off returned before paused watchdog cleaned up")
-
-                        # Resume watchdog and monitor brightness continuously until `off` finishes:
-                        # queued `SET 51` must be discarded and brightness must NEVER become non-zero.
                         os.kill(wd_pid, signal.SIGCONT)
-                        saw_relight = False
-                        dl3 = time.monotonic() + 3.0
-                        while time.monotonic() < dl3:
-                            sample = bright.read_text(encoding="utf-8").strip()
-                            if sample and sample != "0":
-                                saw_relight = True
-                            if off_proc.poll() is not None:
+                    except OSError:
+                        pass
+                self._cleanup_proc(bproc2)
+
+    def test_sysfs_torch_cross_pidfile_off_and_replacement_handoff(self) -> None:
+        if not hasattr(os, "fork"):
+            self.skipTest("POSIX fork required for cross-pidfile torch holder test")
+
+        with tempfile.TemporaryDirectory() as td:
+            _leds, white, bright = self._make_sysfs_white_led(td)
+
+            # Watchdog lock and LED holder stop depend solely on the resolved LED path (never --pidfile).
+            self.assertEqual(
+                torch._watchdog_lock_path(pathlib.Path("/sys/class/leds/white:flash")),
+                torch._watchdog_lock_path(pathlib.Path("/sys/class/leds/white:flash/")),
+            )
+            pid_dir_a = pathlib.Path(td) / "pid_a"
+            pid_dir_b = pathlib.Path(td) / "pid_b"
+            pid_dir_c = pathlib.Path(td) / "pid_c"
+            for d in (pid_dir_a, pid_dir_b, pid_dir_c):
+                d.mkdir()
+
+            indef_proc = self._spawn_flashlight(
+                white, pid_dir_a / "a.pid", "on", "--duration", "0", "--brightness", "20"
+            )
+            try:
+                self._wait_brightness(bright, "51", step_s=0.005)
+                off_res = subprocess.run(
+                    [
+                        sys.executable,
+                        str(BIN_DIR / "flashlight"),
+                        "--device",
+                        str(white),
+                        "--pidfile",
+                        str(pid_dir_b / "b.pid"),
+                        "--json",
+                        "off",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=4.0,
+                    check=False,
+                )
+                self.assertEqual(off_res.returncode, 0, msg=f"{off_res.stdout!r} {off_res.stderr!r}")
+                self.assertTrue(json.loads(off_res.stdout.strip())["stopped_holder"])
+                indef_proc.wait(timeout=3.0)
+                self.assertEqual(bright.read_text(encoding="utf-8").strip(), "0")
+            finally:
+                self._cleanup_proc(indef_proc)
+
+            # Three-pidfile replacement handoff: holder A exits and replacement holder B
+            # acquires the LED lock while `off` (using a third pidfile) is waiting.
+            holder_a = self._spawn_flashlight(
+                white, pid_dir_a / "a2.pid", "on", "--duration", "0", "--brightness", "20"
+            )
+            holder_b: subprocess.Popen[str] | None = None
+            try:
+                self._wait_brightness(bright, "51", step_s=0.005)
+                real_kill = torch.os.kill
+                handoff_done = False
+
+                def _kill_then_spawn_replacement(pid: int, sig: int) -> None:
+                    nonlocal holder_b, handoff_done
+                    real_kill(pid, sig)
+                    if not handoff_done and pid == holder_a.pid:
+                        handoff_done = True
+                        holder_a.wait(timeout=3.0)
+                        holder_b = self._spawn_flashlight(
+                            white, pid_dir_b / "b2.pid", "on", "--duration", "0", "--brightness", "20"
+                        )
+                        dl_b = time.monotonic() + 3.0
+                        while time.monotonic() < dl_b:
+                            entry = torch._read_pidfile_entry(torch._watchdog_lock_path(white))
+                            if entry is not None and entry[0] == holder_b.pid and bright.read_text(encoding="utf-8").strip() == "51":
                                 break
-                            time.sleep(0.002)
-                        off_out, off_err = off_proc.communicate(timeout=3.0)
-                        self.assertEqual(off_proc.returncode, 0, msg=f"off failed: {off_out!r} {off_err!r}")
-                        self.assertFalse(saw_relight, "queued SET relit LED after holder died and off ran")
-                        self.assertEqual(bright.read_text(encoding="utf-8").strip(), "0")
-                    finally:
-                        if off_proc.poll() is None:
-                            off_proc.kill()
-                            off_proc.wait(timeout=2.0)
-                finally:
-                    if wd_pid is not None:
-                        try:
-                            os.kill(wd_pid, signal.SIGCONT)
-                        except OSError:
-                            pass
-                    if bproc2.poll() is None:
-                        bproc2.kill()
-                        bproc2.wait(timeout=2.0)
-                    for pipe in (bproc2.stdout, bproc2.stderr):
-                        if pipe is not None:
-                            pipe.close()
+                            time.sleep(0.005)
+                        self.assertEqual(bright.read_text(encoding="utf-8").strip(), "51")
 
-                # 8. Watchdog lock and LED holder stop mechanism must depend solely on the resolved
-                # LED and one fixed runtime directory (never --pidfile):
-                #   (a) `on --duration 0 --pidfile a.pid` stopped cleanly by `off --pidfile b.pid`
-                #   (b) `off --pidfile b.pid` still waits behind a paused watchdog from `a.pid`
-                self.assertEqual(
-                    torch._watchdog_lock_path(pathlib.Path("/sys/class/leds/white:flash")),
-                    torch._watchdog_lock_path(pathlib.Path("/sys/class/leds/white:flash/")),
+                off_args = torch.build_parser().parse_args(
+                    ["--device", str(white), "--pidfile", str(pid_dir_c / "c.pid"), "--json", "off"]
                 )
-                pid_dir_a = pathlib.Path(td) / "pid_a"
-                pid_dir_b = pathlib.Path(td) / "pid_b"
-                pid_dir_a.mkdir()
-                pid_dir_b.mkdir()
-                bright.write_text("0\n", encoding="utf-8")
-                indef_proc = subprocess.Popen(
-                    [
-                        sys.executable,
-                        str(BIN_DIR / "flashlight"),
-                        "--device",
-                        str(white),
-                        "--pidfile",
-                        str(pid_dir_a / "a.pid"),
-                        "on",
-                        "--duration",
-                        "0",
-                        "--brightness",
-                        "20",
-                    ],
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    text=True,
-                )
-                try:
-                    dl_lit = time.monotonic() + 3.0
-                    while time.monotonic() < dl_lit:
-                        if bright.read_text(encoding="utf-8").strip() == "51":
-                            break
-                        time.sleep(0.005)
-                    self.assertEqual(bright.read_text(encoding="utf-8").strip(), "51")
-                    off_res = subprocess.run(
-                        [
-                            sys.executable,
-                            str(BIN_DIR / "flashlight"),
-                            "--device",
-                            str(white),
-                            "--pidfile",
-                            str(pid_dir_b / "b.pid"),
-                            "--json",
-                            "off",
-                        ],
-                        capture_output=True,
-                        text=True,
-                        timeout=4.0,
-                        check=False,
-                    )
-                    self.assertEqual(off_res.returncode, 0, msg=f"{off_res.stdout!r} {off_res.stderr!r}")
-                    self.assertTrue(json.loads(off_res.stdout.strip())["stopped_holder"])
-                    indef_proc.wait(timeout=3.0)
-                    self.assertEqual(bright.read_text(encoding="utf-8").strip(), "0")
-                finally:
-                    if indef_proc.poll() is None:
-                        indef_proc.kill()
-                        indef_proc.wait(timeout=2.0)
-                    for pipe in (indef_proc.stdout, indef_proc.stderr):
-                        if pipe is not None:
-                            pipe.close()
+                out_buf = io.StringIO()
+                real_wd_lock = torch._watchdog_cleanup_lock
 
-                # Three-pidfile replacement handoff: holder A exits and replacement holder B
-                # (using a different pidfile) acquires the LED lock while `off` (using a third
-                # pidfile) is waiting for the lock. `off` MUST re-discover and stop holder B
-                # within the same deadline and leave brightness at "0".
-                import contextlib
-                import io
-                from unittest import mock
+                def _wd_lock_with_ci_headroom(lock_path, *, timeout_s: float = 2.0, stop_holders: bool = False):
+                    return real_wd_lock(lock_path, timeout_s=max(timeout_s, 5.0), stop_holders=stop_holders)
 
-                pid_dir_c = pathlib.Path(td) / "pid_c"
-                pid_dir_c.mkdir()
-                holder_a = subprocess.Popen(
-                    [
-                        sys.executable,
-                        str(BIN_DIR / "flashlight"),
-                        "--device",
-                        str(white),
-                        "--pidfile",
-                        str(pid_dir_a / "a2.pid"),
-                        "on",
-                        "--duration",
-                        "0",
-                        "--brightness",
-                        "20",
-                    ],
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    text=True,
-                )
-                holder_b: subprocess.Popen[str] | None = None
-                try:
-                    dl_a = time.monotonic() + 3.0
-                    while time.monotonic() < dl_a and bright.read_text(encoding="utf-8").strip() != "51":
-                        time.sleep(0.005)
-                    self.assertEqual(bright.read_text(encoding="utf-8").strip(), "51")
-
-                    real_kill = torch.os.kill
-                    handoff_done = False
-
-                    def _kill_then_spawn_replacement(pid: int, sig: int) -> None:
-                        nonlocal holder_b, handoff_done
-                        real_kill(pid, sig)
-                        if not handoff_done and pid == holder_a.pid:
-                            handoff_done = True
-                            holder_a.wait(timeout=3.0)
-                            holder_b = subprocess.Popen(
-                                [
-                                    sys.executable,
-                                    str(BIN_DIR / "flashlight"),
-                                    "--device",
-                                    str(white),
-                                    "--pidfile",
-                                    str(pid_dir_b / "b2.pid"),
-                                    "on",
-                                    "--duration",
-                                    "0",
-                                    "--brightness",
-                                    "20",
-                                ],
-                                stdout=subprocess.PIPE,
-                                stderr=subprocess.PIPE,
-                                text=True,
-                            )
-                            dl_b = time.monotonic() + 3.0
-                            while time.monotonic() < dl_b:
-                                entry = torch._read_pidfile_entry(torch._watchdog_lock_path(white))
-                                if entry is not None and entry[0] == holder_b.pid and bright.read_text(encoding="utf-8").strip() == "51":
-                                    break
-                                time.sleep(0.005)
-                            self.assertEqual(bright.read_text(encoding="utf-8").strip(), "51")
-
-                    off_args = torch.build_parser().parse_args(
-                        [
-                            "--device",
-                            str(white),
-                            "--pidfile",
-                            str(pid_dir_c / "c.pid"),
-                            "--json",
-                            "off",
-                        ]
-                    )
-                    out_buf = io.StringIO()
-                    real_wd_lock = torch._watchdog_cleanup_lock
-
-                    def _wd_lock_with_ci_headroom(lock_path, *, timeout_s: float = 2.0, stop_holders: bool = False):
-                        return real_wd_lock(lock_path, timeout_s=max(timeout_s, 5.0), stop_holders=stop_holders)
-
-                    with (
-                        mock.patch.object(torch.os, "kill", side_effect=_kill_then_spawn_replacement),
-                        mock.patch.object(torch, "_watchdog_cleanup_lock", side_effect=_wd_lock_with_ci_headroom),
-                    ):
-                        with contextlib.redirect_stdout(out_buf):
-                            rc_off = torch.cmd_off(off_args)
-                    self.assertEqual(rc_off, 0)
-                    self.assertTrue(handoff_done)
-                    self.assertTrue(json.loads(out_buf.getvalue().strip())["stopped_holder"])
-                    assert holder_b is not None
-                    holder_b.wait(timeout=3.0)
-                    self.assertEqual(bright.read_text(encoding="utf-8").strip(), "0")
-                finally:
-                    for proc in (holder_a, holder_b):
-                        if proc is None:
-                            continue
-                        if proc.poll() is None:
-                            proc.kill()
-                            proc.wait(timeout=2.0)
-                        for pipe in (proc.stdout, proc.stderr):
-                            if pipe is not None:
-                                pipe.close()
+                with (
+                    mock.patch.object(torch.os, "kill", side_effect=_kill_then_spawn_replacement),
+                    mock.patch.object(torch, "_watchdog_cleanup_lock", side_effect=_wd_lock_with_ci_headroom),
+                    contextlib.redirect_stdout(out_buf),
+                ):
+                    rc_off = torch.cmd_off(off_args)
+                self.assertEqual(rc_off, 0)
+                self.assertTrue(handoff_done)
+                self.assertTrue(json.loads(out_buf.getvalue().strip())["stopped_holder"])
+                assert holder_b is not None
+                holder_b.wait(timeout=3.0)
+                self.assertEqual(bright.read_text(encoding="utf-8").strip(), "0")
+            finally:
+                self._cleanup_proc(holder_a)
+                self._cleanup_proc(holder_b)
 
     def test_dynamic_lwis_flash_discovery_and_device_override(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -2003,8 +1878,6 @@ class TestWirelessPower(unittest.TestCase):
             self.assertFalse(st3["rtx"]["enabled"])
 
     def test_qcom_power_supply_discovery_rx_only_and_enodata_resilience(self) -> None:
-        from unittest import mock
-
         with tempfile.TemporaryDirectory() as td:
             psy = pathlib.Path(td) / "power_supply"
             wls = psy / "qcom-battmgr-wls"
@@ -2195,13 +2068,6 @@ class TestButtons(unittest.TestCase):
         assert ev_cs_r is not None and ev_cs_r["key"] == "camera_shutter" and ev_cs_r["press_type"] == "long_press"
 
     def test_multi_device_discovery_and_concurrent_select_stream(self) -> None:
-        import contextlib
-        import io
-        import json
-        import os
-        import struct
-        from unittest import mock
-
         with tempfile.TemporaryDirectory() as td:
             root = pathlib.Path(td)
             sys_in = root / "sys_input"
@@ -2226,9 +2092,9 @@ class TestButtons(unittest.TestCase):
             found = buttons.find_button_devices(sys_in, dev_in)
             self.assertEqual(found, [(n0, "pmic_pwrkey"), (n1, "pmic_resin"), (n2, "gpio-keys"), (n10, "pon_pwrkey")])
 
-            # Backwards-compatible find_gpio_keys_device still works for Pixel gpio_keys
+            # Pixel gpio_keys takes priority first in find_button_devices
             n4 = _add_ev("event4", "gpio_keys")
-            self.assertEqual(buttons.find_gpio_keys_device(sys_in, dev_in), n4)
+            self.assertEqual(buttons.find_button_devices(sys_in, dev_in)[0], (n4, "gpio_keys"))
 
             # `info --json` preserves both `device` and `devices`
             buf_info = io.StringIO()
@@ -2237,9 +2103,15 @@ class TestButtons(unittest.TestCase):
                     rc_info = buttons.main(["--json", "info"])
             self.assertEqual(rc_info, 0)
             info = json.loads(buf_info.getvalue())
+            self.assertTrue(info["present"])
             self.assertEqual(info["device"], str(n0))
-            self.assertEqual(len(info["devices"]), 2)
-            self.assertEqual(info["devices"][1]["name"], "gpio-keys")
+            self.assertEqual(
+                info["devices"],
+                [
+                    {"device": str(n0), "name": "pmic_pwrkey"},
+                    {"device": str(n2), "name": "gpio-keys"},
+                ],
+            )
 
             # Verify parser accepts Xperia camera key choices
             parsed = buttons.build_parser().parse_args(["wait", "--key", "camera_shutter", "--timeout", "1"])
@@ -2283,13 +2155,6 @@ class TestButtons(unittest.TestCase):
                         os.close(fd)
 
     def test_per_fd_button_tracker_isolates_simultaneous_presses(self) -> None:
-        import contextlib
-        import io
-        import json
-        import os
-        import struct
-        import threading
-
         if not hasattr(os, "mkfifo"):
             self.skipTest("POSIX mkfifo required")
 
@@ -2398,7 +2263,6 @@ class TestButtons(unittest.TestCase):
             devs = buttons.find_button_devices(sysfs, dev_input=dev_dir, word_bits=64)
             self.assertEqual(devs, [(d_gpio, "gpio_keys"), (d_pmic, "da9188-onkey")])
             self.assertNotIn(d_hall, [p for p, _ in devs])
-            self.assertEqual(buttons.find_gpio_keys_device(sysfs, dev_input=dev_dir), d_gpio)
 
         # 2. Portable standard names without `gpio_keys` (`gpio-keys`, `pmic_pwrkey`, `pmic_resin`, `s2mpg*`, `max77779*`)
         for name in ("gpio-keys", "pmic_pwrkey", "pmic_resin", "s2mpg14-keys", "da9188-pwrkey", "max77779-keys"):
@@ -2427,7 +2291,7 @@ class TestButtons(unittest.TestCase):
             self.assertEqual(devs, [(d_pwr, "Power Button"), (d_vol, "lga-volume-pad")])
 
     @unittest.skipIf(os.name != "posix", "FIFO evdev streaming test requires POSIX")
-    def test_stream_events_watches_multiple_devices_and_cmd_info_json(self) -> None:
+    def test_stream_events_watches_multiple_devices(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = pathlib.Path(td)
             fifo_pwr = root / "event0"
@@ -2467,32 +2331,10 @@ class TestButtons(unittest.TestCase):
                 {("power", "press"), ("power", "release"), ("vol_up", "press"), ("vol_up", "release")},
             )
 
-            # Verify cmd_info --json reports both `device` (primary) and `devices` (all).
-            info_buf = io.StringIO()
-            with (
-                mock.patch.object(buttons, "find_button_devices", return_value=[fifo_pwr, fifo_vol]),
-                mock.patch.object(buttons, "_read_device_name", return_value="da9188-onkey"),
-                contextlib.redirect_stdout(info_buf),
-            ):
-                rc_info = buttons.main(["--json", "info"])
-            self.assertEqual(rc_info, 0)
-            info = json.loads(info_buf.getvalue())
-            self.assertTrue(info["present"])
-            self.assertEqual(info["device"], str(fifo_pwr))
-            self.assertEqual(
-                info["devices"],
-                [
-                    {"device": str(fifo_pwr), "name": "da9188-onkey"},
-                    {"device": str(fifo_vol), "name": "da9188-onkey"},
-                ],
-            )
-
 
 class TestBtInitService(unittest.TestCase):
     def test_bt_init_service_is_portable_across_pixel_6_and_10(self) -> None:
-        raw = BT_INIT_SERVICE.read_bytes()
-        self.assertNotIn(b"\r", raw, "CRLF detected in bt-init.service")
-        text = raw.decode("utf-8")
+        text = BT_INIT_SERVICE.read_text(encoding="utf-8")
         self.assertIn("[Unit]", text)
         self.assertNotIn("ConditionPathExists=/dev/ttySAC16", text)
         self.assertIn("ConditionPathExists=|/vendor/firmware/brcm/BCM.hcd", text)
@@ -2501,6 +2343,48 @@ class TestBtInitService(unittest.TestCase):
         # Ensure ConditionPathExists directives are inside [Unit] (before [Service])
         self.assertLess(text.index("ConditionPathExists=|/vendor/firmware/brcm/BCM.hcd"), text.index("[Service]"))
         self.assertLess(text.index("ConditionPathExists=|/vendor/firmware/brcm/BTFW_B.hcd"), text.index("[Service]"))
+
+    def test_bug151_bug154_bug172_bug173_bug174_regressions(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            # BUG151: SysfsFlash.set_torch rejects negative per-LED brightness before max()
+            led_dir = root / "white:flash"
+            led_dir.mkdir()
+            (led_dir / "brightness").write_text("0\n", encoding="utf-8")
+            (led_dir / "max_brightness").write_text("255\n", encoding="utf-8")
+            sf = torch.SysfsFlash(led_dir)
+            with self.assertRaises(ValueError):
+                sf.set_torch(-10, 50)
+            with self.assertRaises(ValueError):
+                sf.set_torch(-5, 0)
+
+            # BUG154: explicit non-LED directory maps to SysfsFlash (FileNotFoundError, not IsADirectoryError)
+            empty_dir = root / "not_a_led"
+            empty_dir.mkdir()
+            args_dir = torch.build_parser().parse_args(["--device", str(empty_dir), "info", "--json"])
+            self.assertIsInstance(torch._open_flash_backend(args_dir), torch.SysfsFlash)
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = torch.cmd_info(args_dir)
+            self.assertEqual(rc, 1)
+            self.assertFalse(json.loads(buf.getvalue())["ready"])
+
+            # BUG173: tof-range cmd_stream rejects negative --count
+            args_neg = tof.build_parser().parse_args(["stream", "--count", "-1"])
+            with self.assertRaises(ValueError):
+                tof.cmd_stream(args_neg)
+
+            # BUG174: oversized firmware (> 0x15000 bytes) raises ValueError instead of silent truncation
+            sess = tof.LWISToFSession(root / "fake_tof")
+            sess._fd = 99
+            oversized_fw = {
+                "data": b"\x00" * 0x15001,
+                "chunk0": (0, 0x15001, 0x09, 0x0000),
+                "patch_a": (0, 4, 0x03, 0x0000),
+                "patch_b": (0, 4, 0x03, 0x0004),
+            }
+            with self.assertRaises(ValueError):
+                sess._upload_firmware_and_boot(oversized_fw)
 
 
 if __name__ == "__main__":

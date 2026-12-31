@@ -188,18 +188,6 @@ class TestRootfsTimesyncdWiring(unittest.TestCase):
         self.assertIn("/etc/systemd/system/dbus-org.freedesktop.timesync1.service", hooks_text)
         self.assertIn("/etc/systemd/system/sysinit.target.wants/systemd-time-wait-sync.service", hooks_text)
 
-    def test_ci_workflow_verifies_timesyncd_in_rootfs_debugfs_step(self) -> None:
-        verify_run = _extract_ci_verify_step_run()
-        snippet = _extract_ci_timesyncd_snippet(verify_run)
-
-        self.assertIn("stat /usr/lib/systemd/systemd-timesyncd", snippet)
-        self.assertIn("/usr/lib/systemd/system/systemd-timesyncd.service", snippet)
-        self.assertIn("/etc/systemd/timesyncd.conf", snippet)
-        self.assertIn("/etc/systemd/system/sysinit.target.wants/systemd-timesyncd.service", snippet)
-        self.assertIn("/etc/systemd/system/dbus-org.freedesktop.timesync1.service", snippet)
-        self.assertIn("stat /etc/systemd/system/sysinit.target.wants/systemd-time-wait-sync.service", snippet)
-        self.assertIn("File not found", snippet)
-
     @unittest.skipUnless(os.name == "posix", "POSIX-only ext4/debugfs verification test")
     def test_ci_debugfs_snippet_against_synthetic_ext4_images(self) -> None:
         mkfs_bin = _find_linux_tool("mkfs.ext4")

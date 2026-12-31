@@ -2,30 +2,17 @@
  * Client for same-origin Cloudflare Pages Functions (/api/releases and /api/releases/:tag/:asset).
  */
 
-import { DEFAULT_DISTRO, type Distro } from "../types/devices";
+import {
+  COMMIT_SHA_RE,
+  type DeviceReleaseBundle,
+  type ReleaseAssetInfo,
+  type ReleaseSummary,
+} from "../../functions/api/releases/_types";
+import { isSemverAtLeast } from "../config/schema";
 import { parseSha256Sums } from "../crypto/sha256";
+import { DEFAULT_DISTRO, type Distro } from "../types/devices";
 
-export interface ReleaseAssetInfo {
-  id: number;
-  name: string;
-  size: number;
-  updatedAt: string;
-  proxyUrl: string;
-  githubUrl: string;
-  digest: string | null;
-}
-
-export interface DeviceReleaseBundle {
-  codename: string;
-  bootBundle: ReleaseAssetInfo | null;
-  rootfsByDistro: Partial<Record<Distro, ReleaseAssetInfo | null>>;
-  /** @deprecated Legacy v1 /api/releases compatibility field (browser cache rollout). */
-  rootfs?: ReleaseAssetInfo | null;
-  /** @deprecated Legacy v1 /api/releases compatibility field (browser cache rollout). */
-  archRootfs?: ReleaseAssetInfo | null;
-  licenseDocs: ReleaseAssetInfo[];
-  sourceArchives: Array<{ name: string; size: number; githubUrl: string }>;
-}
+export type { DeviceReleaseBundle, ReleaseAssetInfo, ReleaseSummary };
 
 export function rootfsForDistro(bundle: DeviceReleaseBundle | null, distro: Distro): ReleaseAssetInfo | null {
   if (!bundle) return null;
@@ -35,17 +22,6 @@ export function rootfsForDistro(bundle: DeviceReleaseBundle | null, distro: Dist
   if (distro === DEFAULT_DISTRO) return bundle.rootfs ?? null;
   if (distro === "arch") return bundle.archRootfs ?? null;
   return null;
-}
-
-export interface ReleaseSummary {
-  tag: string;
-  name: string;
-  prerelease: boolean;
-  publishedAt: string;
-  htmlUrl: string;
-  targetCommitish: string;
-  checksums: ReleaseAssetInfo | null;
-  devices: Record<string, DeviceReleaseBundle>;
 }
 
 export interface ReleasesResponse {
@@ -63,12 +39,21 @@ export interface ArchiveSha256Response {
 
 const ARCHIVE_TAG_TTL_MS = 60 * 60 * 1000;
 const ARCHIVE_COMMIT_TTL_MS = 24 * 60 * 60 * 1000;
-const ARCHIVE_COMMIT_SHA_RE = /^[0-9a-f]{40}$/;
 
 const archiveSha256Cache = new Map<string, { promise: Promise<ArchiveSha256Response>; expiresAt: number }>();
 
 export function clearArchiveSha256Cache(): void {
   archiveSha256Cache.clear();
+}
+
+async function readJsonErrorDetail(resp: Response): Promise<string> {
+  try {
+    const body = (await resp.json()) as { error?: string };
+    if (body.error) return body.error;
+  } catch {
+    // ignore non-JSON error
+  }
+  return `HTTP ${resp.status}`;
 }
 
 export async function fetchArchiveSha256(ref: string): Promise<ArchiveSha256Response> {
@@ -89,14 +74,9 @@ export async function fetchArchiveSha256(ref: string): Promise<ArchiveSha256Resp
       headers: { Accept: "application/json" },
     });
     if (!resp.ok) {
-      let detail = `HTTP ${resp.status}`;
-      try {
-        const body = (await resp.json()) as { error?: string };
-        if (body.error) detail = body.error;
-      } catch {
-        // ignore non-JSON error
-      }
-      throw new Error(`Could not resolve source archive SHA-256 for ${cleanRef} (${detail}).`);
+      throw new Error(
+        `Could not resolve source archive SHA-256 for ${cleanRef} (${await readJsonErrorDetail(resp)}).`
+      );
     }
     const data = (await resp.json()) as Partial<ArchiveSha256Response>;
     if (
@@ -115,7 +95,7 @@ export async function fetchArchiveSha256(ref: string): Promise<ArchiveSha256Resp
     };
   })();
 
-  const ttlMs = ARCHIVE_COMMIT_SHA_RE.test(cleanRef) ? ARCHIVE_COMMIT_TTL_MS : ARCHIVE_TAG_TTL_MS;
+  const ttlMs = COMMIT_SHA_RE.test(cleanRef) ? ARCHIVE_COMMIT_TTL_MS : ARCHIVE_TAG_TTL_MS;
   const entry = { promise: req, expiresAt: now + ttlMs };
   archiveSha256Cache.set(cleanRef, entry);
   req.catch(() => {
@@ -133,14 +113,9 @@ export async function fetchReleases(): Promise<ReleasesResponse> {
     headers: { Accept: "application/json" },
   });
   if (!resp.ok) {
-    let detail = `HTTP ${resp.status}`;
-    try {
-      const body = (await resp.json()) as { error?: string };
-      if (body.error) detail = body.error;
-    } catch {
-      // ignore non-JSON error
-    }
-    throw new Error(`Could not load GitHub Releases (${detail}). You can still use Local Build files.`);
+    throw new Error(
+      `Could not load GitHub Releases (${await readJsonErrorDetail(resp)}). You can still use Local Build files.`
+    );
   }
   return (await resp.json()) as ReleasesResponse;
 }
@@ -166,7 +141,7 @@ export async function fetchReleaseSha256Map(
  * Note: the actual rootfs ext4 is ALSO probed via ext4-seed.wasm before injecting a Frigate bootstrap.
  */
 export function isKnownFrigateIncompatibleTag(tag: string): boolean {
-  return tag === "v0.1.0";
+  return isSemverAtLeast(tag, 0, 2, 0) === false;
 }
 
 export function formatBytes(bytes: number): string {

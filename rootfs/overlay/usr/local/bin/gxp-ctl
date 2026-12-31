@@ -20,7 +20,6 @@ License: AGPL-3.0-only
 from __future__ import annotations
 
 import argparse
-import importlib.util
 import json
 import os
 import pathlib
@@ -29,10 +28,22 @@ import sys
 import time
 from typing import Any
 
+for _lib_dir in (
+    pathlib.Path(__file__).resolve().parent.parent / "lib" / "headless-phone",
+    pathlib.Path(__file__).resolve().parent.parent / "lib",
+    pathlib.Path("/usr/lib/headless-phone"),
+    pathlib.Path("/usr/local/lib"),
+):
+    if (_lib_dir / "headless_sysfs.py").is_file():
+        if str(_lib_dir) not in sys.path:
+            sys.path.insert(0, str(_lib_dir))
+        break
+
+import headless_sysfs as _hsys  # noqa: E402
+
+
 def _default_lib_dir() -> pathlib.Path:
-    fhs = pathlib.Path("/usr/lib/headless-phone/gxp")
-    legacy = pathlib.Path("/usr/local/lib/headless-gxp")
-    return fhs if fhs.is_dir() or not legacy.is_dir() else legacy
+    return _hsys.resolve_lib_dir("gxp")
 
 
 DEFAULT_LIB_DIR = _default_lib_dir()
@@ -55,113 +66,23 @@ POWER_STATE_NAMES: dict[int, str] = {v: k.upper() for k, v in POWER_STATE_MAP.it
 
 
 def _load_bionic_helper() -> Any:
-    candidates = [
-        pathlib.Path(__file__).resolve().parent.parent / "lib" / "headless-phone" / "headless_bionic.py",
-        pathlib.Path(__file__).resolve().parent.parent / "lib" / "headless_bionic.py",
-        pathlib.Path("/usr/lib/headless-phone/headless_bionic.py"),
-        pathlib.Path("/usr/local/lib/headless_bionic.py"),
-    ]
-    for path in candidates:
-        if path.is_file():
-            spec = importlib.util.spec_from_file_location("headless_bionic", path)
-            if spec and spec.loader:
-                mod = importlib.util.module_from_spec(spec)
-                spec.loader.exec_module(mod)
-                return mod
-    raise RuntimeError("unable to locate headless_bionic.py")
+    import headless_bionic
+
+    return headless_bionic
 
 
-def _read_text(path: pathlib.Path) -> str | None:
-    try:
-        val = path.read_text(encoding="utf-8", errors="replace").strip()
-        return val if val else None
-    except OSError:
-        return None
-
-
-def _read_int(path: pathlib.Path) -> int | None:
-    raw = _read_text(path)
-    if raw is None:
-        return None
-    try:
-        return int(raw.split()[0], 0)
-    except ValueError:
-        return None
+_read_text = _hsys.read_sysfs_text
+_read_int = _hsys.read_sysfs_int
 
 
 def _read_int_list(path: pathlib.Path) -> list[int] | None:
-    raw = _read_text(path)
-    if raw is None:
-        return None
-    vals: list[int] = []
-    for tok in raw.split():
-        try:
-            vals.append(int(tok, 0))
-        except ValueError:
-            return None
-    return vals
+    return _hsys.read_sysfs_int_list(path, strict=True)
 
 
-def _parse_uevent(path: pathlib.Path) -> dict[str, str]:
-    out: dict[str, str] = {}
-    raw = _read_text(path)
-    if not raw:
-        return out
-    for line in raw.splitlines():
-        if "=" in line:
-            k, v = line.split("=", 1)
-            out[k.strip()] = v.strip()
-    return out
-
-
-def _read_driver_name(sysfs_dir: pathlib.Path | None) -> str | None:
-    if sysfs_dir is None:
-        return None
-    drv_link = sysfs_dir / "driver"
-    try:
-        if drv_link.is_symlink():
-            target = os.readlink(drv_link)
-            base = os.path.basename(target.rstrip("/\\"))
-            if base:
-                return base
-    except OSError:
-        pass
-    uevent = _parse_uevent(sysfs_dir / "uevent")
-    drv = uevent.get("DRIVER")
-    return drv if drv else None
-
-
-def _read_of_compatible(sysfs_dir: pathlib.Path | None) -> list[str]:
-    if sysfs_dir is None:
-        return []
-    out: list[str] = []
-    comp_file = sysfs_dir / "of_node" / "compatible"
-    try:
-        raw_bytes = comp_file.read_bytes()
-        for chunk in raw_bytes.split(b"\x00"):
-            s = chunk.decode("utf-8", errors="replace").strip()
-            if s and s not in out:
-                out.append(s)
-    except OSError:
-        pass
-    uevent = _parse_uevent(sysfs_dir / "uevent")
-    for k, v in sorted(uevent.items()):
-        if k.startswith("OF_COMPATIBLE_") and k != "OF_COMPATIBLE_N" and v and v not in out:
-            out.append(v)
-    return out
-
-
-def _freq_hz_to_mhz(v: int | None) -> float | None:
-    """Normalize Linux devfreq frequency (Hz, or kHz fallback) to MHz."""
-    if v is None:
-        return None
-    if v == 0:
-        return 0.0
-    if v >= 1_000_000:
-        return round(v / 1_000_000.0, 1)
-    if v > 10_000:
-        return round(v / 1_000.0, 1)
-    return float(v)
+_parse_uevent = _hsys.parse_uevent
+_read_driver_name = _hsys.read_driver_name
+_read_of_compatible = _hsys.read_of_compatible
+_freq_hz_to_mhz = _hsys.freq_hz_to_mhz
 
 
 def _scaling_khz_to_mhz(vals: list[int] | None) -> list[float]:
@@ -225,19 +146,12 @@ def discover_gxp_devfreq_dir(
 
 
 def discover_gxp_thermal(sysfs_root: pathlib.Path = DEFAULT_SYSFS_ROOT) -> dict[str, Any] | None:
-    tz_root = sysfs_root / "class" / "thermal"
-    if not tz_root.is_dir():
-        return None
-    for tz in sorted(tz_root.glob("thermal_zone*")):
-        t_type = _read_text(tz / "type")
-        if t_type and t_type.upper() in ("AUR", "GXP", "AURORA"):
-            temp_mc = _read_int(tz / "temp")
-            return {
-                "zone": tz.name,
-                "type": t_type,
-                "temp_c": round(temp_mc / 1000.0, 2) if temp_mc is not None else None,
-            }
-    return None
+    return _hsys.find_thermal_zone(
+        ("AUR", "GXP", "AURORA"),
+        sysfs_root=sysfs_root,
+        round_digits=2,
+        include_path=False,
+    )
 
 
 def discover_gxp_firmware_files(
@@ -321,8 +235,8 @@ def collect_status(
     try:
         bio = _load_bionic_helper()
         bionic_ready = bool(bio.is_runtime_ready(runtime_dir))
-    except Exception:
-        bionic_ready = False
+    except (ImportError, RuntimeError):
+        pass
 
     devfreq_info: dict[str, Any] = {}
     if devfreq_dir is not None:
@@ -453,6 +367,9 @@ def run_worker(
     libgxp = bio.verify_trusted_path(libgxp, expect_dir=False)
 
     with bio.use_runtime(runtime_dir) as paths:
+        warn_fn = getattr(bio, "warn_android_compat_sysctls", None)
+        if callable(warn_fn):
+            warn_fn("gxp-ctl")
         ld_parts = [
             str(shim_dir),
             str(paths["bionic_dir"]),
@@ -596,7 +513,9 @@ def cmd_setup(args: argparse.Namespace) -> int:
     if args.json:
         print(json.dumps(info, indent=2))
     else:
-        print(f"Bionic runtime ready at {info['runtime_dir']} (generation={info.get('generation')})")
+        gen = info.get("generation")
+        suffix = f" (generation={gen})" if gen else ""
+        print(f"Bionic runtime ready at {info['runtime_dir']}{suffix}")
     return 0
 
 

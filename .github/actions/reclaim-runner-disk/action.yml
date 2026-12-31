@@ -1,0 +1,48 @@
+name: Reclaim runner disk space
+description: Remove unused preinstalled SDKs/toolchains (~30+ GiB) on standard ubuntu-24.04 runners.
+runs:
+  using: composite
+  steps:
+    - name: Reclaim unused SDKs and caches
+      shell: bash
+      run: |
+        set -euo pipefail
+
+        echo "=== Disk usage before cleanup ==="
+        df -h
+
+        # Standard ubuntu-24.04 runners start with ~14 GiB free on /; Kleaf builds and
+        # multi-device release staging need 25-35+ GiB scratch. Remove unused preinstalled
+        # SDKs/toolchains (~30+ GiB) in parallel across independent directory trees.
+        CLEANUP_DIRS=(
+          /usr/share/dotnet
+          /usr/local/lib/android
+          /opt/ghc
+          /usr/local/.ghcup
+          /opt/hostedtoolcache/CodeQL
+          /usr/share/swift
+          /usr/local/share/boost
+          /usr/local/share/powershell
+          /usr/local/share/chromium
+          /opt/az
+          /usr/lib/jvm
+        )
+        rm_pids=()
+        for dir in "${CLEANUP_DIRS[@]}"; do
+          if [[ -e "${dir}" ]]; then
+            sudo rm -rf "${dir}" &
+            rm_pids+=("$!")
+          fi
+        done
+        rm_failed=0
+        for pid in "${rm_pids[@]}"; do
+          wait "${pid}" || rm_failed=1
+        done
+        (( rm_failed == 0 ))
+        if command -v docker >/dev/null 2>&1; then
+          sudo docker system prune -af --volumes >/dev/null 2>&1 || true
+        fi
+        sudo apt-get clean
+
+        echo "=== Disk usage after cleanup ==="
+        df -h

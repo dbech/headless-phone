@@ -23,7 +23,6 @@ import argparse
 import json
 import os
 import re
-import sys
 import urllib.error
 import urllib.request
 from typing import Any
@@ -102,11 +101,11 @@ def run_sql_query(account_id: str, api_token: str, sql: str, *, timeout: float =
 
 def _fmt_bytes(n: float | int) -> str:
     val = float(n)
-    for unit in ("B", "KiB", "MiB", "GiB", "TiB"):
-        if val < 1024.0 or unit == "TiB":
+    for unit in ("B", "KiB", "MiB", "GiB"):
+        if val < 1024.0:
             return f"{val:.1f} {unit}" if unit != "B" else f"{int(val)} B"
         val /= 1024.0
-    return f"{int(n)} B"
+    return f"{val:.1f} TiB"
 
 
 def main(argv: list[str] | None = None) -> int:

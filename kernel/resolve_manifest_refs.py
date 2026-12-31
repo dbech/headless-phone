@@ -45,8 +45,12 @@ def default_ls_remote_heads(remote_url: str) -> dict[str, str]:
     return heads
 
 
-def _normalize_head_ref(ref: str) -> str:
-    return ref if ref.startswith("refs/heads/") else f"refs/heads/{ref}"
+def _normalize_head_ref(ref: str) -> str | None:
+    if ref.startswith("refs/heads/"):
+        return ref
+    if ref.startswith("refs/"):
+        return None
+    return f"refs/heads/{ref}"
 
 
 def _choose_replacement_ref(
@@ -76,8 +80,7 @@ def _choose_replacement_ref(
             return qpr[0], False
 
     if len(remote_heads) == 1:
-        only_ref = next(iter(remote_heads))
-        return only_ref, remote_heads[only_ref].lower() == rev
+        return next(iter(remote_heads)), False
 
     return None, False
 
@@ -118,12 +121,15 @@ def rewrite_manifest_xml(
         if not fetch_base:
             continue
 
+        norm_upstream = _normalize_head_ref(upstream)
+        if norm_upstream is None:
+            continue
+
         remote_url = fetch_base.rstrip("/") + "/" + name.lstrip("/")
         if remote_url not in cache:
             cache[remote_url] = ls_fn(remote_url)
         heads = cache[remote_url]
 
-        norm_upstream = _normalize_head_ref(upstream)
         if norm_upstream in heads:
             continue
 

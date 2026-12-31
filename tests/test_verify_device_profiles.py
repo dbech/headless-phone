@@ -9,6 +9,7 @@ import json
 import os
 import pathlib
 import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -16,10 +17,29 @@ from unittest import mock
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 TOOLS_DIR = REPO_ROOT / "tools"
-if str(TOOLS_DIR) not in sys.path:
-    sys.path.insert(0, str(TOOLS_DIR))
+for _p in (str(REPO_ROOT), str(TOOLS_DIR)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 
 import verify_device_profiles as vdp  # noqa: E402
+from tests._helpers import load_script_module  # noqa: E402
+
+_BINARY_EXTS = frozenset(
+    {".png", ".jpg", ".jpeg", ".webp", ".ico", ".wasm", ".bin", ".gz", ".zst", ".ttf", ".woff", ".woff2"}
+)
+
+
+def assert_tracked_repo_hygiene(tc: unittest.TestCase, *, repo_root: pathlib.Path = REPO_ROOT) -> None:
+    """Assert all git-tracked files in the repo have zero committed ELF binaries and LF text endings."""
+    tracked = subprocess.check_output(["git", "-C", str(repo_root), "ls-files"], text=True).splitlines()
+    for rel in tracked:
+        p = repo_root / rel
+        if not p.is_file() or p.is_symlink():
+            continue
+        raw = p.read_bytes()
+        tc.assertFalse(raw.startswith(b"\x7fELF"), f"compiled ELF committed in repo: {rel}")
+        if p.suffix.lower() not in _BINARY_EXTS:
+            tc.assertNotIn(b"\r\n", raw, f"CRLF detected in tracked file: {rel}")
 
 
 def _make_valid_verified_record(**overrides: object) -> dict[str, object]:
@@ -78,6 +98,9 @@ def _write_synthetic_device(
 
 
 class TestVerifyDeviceProfiles(unittest.TestCase):
+    def test_tracked_repo_files_lf_and_zero_elf_blobs(self) -> None:
+        assert_tracked_repo_hygiene(self, repo_root=REPO_ROOT)
+
     def test_repo_profiles_pass_gate(self) -> None:
         errors, summary = vdp.validate_repo_devices(REPO_ROOT)
         self.assertEqual(errors, [], f"Repo profiles failed gate: {errors}")
@@ -155,14 +178,9 @@ class TestVerifyDeviceProfiles(unittest.TestCase):
                     self.assertTrue(errors, f"expected parse rejection for {bad_line!r}")
 
     def test_cli_profile_readers_ignore_lines_inside_multiline_values(self) -> None:
-        import importlib.util
         import flash as flash_mod
 
-        ufw_spec = importlib.util.spec_from_file_location("ufw_multiline_test", TOOLS_DIR / "update-firmware.py")
-        assert ufw_spec and ufw_spec.loader
-        ufw_mod = importlib.util.module_from_spec(ufw_spec)
-        sys.modules[ufw_spec.name] = ufw_mod
-        ufw_spec.loader.exec_module(ufw_mod)
+        ufw_mod = load_script_module(TOOLS_DIR / "update-firmware.py", "ufw_multiline_test")
 
         with tempfile.TemporaryDirectory() as td:
             root = pathlib.Path(td)
@@ -767,6 +785,59 @@ class TestVerifyDeviceProfiles(unittest.TestCase):
             )
             commented_errs = vdp.validate_ci_default_matrices(root, statuses)
             self.assertTrue(any("no non-workflow_dispatch DEVICES_JSON" in e for e in commented_errs), commented_errs)
+
+            # BUG224: nested if/fi inside workflow_dispatch must NOT reset dispatch tracking,
+            # and negated != "workflow_dispatch" must STILL validate default DEVICES_JSON assignments.
+            (ci_dir / "ci.yml").write_text(
+                'DEVICES_JSON=\'["beta"]\'\n'
+                'if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then\n'
+                '  if [[ "${INPUT_DEVICE}" == "all" ]]; then\n'
+                '    DEVICES_JSON=\'["alpha","beta"]\'\n'
+                "  fi\n"
+                '  DEVICES_JSON=\'["alpha","gamma"]\'\n'
+                "fi\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(vdp.validate_ci_default_matrices(root, statuses), [])
+
+            (ci_dir / "ci.yml").write_text(
+                'if [[ "${GITHUB_EVENT_NAME}" != "workflow_dispatch" ]]; then\n'
+                '  DEVICES_JSON=\'["alpha","beta"]\'\n'
+                "fi\n",
+                encoding="utf-8",
+            )
+            neg_errs = vdp.validate_ci_default_matrices(root, statuses)
+            self.assertEqual(len(neg_errs), 1, neg_errs)
+            self.assertIn("alpha", neg_errs[0])
+
+    def test_unreadable_hardware_verification_json_returns_validation_error(self) -> None:
+        # BUG225: unreadable hardware-verification.json must return an error, never raise OSError.
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            for status in ("experimental", "bogus-status", "verified"):
+                with self.subTest(status=status):
+                    dev_dir = _write_synthetic_device(
+                        root,
+                        f"unreadable_{status.replace('-', '_')}",
+                        [
+                            f'DEVICE_CODENAME="unreadable_{status.replace("-", "_")}"',
+                            'DEVICE_NAME="Unreadable Test"',
+                            'KERNEL_BACKEND="mainline"',
+                            f'DEVICE_VERIFICATION_STATUS="{status}"',
+                        ],
+                        record="{}",
+                    )
+                    hw_path = dev_dir / "hardware-verification.json"
+                    orig_read_text = pathlib.Path.read_text
+
+                    def _boom(self_path: pathlib.Path, *args: object, **kwargs: object) -> str:
+                        if self_path == hw_path:
+                            raise PermissionError("simulated unreadable file")
+                        return orig_read_text(self_path, *args, **kwargs)  # type: ignore[arg-type]
+
+                    with mock.patch.object(pathlib.Path, "read_text", _boom):
+                        errors = vdp.validate_device_profile_dir(dev_dir, {}, crosscheck_bash=False)
+                    self.assertTrue(any("invalid JSON" in e for e in errors), errors)
 
 
 BASE_VERSIONS = {"GRAPHENEOS_KERNEL_6_1_COMMIT": "0123456789abcdef0123456789abcdef01234567"}

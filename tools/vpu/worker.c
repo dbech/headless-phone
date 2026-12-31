@@ -22,142 +22,39 @@
  * License: AGPL-3.0-only
  */
 
-#include <stddef.h>
-#include <stdint.h>
-
+#include "../_bionic_common.h"
 #include "vpu_abi.h"
-
-/* Freestanding Bionic libc / libdl declarations */
-extern void __libc_init(void *raw_args, void (*onexit)(void),
-                        int (*slingshot)(int, char **, char **), void *structors);
-extern void *dlopen(const char *filename, int flag);
-extern void *dlsym(void *handle, const char *symbol);
-extern int dlclose(void *handle);
-extern const char *dlerror(void);
-extern int open(const char *pathname, int flags, ...);
-extern int close(int fd);
-extern int dup(int oldfd);
-extern int dup2(int oldfd, int newfd);
-extern long read(int fd, void *buf, size_t count);
-extern long write(int fd, const void *buf, size_t count);
-extern long lseek(int fd, long offset, int whence);
-extern int ioctl(int fd, unsigned long req, ...);
-extern void *mmap(void *addr, size_t length, int prot, int flags, int fd, long offset);
-extern int munmap(void *addr, size_t length);
-extern void *malloc(size_t size);
-extern void *calloc(size_t nmemb, size_t size);
-extern void *realloc(void *ptr, size_t size);
-extern void free(void *ptr);
-extern void *memcpy(void *dst, const void *src, size_t n);
-extern void *memmove(void *dst, const void *src, size_t n);
-extern void *memset(void *s, int c, size_t n);
-extern int memcmp(const void *s1, const void *s2, size_t n);
-extern int strcmp(const char *s1, const char *s2);
-extern int strncmp(const char *s1, const char *s2, size_t n);
-extern unsigned long strlen(const char *s);
-extern long strtol(const char *nptr, char **endptr, int base);
-extern unsigned long strtoul(const char *nptr, char **endptr, int base);
-extern double strtod(const char *nptr, char **endptr);
-extern char *getenv(const char *name);
-extern int fprintf(void *stream, const char *fmt, ...);
-extern int snprintf(char *str, size_t size, const char *fmt, ...);
-extern int dprintf(int fd, const char *fmt, ...);
-extern int fflush(void *stream);
-extern int clock_gettime(int clk_id, void *tp);
-extern int usleep(uint32_t usec);
-extern int *__errno(void);
-extern const char *strerror(int errnum);
-extern void *stderr;
-
-/* Bionic LP64 (arm64) struct sigaction layout: sa_flags is at offset 0. */
-struct sigaction_b {
-    int sa_flags;
-    int _pad;
-    void (*sa_handler)(int);
-    uint64_t sa_mask;
-    void (*sa_restorer)(void);
-};
-extern int sigaction(int signum, const struct sigaction_b *act, struct sigaction_b *oldact);
-
-/* POSIX / Linux constants (arm64) */
-#define RTLD_NOW          0x0002
-#define O_RDONLY          0
-#define O_WRONLY          1
-#define O_CREAT           0x0040
-#define O_TRUNC           0x0200
-#define SEEK_SET          0
-#define SEEK_END          2
-#define EINTR             4
-#define EIO               5
-#define EPIPE             32
-#define SIGPIPE           13
-#define SIG_IGN_B         ((void (*)(int))1)
-#define PROT_READ         1
-#define PROT_WRITE        2
-#define MAP_SHARED        1
-#define MAP_FAILED        ((void *)-1)
-#define CLOCK_MONOTONIC   1
 
 #define DEFAULT_VPU_LIB   "/vendor/lib64/libgc2_vdi_vpu.so"
 #define VPU_CORE_IDX      0
 #define VPU_IRQ_TIMEOUT   5000 /* ms */
 #define MAX_FB_SLOTS      62
 #define MAX_DISP_BUFS     24
-#define ENC_SRC_SLOTS     4
 #define ENC_BS_MIN_SIZE   (4 * 1024 * 1024)
 #define DEC_BS_INIT_SIZE  (4 * 1024 * 1024)
 
-struct timespec_b {
-    long tv_sec;
-    long tv_nsec;
-};
-
 static int g_verbose = 0;
 
-static double now_sec(void) {
-    struct timespec_b ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
-}
-
 static void dma_sync(int fd, uint64_t flags) {
-    if (fd < 0) return;
-    uint64_t sync_flags = flags;
-    (void)ioctl(fd, DMA_BUF_IOCTL_SYNC, &sync_flags);
+    if (fd >= 0) {
+        (void)dmabuf_sync_ioctl(fd, flags);
+    }
 }
 
-static int write_all(int fd, const uint8_t *buf, size_t len) {
-    size_t done = 0;
-    while (done < len) {
-        long n = write(fd, buf + done, len - done);
-        if (n < 0) {
-            if (*__errno() == EINTR) continue;
-            return -1;
+static size_t find_start_code(const uint8_t *data, size_t len, size_t pos, size_t *sc_len) {
+    for (size_t i = pos; i + 3 <= len; i++) {
+        if (data[i] == 0 && data[i + 1] == 0) {
+            if (data[i + 2] == 1) {
+                *sc_len = 3;
+                return i;
+            }
+            if (i + 4 <= len && data[i + 2] == 0 && data[i + 3] == 1) {
+                *sc_len = 4;
+                return i;
+            }
         }
-        if (n == 0) {
-            *__errno() = EIO;
-            return -1;
-        }
-        done += (size_t)n;
     }
-    return 0;
-}
-
-/* Read exact count bytes; returns 1 on full read, 0 on clean EOF at byte 0, -1 on short/error */
-static int read_exact(int fd, uint8_t *buf, size_t len) {
-    size_t done = 0;
-    while (done < len) {
-        long n = read(fd, buf + done, len - done);
-        if (n < 0) {
-            if (*__errno() == EINTR) continue;
-            return -1;
-        }
-        if (n == 0) {
-            return (done == 0) ? 0 : -1;
-        }
-        done += (size_t)n;
-    }
-    return 1;
+    return len;
 }
 
 static uint8_t *read_entire_fd(int fd, size_t *out_len) {
@@ -329,15 +226,15 @@ static int write_ivf_header(int fd, const char fourcc[4], uint16_t w, uint16_t h
     put_le32(hdr + 20, 1);
     put_le32(hdr + 24, frame_count);
     put_le32(hdr + 28, 0);
-    return write_all(fd, hdr, sizeof(hdr));
+    return bionic_write_exact(fd, hdr, sizeof(hdr));
 }
 
 static int write_ivf_frame(int fd, const uint8_t *data, uint32_t size, uint64_t pts) {
     uint8_t fhdr[12];
     put_le32(fhdr + 0, size);
     put_le64(fhdr + 4, pts);
-    if (write_all(fd, fhdr, sizeof(fhdr)) < 0) return -1;
-    if (size > 0 && write_all(fd, data, size) < 0) return -1;
+    if (bionic_write_exact(fd, fhdr, sizeof(fhdr)) < 0) return -1;
+    if (size > 0 && bionic_write_exact(fd, data, size) < 0) return -1;
     return 0;
 }
 
@@ -544,14 +441,8 @@ static size_t extract_annexb_param_sets(const uint8_t *buf, size_t len, int is_h
         if (!is_ps) break;
 
         /* Advance to next start code */
-        size_t next = len;
-        for (size_t i = hdr + 1; i + 3 <= len; i++) {
-            if (buf[i] == 0 && buf[i + 1] == 0 &&
-                (buf[i + 2] == 1 || (i + 4 <= len && buf[i + 2] == 0 && buf[i + 3] == 1))) {
-                next = i;
-                break;
-            }
-        }
+        size_t next_sc_len = 0;
+        size_t next = find_start_code(buf, len, hdr + 1, &next_sc_len);
         prefix_end = next;
         pos = next;
     }
@@ -580,12 +471,63 @@ static int enc_write_frame(int out_fd, const uint8_t *bs_ptr, uint32_t bs_len,
             }
         } else if (pic_type == 0 && *cached_ps != NULL && *cached_ps_len > 0) {
             /* Subsequent IDR/I-frame missing inline parameter sets: prepend cached SPS/PPS */
-            if (write_all(out_fd, *cached_ps, *cached_ps_len) < 0) return -1;
+            if (bionic_write_exact(out_fd, *cached_ps, *cached_ps_len) < 0) return -1;
             *bytes_out += *cached_ps_len;
         }
     }
-    if (write_all(out_fd, bs_ptr, bs_len) < 0) return -1;
+    if (bionic_write_exact(out_fd, bs_ptr, bs_len) < 0) return -1;
     *bytes_out += bs_len;
+    return 0;
+}
+
+/* Process one VPU_EncGetOutputInfo result (main loop or drain).
+ * Returns: 0 = ok, 1 = clean downstream EPIPE on proto_fd, -1 = fatal error. */
+static int enc_handle_output_info(
+    const uint8_t *out_info, const vpu_buffer_t *vb_bs,
+    int out_fd, int proto_fd, const enc_opts_t *opt,
+    int is_drain, uint64_t frame_idx,
+    uint8_t **cached_ps, size_t *cached_ps_len,
+    uint64_t *frames_out, uint64_t *bytes_out,
+    int32_t *out_enc_src_idx
+) {
+    uint32_t bs_len = rd_u32(out_info, EOI_BITSTREAM_SIZE);
+    int32_t pic_type = rd_i32(out_info, EOI_PIC_TYPE);
+    int32_t enc_src_idx = rd_i32(out_info, EOI_ENC_SRC_IDX);
+    int32_t err_reason = rd_i32(out_info, EOI_ERROR_REASON);
+    if (out_enc_src_idx) *out_enc_src_idx = enc_src_idx;
+
+    if (err_reason != 0) {
+        fprintf(stderr, "headless-vpu-worker: %sencode errorReason=0x%x on frame %llu\n",
+                is_drain ? "drain " : "", (unsigned)err_reason, (unsigned long long)frame_idx);
+        return -1;
+    }
+    if (bs_len > 0) {
+        if (bs_len > vb_bs->size) {
+            fprintf(stderr, "headless-vpu-worker: %sbs_len %u exceeds buf %llu\n",
+                    is_drain ? "drain " : "", bs_len, (unsigned long long)vb_bs->size);
+            return -1;
+        }
+        dma_sync(vb_bs->fd, DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ);
+        const uint8_t *bs_ptr = (const uint8_t *)(uintptr_t)vb_bs->virt_addr;
+        int wr_err = enc_write_frame(out_fd, bs_ptr, bs_len, pic_type,
+                                     opt->std, opt->ivf_wrap, *frames_out,
+                                     cached_ps, cached_ps_len, bytes_out);
+        int wr_errno = (wr_err < 0) ? *__errno() : 0;
+        dma_sync(vb_bs->fd, DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ);
+        if (wr_err < 0) {
+            if (wr_errno == EPIPE && out_fd == proto_fd) {
+                fprintf(stderr, "headless-vpu-worker: downstream pipe closed%s after %llu frames\n",
+                        is_drain ? " during drain" : "", (unsigned long long)*frames_out);
+                return 1;
+            }
+            fprintf(stderr, "headless-vpu-worker: %soutput write failed after %llu frames (errno=%d: %s)\n",
+                    is_drain ? "drain " : "", (unsigned long long)*frames_out, wr_errno, strerror(wr_errno));
+            return -1;
+        }
+        (*frames_out)++;
+    } else if (!is_drain && g_verbose) {
+        fprintf(stderr, "headless-vpu-worker: enc delayed frame (src_idx=%d)\n", enc_src_idx);
+    }
     return 0;
 }
 
@@ -879,14 +821,14 @@ static int cmd_encode(int proto_fd, const enc_opts_t *opt) {
         }
     }
 
-    double t0 = now_sec();
+    double t0 = bionic_now_sec();
     uint64_t frames_in = 0;
     uint64_t frames_out = 0;
     uint64_t bytes_out = 0;
 
     for (;;) {
         if (opt->max_frames > 0 && (int64_t)frames_in >= opt->max_frames) break;
-        int r = read_exact(in_fd, in_frame, raw_frame_bytes);
+        int r = bionic_read_exact(in_fd, in_frame, raw_frame_bytes);
         if (r == 0) break; /* clean EOF */
         if (r < 0) {
             fprintf(stderr, "headless-vpu-worker: short/error read on NV12 frame %llu\n",
@@ -950,44 +892,13 @@ static int cmd_encode(int proto_fd, const enc_opts_t *opt) {
             fprintf(stderr, "headless-vpu-worker: VPU_EncGetOutputInfo failed: %d\n", ret);
             goto cleanup;
         }
-
-        uint32_t bs_len = rd_u32(out_info, EOI_BITSTREAM_SIZE);
-        int32_t pic_type = rd_i32(out_info, EOI_PIC_TYPE);
-        int32_t enc_src_idx = rd_i32(out_info, EOI_ENC_SRC_IDX);
-        int32_t err_reason = rd_i32(out_info, EOI_ERROR_REASON);
-        if (err_reason != 0) {
-            fprintf(stderr, "headless-vpu-worker: encode errorReason=0x%x on frame %llu\n",
-                    (unsigned)err_reason, (unsigned long long)(frames_in - 1));
+        int oh = enc_handle_output_info(out_info, &vb_bs, out_fd, proto_fd, opt, 0,
+                                        frames_in - 1, &cached_ps, &cached_ps_len,
+                                        &frames_out, &bytes_out, NULL);
+        if (oh < 0) goto cleanup;
+        if (oh > 0) {
+            rc = 0;
             goto cleanup;
-        }
-        if (bs_len > 0) {
-            if (bs_len > vb_bs.size) {
-                fprintf(stderr, "headless-vpu-worker: bs_len %u exceeds buf %llu\n",
-                        bs_len, (unsigned long long)vb_bs.size);
-                goto cleanup;
-            }
-            dma_sync(vb_bs.fd, DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ);
-            const uint8_t *bs_ptr = (const uint8_t *)(uintptr_t)vb_bs.virt_addr;
-            int wr_err = enc_write_frame(out_fd, bs_ptr, bs_len, pic_type,
-                                         opt->std, opt->ivf_wrap, frames_out,
-                                         &cached_ps, &cached_ps_len, &bytes_out);
-            int wr_errno = (wr_err < 0) ? *__errno() : 0;
-            dma_sync(vb_bs.fd, DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ);
-            if (wr_err < 0) {
-                if (wr_errno == EPIPE && out_fd == proto_fd) {
-                    /* Intentional downstream pipe closure (e.g. Frigate/ffmpeg exited) */
-                    fprintf(stderr, "headless-vpu-worker: downstream pipe closed after %llu frames\n",
-                            (unsigned long long)frames_out);
-                    rc = 0;
-                    goto drain_close;
-                }
-                fprintf(stderr, "headless-vpu-worker: output write failed after %llu frames (errno=%d: %s)\n",
-                        (unsigned long long)frames_out, wr_errno, strerror(wr_errno));
-                goto cleanup;
-            }
-            frames_out++;
-        } else if (g_verbose) {
-            fprintf(stderr, "headless-vpu-worker: enc delayed frame (src_idx=%d)\n", enc_src_idx);
         }
     }
 
@@ -1023,34 +934,14 @@ static int cmd_encode(int proto_fd, const enc_opts_t *opt) {
             fprintf(stderr, "headless-vpu-worker: drain VPU_EncGetOutputInfo failed: %d\n", ret);
             goto cleanup;
         }
-        int32_t enc_src_idx = rd_i32(out_info, EOI_ENC_SRC_IDX);
-        int32_t pic_type = rd_i32(out_info, EOI_PIC_TYPE);
-        uint32_t bs_len = rd_u32(out_info, EOI_BITSTREAM_SIZE);
-        if (bs_len > vb_bs.size) {
-            fprintf(stderr, "headless-vpu-worker: drain bs_len %u exceeds buf %llu\n",
-                    bs_len, (unsigned long long)vb_bs.size);
+        int32_t enc_src_idx = 0;
+        int oh = enc_handle_output_info(out_info, &vb_bs, out_fd, proto_fd, opt, 1,
+                                        frames_out, &cached_ps, &cached_ps_len,
+                                        &frames_out, &bytes_out, &enc_src_idx);
+        if (oh < 0) goto cleanup;
+        if (oh > 0) {
+            rc = 0;
             goto cleanup;
-        }
-        if (bs_len > 0) {
-            dma_sync(vb_bs.fd, DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ);
-            const uint8_t *bs_ptr = (const uint8_t *)(uintptr_t)vb_bs.virt_addr;
-            int wr_err = enc_write_frame(out_fd, bs_ptr, bs_len, pic_type,
-                                         opt->std, opt->ivf_wrap, frames_out,
-                                         &cached_ps, &cached_ps_len, &bytes_out);
-            int wr_errno = (wr_err < 0) ? *__errno() : 0;
-            dma_sync(vb_bs.fd, DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ);
-            if (wr_err < 0) {
-                if (wr_errno == EPIPE && out_fd == proto_fd) {
-                    fprintf(stderr, "headless-vpu-worker: downstream pipe closed during drain after %llu frames\n",
-                            (unsigned long long)frames_out);
-                    rc = 0;
-                    goto drain_close;
-                }
-                fprintf(stderr, "headless-vpu-worker: drain output write failed after %llu frames (errno=%d: %s)\n",
-                        (unsigned long long)frames_out, wr_errno, strerror(wr_errno));
-                goto cleanup;
-            }
-            frames_out++;
         }
         if (enc_src_idx == -2) break;
     }
@@ -1060,7 +951,7 @@ static int cmd_encode(int proto_fd, const enc_opts_t *opt) {
         if (lseek(out_fd, 24, SEEK_SET) == 24) {
             uint8_t fc[4];
             put_le32(fc, (uint32_t)frames_out);
-            if (write_all(out_fd, fc, 4) < 0) {
+            if (bionic_write_exact(out_fd, fc, 4) < 0) {
                 int wr_errno = *__errno();
                 fprintf(stderr, "headless-vpu-worker: failed to patch IVF frame count (errno=%d: %s)\n",
                         wr_errno, strerror(wr_errno));
@@ -1079,7 +970,7 @@ static int cmd_encode(int proto_fd, const enc_opts_t *opt) {
         }
     }
 
-    double elapsed = now_sec() - t0;
+    double elapsed = bionic_now_sec() - t0;
     double avg_fps = (elapsed > 0.0) ? ((double)frames_out / elapsed) : 0.0;
     fprintf(stderr,
             "WAVE6 VPU encoded %llu frames (%dx%d %s) -> %llu bytes in %.3fs (%.1f fps)\n",
@@ -1087,7 +978,6 @@ static int cmd_encode(int proto_fd, const enc_opts_t *opt) {
             (unsigned long long)bytes_out, elapsed, avg_fps);
     rc = 0;
 
-drain_close:
 cleanup:
     if (handle) {
         for (int tries = 0; tries < 20; tries++) {
@@ -1145,22 +1035,6 @@ static int au_list_push(au_list_t *list, size_t off, size_t sz) {
     list->items[list->count].size = sz;
     list->count++;
     return 0;
-}
-
-static size_t find_start_code(const uint8_t *data, size_t len, size_t pos, size_t *sc_len) {
-    for (size_t i = pos; i + 3 <= len; i++) {
-        if (data[i] == 0 && data[i + 1] == 0) {
-            if (data[i + 2] == 1) {
-                *sc_len = 3;
-                return i;
-            }
-            if (i + 4 <= len && data[i + 2] == 0 && data[i + 3] == 1) {
-                *sc_len = 4;
-                return i;
-            }
-        }
-    }
-    return len;
 }
 
 static int parse_annexb_aus(const uint8_t *data, size_t len, int is_hevc, au_list_t *out) {
@@ -1525,7 +1399,7 @@ static int dec_emit_nv12_frame(dec_ctx_t *ctx, int slot, const vpu_rect_t *rc) {
         /* Write Y rows */
         for (int32_t y = 0; y < h; y++) {
             const uint8_t *row = base + (size_t)(top + y) * (size_t)stride + (size_t)left;
-            if (write_all(ctx->out_fd, row, (size_t)w) < 0) {
+            if (bionic_write_exact(ctx->out_fd, row, (size_t)w) < 0) {
                 dma_sync(vb->fd, DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ);
                 return -1;
             }
@@ -1534,7 +1408,7 @@ static int dec_emit_nv12_frame(dec_ctx_t *ctx, int slot, const vpu_rect_t *rc) {
         const uint8_t *uv_base = base + (size_t)uv_off;
         for (int32_t y = 0; y < uv_h; y++) {
             const uint8_t *row = uv_base + (size_t)(uv_top + (uint64_t)y) * (size_t)stride + (size_t)uv_left;
-            if (write_all(ctx->out_fd, row, (size_t)w) < 0) {
+            if (bionic_write_exact(ctx->out_fd, row, (size_t)w) < 0) {
                 dma_sync(vb->fd, DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ);
                 return -1;
             }
@@ -1628,6 +1502,25 @@ static int dec_wait_pic_done(dec_ctx_t *ctx) {
     }
     fprintf(stderr, "headless-vpu-worker: too many dec interrupts without PIC_DONE\n");
     return -1;
+}
+
+static int dec_upload_au(const vpu_api_t *api, void *handle, const vpu_buffer_t *vb_bs,
+                         const uint8_t *data, size_t sz, const char *label) {
+    dma_sync(vb_bs->fd, DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE);
+    memcpy((void *)(uintptr_t)vb_bs->virt_addr, data, sz);
+    dma_sync(vb_bs->fd, DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE);
+
+    int32_t ret = api->VPU_DecSetRdPtr(handle, vb_bs->phys_addr, 1);
+    if (ret != VPU_RETCODE_SUCCESS) {
+        fprintf(stderr, "headless-vpu-worker: VPU_DecSetRdPtr(%s) failed: %d\n", label, ret);
+        return -1;
+    }
+    ret = api->VPU_DecUpdateBitstreamBuffer(handle, (uint64_t)sz);
+    if (ret != VPU_RETCODE_SUCCESS) {
+        fprintf(stderr, "headless-vpu-worker: VPU_DecUpdateBitstreamBuffer(%s) failed: %d\n", label, ret);
+        return -1;
+    }
+    return 0;
 }
 
 static int cmd_decode(int proto_fd, const dec_opts_t *opt) {
@@ -1750,22 +1643,10 @@ static int cmd_decode(int proto_fd, const dec_opts_t *opt) {
     }
     ctx.inst_idx = vpu_handle_inst_idx(ctx.handle);
 
-    double t0 = now_sec();
+    double t0 = bionic_now_sec();
 
     /* Feed AU 0 for sequence header initialization */
-    size_t au0_sz = aus.items[0].size;
-    dma_sync(vb_bs.fd, DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE);
-    memcpy((void *)(uintptr_t)vb_bs.virt_addr, in_data + aus.items[0].offset, au0_sz);
-    dma_sync(vb_bs.fd, DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE);
-
-    ret = api.VPU_DecSetRdPtr(ctx.handle, vb_bs.phys_addr, 1);
-    if (ret != VPU_RETCODE_SUCCESS) {
-        fprintf(stderr, "headless-vpu-worker: VPU_DecSetRdPtr(init) failed: %d\n", ret);
-        goto cleanup;
-    }
-    ret = api.VPU_DecUpdateBitstreamBuffer(ctx.handle, (uint64_t)au0_sz);
-    if (ret != VPU_RETCODE_SUCCESS) {
-        fprintf(stderr, "headless-vpu-worker: VPU_DecUpdateBitstreamBuffer(init) failed: %d\n", ret);
+    if (dec_upload_au(&api, ctx.handle, &vb_bs, in_data + aus.items[0].offset, aus.items[0].size, "init") < 0) {
         goto cleanup;
     }
     ret = api.VPU_DecIssueSeqInit(ctx.handle);
@@ -1927,19 +1808,7 @@ static int cmd_decode(int proto_fd, const dec_opts_t *opt) {
         if (ctx.max_frames > 0 && (int64_t)ctx.decoded_frames >= ctx.max_frames) break;
 
         if (i > 0) {
-            size_t sz = aus.items[i].size;
-            dma_sync(vb_bs.fd, DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE);
-            memcpy((void *)(uintptr_t)vb_bs.virt_addr, in_data + aus.items[i].offset, sz);
-            dma_sync(vb_bs.fd, DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE);
-
-            ret = api.VPU_DecSetRdPtr(ctx.handle, vb_bs.phys_addr, 1);
-            if (ret != VPU_RETCODE_SUCCESS) {
-                fprintf(stderr, "headless-vpu-worker: VPU_DecSetRdPtr(%zu) failed: %d\n", i, ret);
-                goto cleanup;
-            }
-            ret = api.VPU_DecUpdateBitstreamBuffer(ctx.handle, (uint64_t)sz);
-            if (ret != VPU_RETCODE_SUCCESS) {
-                fprintf(stderr, "headless-vpu-worker: VPU_DecUpdateBitstreamBuffer(%zu) failed: %d\n", i, ret);
+            if (dec_upload_au(&api, ctx.handle, &vb_bs, in_data + aus.items[i].offset, aus.items[i].size, "au") < 0) {
                 goto cleanup;
             }
         }
@@ -1959,7 +1828,11 @@ static int cmd_decode(int proto_fd, const dec_opts_t *opt) {
 
     /* Signal EOS and drain remaining reordered frames */
     if (ctx.max_frames <= 0 || (int64_t)ctx.decoded_frames < ctx.max_frames) {
-        (void)api.VPU_DecUpdateBitstreamBuffer(ctx.handle, 0);
+        ret = api.VPU_DecUpdateBitstreamBuffer(ctx.handle, 0);
+        if (ret != VPU_RETCODE_SUCCESS) {
+            fprintf(stderr, "headless-vpu-worker: VPU_DecUpdateBitstreamBuffer(EOS) failed: %d\n", ret);
+            goto cleanup;
+        }
         int32_t drain_limit = (min_fb > 0 ? min_fb : 4) + 4;
         if (drain_limit > 32) drain_limit = 32;
         for (int32_t d = 0; d < drain_limit; d++) {
@@ -1970,12 +1843,22 @@ static int cmd_decode(int proto_fd, const dec_opts_t *opt) {
             wr_i32(dec_param, DP_EOS_FLAG, 0);
             ret = api.VPU_DecStartOneFrame(ctx.handle, dec_param);
             if (ret != VPU_RETCODE_SUCCESS) break;
-            if (dec_wait_pic_done(&ctx) < 0) break;
+            if (dec_wait_pic_done(&ctx) < 0) goto cleanup;
             if (ctx.last_disp_cnt == 0 && ctx.last_output_flag == 0) break;
         }
     }
 
-    double elapsed = now_sec() - t0;
+    if (close_out) {
+        close_out = 0;
+        if (close(out_fd) < 0) {
+            int cl_errno = *__errno();
+            fprintf(stderr, "headless-vpu-worker: failed to finalize output file (errno=%d: %s)\n",
+                    cl_errno, strerror(cl_errno));
+            goto cleanup;
+        }
+    }
+
+    double elapsed = bionic_now_sec() - t0;
     double avg_fps = (elapsed > 0.0) ? ((double)ctx.decoded_frames / elapsed) : 0.0;
 
     if (opt->emit_json) {
@@ -2095,16 +1978,12 @@ static void usage(void) {
 
 int main(int argc, char **argv) {
     /* Ignore SIGPIPE so downstream pipe closure surfaces as EPIPE and runs VPU_EncClose() cleanly. */
-    struct sigaction_b sa_pipe;
-    memset(&sa_pipe, 0, sizeof(sa_pipe));
-    sa_pipe.sa_handler = SIG_IGN_B;
-    (void)sigaction(SIGPIPE, &sa_pipe, NULL);
+    (void)bionic_ignore_sigpipe();
 
     /* Reserve fd 1 exclusively for structured JSON / binary stream output;
      * redirect any vendor library stdout messages to stderr. */
-    int proto_fd = dup(1);
+    int proto_fd = bionic_open_proto_fd("headless-vpu-worker");
     if (proto_fd < 0) return 1;
-    (void)dup2(2, 1);
 
     if (argc < 2) {
         usage();
@@ -2231,22 +2110,4 @@ int main(int argc, char **argv) {
     return 2;
 }
 
-/* Freestanding Bionic ARM64 entry point */
-static struct {
-    void *preinit;
-    void *init;
-    void *fini;
-    void *reserved;
-} __bionic_structors __attribute__((used)) = { 0, 0, 0, 0 };
-
-__asm__(
-    ".global _start\n"
-    "_start:\n"
-    "  mov x0, sp\n"
-    "  mov x1, #0\n"
-    "  adrp x2, main\n"
-    "  add x2, x2, :lo12:main\n"
-    "  adrp x3, __bionic_structors\n"
-    "  add x3, x3, :lo12:__bionic_structors\n"
-    "  b __libc_init\n"
-);
+BIONIC_DEFINE_CRT_START();

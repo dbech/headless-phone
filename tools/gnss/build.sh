@@ -9,18 +9,12 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+TOOLS_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 OUT_DIR="${1:-${SCRIPT_DIR}/out}"
 
-if [[ -n "${CC:-}" ]]; then
-  COMPILER="${CC}"
-elif [[ "$(uname -m)" == "aarch64" ]]; then
-  COMPILER="gcc"
-elif command -v aarch64-linux-gnu-gcc >/dev/null 2>&1; then
-  COMPILER="aarch64-linux-gnu-gcc"
-else
-  echo "ERROR: no arm64 C compiler found (install gcc on aarch64 or gcc-aarch64-linux-gnu)" >&2
-  exit 1
-fi
+# shellcheck source=../_bionic_common.sh
+source "${TOOLS_DIR}/_bionic_common.sh"
+bionic_detect_compiler
 
 TMP_DIR="$(mktemp -d /tmp/headless-gnss-build-XXXXXX)"
 trap 'rm -rf "${TMP_DIR}"' EXIT
@@ -47,35 +41,23 @@ int headless_gnss_slsi_noop_marker(void) {
 }
 EOF
 
-COMMON_FLAGS=(
-  -O2
-  -Wall
-  -Wextra
-  -shared
-  -fPIC
-  -ffreestanding
-  -nostdlib
-  -fno-builtin
-  -fno-stack-protector
-  -mno-outline-atomics
-)
-
-"${COMPILER}" "${COMMON_FLAGS[@]}" \
+"${COMPILER}" "${COMMON_FLAGS[@]}" -shared -fPIC \
   -Wl,-soname,libcom.android.tethering.connectivity_native.so \
   "${TMP_DIR}/shim_connectivity_native.c" \
   -o "${OUT_DIR}/shim/libcom.android.tethering.connectivity_native.so"
 
-"${COMPILER}" "${COMMON_FLAGS[@]}" \
+"${COMPILER}" "${COMMON_FLAGS[@]}" -shared -fPIC \
   -Wl,-soname,libheadless_gnss_stubs.so \
   "${SCRIPT_DIR}/shim_gnss.c" \
+  "${TOOLS_DIR}/sensors/shim_nobinder.c" \
   -o "${OUT_DIR}/shim/libheadless_gnss_stubs.so"
 
-"${COMPILER}" "${COMMON_FLAGS[@]}" \
+"${COMPILER}" "${COMMON_FLAGS[@]}" -shared -fPIC \
   -Wl,-soname,libcustomgnss.so \
   "${TMP_DIR}/shim_empty.c" \
   -o "${OUT_DIR}/shim/libcustomgnss.so"
 
-"${COMPILER}" "${COMMON_FLAGS[@]}" \
+"${COMPILER}" "${COMMON_FLAGS[@]}" -shared -fPIC \
   -Wl,-soname,libsitril-gps.so \
   "${TMP_DIR}/shim_empty.c" \
   -o "${OUT_DIR}/shim/libsitril-gps.so"

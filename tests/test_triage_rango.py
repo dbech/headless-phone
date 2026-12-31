@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 TOOLS_DIR = REPO_ROOT / "tools"
@@ -242,6 +243,57 @@ class TestTriageRangoSupport(unittest.TestCase):
                     text=True,
                 )
                 self.assertEqual(res.returncode, 0, res.stderr)
+
+    def test_inspect_adb_device_ignores_proc_bootconfig_errors_bug219(self) -> None:
+        """BUG219: missing /proc/bootconfig error output must not pollute info['bootconfig'] or VENDOR_BOOTCONFIG."""
+        for bc_rc, bc_stdout, bc_stderr in (
+            (1, "", "cat: /proc/bootconfig: No such file or directory\n"),
+            (0, "cat: /proc/bootconfig: No such file or directory\n", ""),
+        ):
+            with self.subTest(bc_rc=bc_rc, bc_stdout=bc_stdout):
+                def _fake_run(cmd: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+                    if "getprop" in cmd:
+                        return subprocess.CompletedProcess(
+                            cmd,
+                            0,
+                            "[ro.product.device]: [flame]\n[ro.board.platform]: [msmnile]\n",
+                            "",
+                        )
+                    sh_arg = cmd[-1]
+                    if "proc/cmdline" in sh_arg:
+                        return subprocess.CompletedProcess(cmd, 0, "console=ttyMSM0,115200n8\n", "")
+                    if "proc/bootconfig" in sh_arg:
+                        return subprocess.CompletedProcess(cmd, bc_rc, bc_stdout, bc_stderr)
+                    return subprocess.CompletedProcess(cmd, 0, "", "")
+
+                with tempfile.TemporaryDirectory() as td:
+                    with mock.patch.object(triage_mod, "run", side_effect=_fake_run):
+                        info = triage_mod.inspect_adb_device("adb", "TESTSER", pathlib.Path(td), capture_profile=True)
+                self.assertIsNotNone(info)
+                assert info is not None
+                self.assertEqual(info["cmdline"], "console=ttyMSM0,115200n8")
+                self.assertEqual(info["bootconfig"], "")
+                draft = triage_mod.generate_device_env_draft(adb_info=info)
+                self.assertNotIn("No such file or directory", draft)
+
+    def test_list_fastboot_devices_filters_no_permissions_and_non_fastboot_bug264(self) -> None:
+        """BUG264: list_fastboot_devices filters 'no permissions', '????????????', and non-fastboot entries."""
+        fake_out = "\n".join(
+            [
+                "????????????\tno permissions (missing udev rules?)",
+                "SERIAL01\tfastboot usb:1-2",
+                "SERIAL02\tbootloader",
+                "SERIAL03\tfastboot",
+                "BADLINE\tno permissions",
+            ]
+        )
+        with mock.patch.object(
+            triage_mod,
+            "run",
+            return_value=subprocess.CompletedProcess(["fastboot", "devices", "-l"], 0, fake_out, ""),
+        ):
+            devs = triage_mod.list_fastboot_devices("fastboot")
+        self.assertEqual([d[0] for d in devs], ["SERIAL01", "SERIAL03"])
 
 
 if __name__ == "__main__":

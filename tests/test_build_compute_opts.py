@@ -127,6 +127,144 @@ class TestBuildComputeOptimizations(unittest.TestCase):
                 self.assertEqual(res.returncode, 0, res.stderr)
                 self.assertEqual(res.stdout.strip().splitlines(), ["dtbs"])
 
+    def test_warm_mainline_rebuild_cleans_sound_and_removed_patch_edits(self) -> None:
+        """BUG016: warm mainline rebuilds clean untracked sound/* files and reset edits even when all patches are removed."""
+        git_env = {
+            **os.environ,
+            "GIT_AUTHOR_NAME": "Test",
+            "GIT_AUTHOR_EMAIL": "test@headless-phone.local",
+            "GIT_COMMITTER_NAME": "Test",
+            "GIT_COMMITTER_EMAIL": "test@headless-phone.local",
+        }
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            upstream = root / "upstream_kernel"
+            upstream.mkdir()
+            subprocess.run(["git", "init", "-b", "main", str(upstream)], check=True, capture_output=True, env=git_env)
+            (upstream / "sound" / "soc" / "codecs").mkdir(parents=True)
+            (upstream / "sound" / "soc" / "codecs" / "Makefile").write_text("obj-y += base.o\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(upstream), "add", "."], check=True, capture_output=True, env=git_env)
+            subprocess.run(["git", "-C", str(upstream), "commit", "-m", "init"], check=True, capture_output=True, env=git_env)
+
+            shadow = root / "repo"
+            (shadow / "kernel").mkdir(parents=True)
+            for fn in ("build.sh", "VERSIONS.env", "merge_fragment.py", "headless.fragment", "mainline-trim.fragment"):
+                (shadow / "kernel" / fn).write_text((REPO_ROOT / "kernel" / fn).read_text(encoding="utf-8"), encoding="utf-8")
+            dev = shadow / "devices" / "testxun"
+            (dev / "patches").mkdir(parents=True)
+            (dev / "device.env").write_text(
+                'DEVICE_CODENAME="testxun"\n'
+                'DEVICE_NAME="Test Xun"\n'
+                'DEVICE_ARCH="arm64"\n'
+                'KERNEL_BACKEND="mainline"\n'
+                f'DEVICE_KERNEL_REPO="{upstream}"\n'
+                'DEVICE_KERNEL_BRANCH="main"\n'
+                'DEVICE_KERNEL_COMMIT=""\n'
+                'KERNEL_IMAGE="Image"\n'
+                'HAS_DTBO="0"\n',
+                encoding="utf-8",
+            )
+            patch_path = dev / "patches" / "0001-add-fs1815.patch"
+            patch_path.write_text(
+                "diff --git a/sound/soc/codecs/Makefile b/sound/soc/codecs/Makefile\n"
+                "--- a/sound/soc/codecs/Makefile\n"
+                "+++ b/sound/soc/codecs/Makefile\n"
+                "@@ -1 +1,2 @@\n"
+                " obj-y += base.o\n"
+                "+obj-m += fs1815.o\n"
+                "diff --git a/sound/soc/codecs/fs1815.c b/sound/soc/codecs/fs1815.c\n"
+                "new file mode 100644\n"
+                "--- /dev/null\n"
+                "+++ b/sound/soc/codecs/fs1815.c\n"
+                "@@ -0,0 +1 @@\n"
+                "+int fs1815_init(void) { return 0; }\n",
+                encoding="utf-8",
+            )
+
+            # Stub `make` that stops cleanly right after patch application so we test the real build_mainline flow.
+            stub_bin = root / "bin"
+            stub_bin.mkdir()
+            stub_make = stub_bin / "make"
+            stub_make.write_text("#!/bin/sh\necho STUB_MAKE_REACHED\nexit 99\n", encoding="utf-8")
+            os.chmod(stub_make, 0o755)
+
+            workdir = root / "work"
+            out_dir = root / "out"
+            run_env = {
+                **os.environ,
+                "PATH": f"{stub_bin}:{os.environ.get('PATH', '')}",
+                "BUILD_WORKDIR": str(workdir),
+                "OUT_DIR": str(out_dir),
+                "CROSS_COMPILE": "aarch64-linux-gnu-",
+                "USE_CCACHE": "0",
+            }
+            cached_src = workdir / "kernel_mainline_testxun"
+
+            # Run 1: clones and creates untracked sound/soc/codecs/fs1815.c.
+            r1 = subprocess.run(["bash", str(shadow / "kernel" / "build.sh"), "testxun"], env=run_env, capture_output=True, text=True)
+            self.assertEqual(r1.returncode, 99, r1.stdout + r1.stderr)
+            self.assertIn("STUB_MAKE_REACHED", r1.stdout)
+            self.assertTrue((cached_src / "sound/soc/codecs/fs1815.c").is_file())
+
+            # Run 2 (warm rebuild): MUST clean sound/soc/codecs/fs1815.c before re-applying 0001-add-fs1815.patch!
+            r2 = subprocess.run(["bash", str(shadow / "kernel" / "build.sh"), "testxun"], env=run_env, capture_output=True, text=True)
+            self.assertEqual(r2.returncode, 99, r2.stdout + r2.stderr)
+            self.assertIn("STUB_MAKE_REACHED", r2.stdout)
+            self.assertNotIn("does not apply cleanly", r2.stderr)
+
+            # Run 3 (all patches removed in custom mode): MUST still reset tracked edits and untracked sound/ files!
+            patch_path.unlink()
+            r3 = subprocess.run(["bash", str(shadow / "kernel" / "build.sh"), "testxun"], env=run_env, capture_output=True, text=True)
+            self.assertEqual(r3.returncode, 99, r3.stdout + r3.stderr)
+            self.assertFalse((cached_src / "sound/soc/codecs/fs1815.c").exists())
+            self.assertEqual((cached_src / "sound/soc/codecs/Makefile").read_text(encoding="utf-8"), "obj-y += base.o\n")
+
+    def test_verify_kernel_vermagic_checks_configured_image_and_zstd(self) -> None:
+        """BUG021 & F0049: verify_kernel_vermagic checks the configured KERNEL_IMAGE (including .lz4 and .zst)."""
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            stub_bin = root / "bin"
+            stub_bin.mkdir()
+            vm = "6.18.66-rango SMP preempt mod_unload aarch64"
+            modinfo = stub_bin / "modinfo"
+            modinfo.write_text(f"#!/bin/sh\necho '{vm}'\n", encoding="utf-8")
+            os.chmod(modinfo, 0o755)
+
+            kout = root / "kout"
+            kout.mkdir()
+            (kout / "a.ko").write_bytes(b"\x7fELF")
+            # Image matches vermagic, while Image.lz4 has a stale vermagic -> checking Image.lz4 MUST fail!
+            (kout / "Image").write_bytes(vm.encode("ascii") + b"\x00" * 64)
+            bad_lz4 = subprocess.run(["lz4", "-c"], input=b"6.18.66-stale SMP\x00", capture_output=True, check=True).stdout
+            (kout / "Image.lz4").write_bytes(bad_lz4)
+
+            env = {**os.environ, "PATH": f"{stub_bin}:{os.environ.get('PATH', '')}"}
+            r_bad = subprocess.run(
+                ["bash", "-euo", "pipefail", "-c", f"source '{KERNEL_BUILD}'; verify_kernel_vermagic '{kout}' '{kout}/Image.lz4'"],
+                env=env, capture_output=True, text=True,
+            )
+            self.assertNotEqual(r_bad.returncode, 0)
+            self.assertIn("does not match module vermagic", r_bad.stderr)
+
+            # Good Image.lz4 + good Image.zst both pass even when uncompressed Image has stale contents.
+            (kout / "Image").write_bytes(b"stale-uncompressed-image")
+            good_lz4 = subprocess.run(["lz4", "-c"], input=vm.encode("ascii") + b"\x00" * 64, capture_output=True, check=True).stdout
+            (kout / "Image.lz4").write_bytes(good_lz4)
+            r_lz4 = subprocess.run(
+                ["bash", "-euo", "pipefail", "-c", f"source '{KERNEL_BUILD}'; verify_kernel_vermagic '{kout}' '{kout}/Image.lz4' && echo \"$VERIFIED_VERMAGIC|$VERIFIED_KO_COUNT\""],
+                env=env, capture_output=True, text=True,
+            )
+            self.assertEqual(r_lz4.returncode, 0, r_lz4.stderr)
+            self.assertEqual(r_lz4.stdout.strip(), f"{vm}|1")
+
+            good_zst = subprocess.run(["zstd", "-q", "-c"], input=vm.encode("ascii") + b"\x00" * 64, capture_output=True, check=True).stdout
+            (kout / "Image.zst").write_bytes(good_zst)
+            r_zst = subprocess.run(
+                ["bash", "-euo", "pipefail", "-c", f"source '{KERNEL_BUILD}'; verify_kernel_vermagic '{kout}' '{kout}/Image.zst'"],
+                env=env, capture_output=True, text=True,
+            )
+            self.assertEqual(r_zst.returncode, 0, r_zst.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

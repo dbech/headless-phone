@@ -4,8 +4,6 @@
 from __future__ import annotations
 
 import errno
-import importlib.machinery
-import importlib.util
 import io
 import os
 import pathlib
@@ -17,20 +15,13 @@ from contextlib import redirect_stderr
 from unittest import mock
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from tests._helpers import load_script_module
+
 CLOUD_INIT_SHIM_PATH = REPO_ROOT / "rootfs" / "overlay" / "usr" / "local" / "sbin" / "cloud-init-lite"
-ROOTFS_BUILD_PATH = REPO_ROOT / "rootfs" / "build.sh"
-
-
-def _load_module(name: str, path: pathlib.Path) -> types.ModuleType:
-    loader = importlib.machinery.SourceFileLoader(name, str(path))
-    spec = importlib.util.spec_from_file_location(name, path, loader=loader)
-    assert spec and spec.loader
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
-
-
-hci = _load_module("headless_cloud_init", CLOUD_INIT_SHIM_PATH)
+hci = load_script_module(CLOUD_INIT_SHIM_PATH, "headless_cloud_init")
 
 
 def _make_fake_cloudinit_net(sys_class_net: pathlib.Path) -> types.ModuleType:
@@ -468,8 +459,6 @@ class TestCloudInitFirstBootPackaging(unittest.TestCase):
 
         arch_build_txt = (REPO_ROOT / "rootfs" / "arch" / "build.sh").read_text(encoding="utf-8")
         self.assertIn("/usr/bin/cloud-init-lite", arch_build_txt)
-        arch_mig_txt = (REPO_ROOT / "packages" / "migrate" / "headless_pacman_migrate.py").read_text(encoding="utf-8")
-        self.assertIn('"/usr/local/bin/cloud-init", "/usr/bin/cloud-init-lite"', arch_mig_txt)
 
         nocloud_cfg = REPO_ROOT / "rootfs" / "overlay" / "etc" / "cloud" / "cloud.cfg.d" / "90-headless-nocloud.cfg"
         self.assertNotIn(b"\r", nocloud_cfg.read_bytes())

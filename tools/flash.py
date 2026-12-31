@@ -26,15 +26,19 @@ import struct
 import subprocess
 import sys
 import tempfile
-import zlib
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
-from avb_footer import verify_hash_footer
-from mkconfig import DEFAULT_DISTRO, DISTROS, LEGACY_FACTORY_USER, USERNAME_RE, build_seed, load_yaml_config, write_seed_dir
+_OVERLAY_LIB_DIR = str(Path(__file__).resolve().parent.parent / "rootfs" / "overlay" / "usr" / "local" / "lib")
+if _OVERLAY_LIB_DIR not in sys.path:
+    sys.path.insert(0, _OVERLAY_LIB_DIR)
+
+import headless_bootimg as _bootimg  # noqa: E402
+from mkconfig import DEFAULT_DISTRO, DISTROS, LEGACY_FACTORY_USER, USERNAME_RE, build_seed, load_yaml_config, write_seed_dir  # noqa: E402
 from triage import (
     _parse_int_size,
     classify_fastboot_layout,
+    find_platform_tool,
     list_fastboot_devices,
     parse_boot_image_stream,
     parse_fastboot_getvar,
@@ -44,38 +48,15 @@ from verify_device_profiles import parse_env_file
 
 SEED_EXT4_DIR = "/var/lib/cloud/seed/nocloud"
 ALLOWED_BOOT_PARTITIONS = ("boot", "init_boot", "vendor_boot", "vendor_kernel_boot", "dtbo")
-DEVICE_REQUIRED_BOOT_PARTITIONS: dict[str, tuple[str, ...]] = {
-    "rango": ("boot", "init_boot", "vendor_boot", "vendor_kernel_boot", "dtbo"),
-}
 SPARSE_HEADER_MAGIC = 0xED26FF3A
-MAX_INITRAMFS_DECOMPRESSED = 64 * 1024 * 1024
-LZ4_LEGACY_MAGIC = 0x184C2102
-LZ4_LEGACY_BLOCK_MAX = 8 * 1024 * 1024
-LZ4_LEGACY_COMPRESS_BOUND = LZ4_LEGACY_BLOCK_MAX + (LZ4_LEGACY_BLOCK_MAX // 255) + 16
+MAX_INITRAMFS_DECOMPRESSED = _bootimg.MAX_INITRAMFS_DECOMPRESSED
 REPO_RECOVERY_INIT_PATH = Path(__file__).resolve().parent.parent / "initramfs" / "init"
 
 
 def find_fastboot() -> str:
-    exe = "fastboot.exe" if platform.system() == "Windows" else "fastboot"
-    hit = shutil.which(exe) or shutil.which("fastboot")
+    hit = find_platform_tool("fastboot")
     if hit:
         return hit
-    candidates: list[Path] = []
-    if platform.system() == "Windows":
-        local = os.environ.get("LOCALAPPDATA")
-        if local:
-            candidates.append(Path(local) / "Android" / "Sdk" / "platform-tools" / exe)
-        candidates.append(Path("C:/platform-tools") / exe)
-    else:
-        candidates.extend(
-            [
-                Path.home() / "Android" / "Sdk" / "platform-tools" / exe,
-                Path("/usr/lib/android-sdk/platform-tools") / exe,
-            ]
-        )
-    for p in candidates:
-        if p.is_file():
-            return str(p)
     raise SystemExit("ERROR: fastboot not found on PATH or Android SDK platform-tools")
 
 
@@ -97,13 +78,19 @@ def run_fb(fastboot: str, serial: str | None, args: list[str], dry_run: bool) ->
 
 
 def to_wsl_path(p: Path) -> str:
-    res = subprocess.run(["wsl", "wslpath", "-a", p.resolve().as_posix()], capture_output=True, text=True, check=True)
+    res = subprocess.run(
+        ["wsl", "wslpath", "-a", p.resolve().as_posix()],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=True,
+    )
     return res.stdout.strip()
 
 
 def run_debugfs(is_win: bool, args: list[str]) -> subprocess.CompletedProcess[str]:
     cmd = (["wsl", "debugfs"] if is_win else ["debugfs"]) + args
-    return subprocess.run(cmd, capture_output=True, text=True, check=False)
+    return subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", check=False)
 
 
 EXT4_SUPER_MAGIC = 0xEF53
@@ -417,6 +404,23 @@ def validate_userdata_image(
                 "decompress it to a raw .ext4 or Android sparse .simg before flashing"
             )
 
+        def _finalize_ext4_metadata(
+            fmt: str,
+            payload_size: int,
+            reader: Callable[[int, int], bytes | None],
+            sb_bytes: bytes,
+        ) -> dict[str, Any]:
+            _validate_ext4_superblock_geometry(sb_bytes, payload_size, path)
+            dev_raw = _read_ext4_small_file_from_reader(reader, payload_size, "/etc/headless-phone/device")
+            device_marker = dev_raw.decode("utf-8", errors="replace").strip().lower() if dev_raw is not None else None
+            return {
+                "format": fmt,
+                "payload_size": payload_size,
+                "device_marker": device_marker or None,
+                "factory_user": _resolve_ext4_factory_user_from_reader(reader, payload_size, path),
+                "distro": _resolve_ext4_distro_from_reader(reader, payload_size, path),
+            }
+
         if len(head) >= 28 and struct.unpack_from("<I", head, 0)[0] == SPARSE_HEADER_MAGIC:
             if require_raw_ext4:
                 raise SystemExit(
@@ -532,18 +536,7 @@ def validate_userdata_image(
                 raise SystemExit(
                     f"ERROR: sparse userdata image {path} is too small to contain an ext4 superblock"
                 )
-            _validate_ext4_superblock_geometry(sb_bytes, logical_size, path)
-            dev_raw = _read_ext4_small_file_from_reader(read_sparse_at, logical_size, "/etc/headless-phone/device")
-            device_marker = dev_raw.decode("utf-8", errors="replace").strip().lower() if dev_raw is not None else None
-            factory_user = _resolve_ext4_factory_user_from_reader(read_sparse_at, logical_size, path)
-            distro = _resolve_ext4_distro_from_reader(read_sparse_at, logical_size, path)
-            return {
-                "format": "sparse",
-                "payload_size": logical_size,
-                "device_marker": device_marker or None,
-                "factory_user": factory_user,
-                "distro": distro,
-            }
+            return _finalize_ext4_metadata("sparse", logical_size, read_sparse_at, sb_bytes)
 
         if path.suffix.lower() == ".simg":
             raise SystemExit(f"ERROR: {path} has a .simg extension but does not start with Android sparse magic")
@@ -551,9 +544,6 @@ def validate_userdata_image(
             raise SystemExit(
                 f"ERROR: userdata image {path} ({raw_size} bytes) is too small to be a valid ext4 filesystem"
             )
-        fp.seek(1024)
-        sb_bytes = fp.read(1024)
-        _validate_ext4_superblock_geometry(sb_bytes, raw_size, path)
 
         def read_raw_at(off: int, length: int) -> bytes | None:
             if off < 0 or off + length > raw_size:
@@ -562,17 +552,12 @@ def validate_userdata_image(
             data = fp.read(length)
             return data if len(data) == length else None
 
-        dev_raw = _read_ext4_small_file_from_reader(read_raw_at, raw_size, "/etc/headless-phone/device")
-        device_marker = dev_raw.decode("utf-8", errors="replace").strip().lower() if dev_raw is not None else None
-        factory_user = _resolve_ext4_factory_user_from_reader(read_raw_at, raw_size, path)
-        distro = _resolve_ext4_distro_from_reader(read_raw_at, raw_size, path)
-        return {
-            "format": "ext4",
-            "payload_size": raw_size,
-            "device_marker": device_marker or None,
-            "factory_user": factory_user,
-            "distro": distro,
-        }
+        sb_bytes = read_raw_at(1024, 1024)
+        if not sb_bytes:
+            raise SystemExit(
+                f"ERROR: userdata image {path} ({raw_size} bytes) is too small to be a valid ext4 filesystem"
+            )
+        return _finalize_ext4_metadata("ext4", raw_size, read_raw_at, sb_bytes)
 
 
 def image_payload_size(path: Path) -> int:
@@ -608,128 +593,31 @@ def _verify_avb_bounded_image(
     require_dtb: bool = False,
 ) -> dict[str, int | str]:
     """Verify AVB v1.0 hash footer AND ensure all declared Android image sections lie within original_image_size."""
-    avb_info = verify_hash_footer(
-        image_path=image_path,
+    return _bootimg.verify_avb_bounded_image(
+        image_path,
         expected_partition=expected_partition,
         expected_partition_size=expected_partition_size,
+        require_dtb=require_dtb,
     )
-    orig_sz = int(avb_info["original_image_size"])
-    with image_path.open("rb") as fp:
-        bounded = parse_boot_image_stream(fp, name=image_path.name, max_size=orig_sz)
-    if expected_partition in ("vendor_boot", "vendor_kernel_boot") and require_dtb:
-        if int(bounded.get("dtb_size") or 0) <= 0 or not bounded.get("dtb_valid"):
-            raise ValueError(
-                f"{image_path.name}: {expected_partition} has missing or invalid base FDT DTB within original_image_size"
-            )
-    elif expected_partition == "boot" and bounded.get("header_version") == 2:
-        if int(bounded.get("dtb_size") or 0) <= 0 or not bounded.get("dtb_valid"):
-            raise ValueError(
-                f"{image_path.name}: boot Header v2 image has missing or invalid base FDT DTB within original_image_size"
-            )
-    elif expected_partition == "dtbo":
-        if int(bounded.get("entry_count") or 0) <= 0 or not bounded.get("all_entries_valid_fdt"):
-            raise ValueError(f"{image_path.name}: dtbo has 0 entries or invalid FDT overlay payload within original_image_size")
-    return avb_info
 
 
 def _validate_boot_plan_binaries(
     plan: list[tuple[str, Path]],
     expected_hdr_ver: int | None,
     keep_stock_partitions: set[str] | None = None,
+    *,
+    require_boot_shim: bool = False,
 ) -> dict[str, dict[str, Any]]:
     """Validate actual binary headers and cross-partition completeness of a boot image set."""
-    by_part = dict(plan)
-    if "boot" not in by_part:
-        raise SystemExit("ERROR: boot set must include a 'boot' partition image")
-
-    parsed: dict[str, dict[str, Any]] = {}
-    for part, fpath in plan:
-        info = _parse_image_file(fpath)
-        parsed[part] = info
-        if part == "boot":
-            if info.get("format") != "boot":
-                raise SystemExit(f"ERROR: {fpath} is not an ANDROID! boot image")
-            if info.get("kernel_size", 0) <= 0:
-                raise SystemExit(f"ERROR: {fpath} has kernel_size=0")
-        elif part == "init_boot":
-            if info.get("format") != "boot":
-                raise SystemExit(f"ERROR: {fpath} is not an ANDROID! init_boot image")
-            if info.get("header_version", 0) != 4:
-                raise SystemExit(
-                    f"ERROR: {fpath} has header_version={info.get('header_version')} (init_boot requires header_version=4)"
-                )
-            if info.get("kernel_size", 0) != 0 or info.get("ramdisk_size", 0) <= 0:
-                raise SystemExit(f"ERROR: {fpath} must be ramdisk-only (kernel_size=0, ramdisk_size>0)")
-        elif part in ("vendor_boot", "vendor_kernel_boot"):
-            if info.get("format") != "vendor_boot":
-                raise SystemExit(f"ERROR: {fpath} is not a VNDRBOOT image")
-        elif part == "dtbo":
-            if info.get("format") != "dtbo":
-                raise SystemExit(f"ERROR: {fpath} is not a valid DTBO image")
-            if int(info.get("entry_count") or 0) <= 0:
-                raise SystemExit(f"ERROR: {fpath} contains 0 DTBO overlay entries")
-            if not info.get("all_entries_valid_fdt"):
-                raise SystemExit(f"ERROR: {fpath} contains an invalid FDT overlay entry (expected 0xd00dfeed)")
-
-    boot_hdr = parsed["boot"]["header_version"]
-    if expected_hdr_ver is not None and boot_hdr != expected_hdr_ver:
-        raise SystemExit(
-            f"ERROR: boot-manifest.json declares boot_header_version={expected_hdr_ver}, "
-            f"but {by_part['boot']} is actually header_version={boot_hdr}"
+    try:
+        return _bootimg.validate_boot_image_set(
+            plan,
+            expected_hdr_ver=expected_hdr_ver,
+            keeps_stock_vendor_boot="vendor_boot" in (keep_stock_partitions or set()),
+            require_boot_shim=require_boot_shim,
         )
-
-    if "init_boot" in parsed and boot_hdr != 4:
-        raise SystemExit(
-            f"ERROR: init_boot requires boot header_version=4 (boot.img is header_version={boot_hdr})"
-        )
-    if "vendor_kernel_boot" in parsed and boot_hdr != 4:
-        raise SystemExit(
-            f"ERROR: vendor_kernel_boot requires boot header_version=4 (boot.img is header_version={boot_hdr})"
-        )
-
-    for vpart in ("vendor_boot", "vendor_kernel_boot"):
-        if vpart in parsed and parsed[vpart]["header_version"] != boot_hdr:
-            raise SystemExit(
-                f"ERROR: {vpart} header_version={parsed[vpart]['header_version']} "
-                f"does not match boot header_version={boot_hdr}"
-            )
-
-    boot_rd_size = parsed["boot"].get("ramdisk_size", 0)
-    if boot_hdr < 3:
-        if boot_rd_size <= 0:
-            raise SystemExit(f"ERROR: Header v{boot_hdr} boot image {by_part['boot']} has ramdisk_size=0")
-        if boot_hdr == 2 and parsed["boot"].get("dtb_size", 0) <= 0:
-            raise SystemExit(f"ERROR: Header v2 boot image {by_part['boot']} has dtb_size=0")
-        forbidden = [p for p in ("init_boot", "vendor_boot", "vendor_kernel_boot") if p in parsed]
-        if forbidden:
-            raise SystemExit(f"ERROR: Header v{boot_hdr} boot set cannot include split partitions {forbidden}")
-    else:
-        keeps_stock_vendor_boot = "vendor_boot" in (keep_stock_partitions or set()) and "init_boot" in parsed
-        if "vendor_boot" not in parsed and "vendor_kernel_boot" not in parsed and not keeps_stock_vendor_boot:
-            raise SystemExit(
-                f"ERROR: Header v{boot_hdr} boot set is incomplete (missing vendor_boot or vendor_kernel_boot; "
-                "pass --keep-stock-partition vendor_boot only for a device that boots with the stock one)"
-            )
-        dtb_part = (
-            "vendor_kernel_boot"
-            if "vendor_kernel_boot" in parsed
-            else ("vendor_boot" if "vendor_boot" in parsed else None)
-        )
-        if dtb_part is not None:
-            if int(parsed[dtb_part].get("dtb_size") or 0) <= 0 or not parsed[dtb_part].get("dtb_valid"):
-                raise SystemExit(
-                    f"ERROR: {by_part[dtb_part]} is missing a valid base FDT DTB (dtb_size={parsed[dtb_part].get('dtb_size', 0)})"
-                )
-        if boot_rd_size == 0 and "init_boot" not in parsed:
-            raise SystemExit(
-                f"ERROR: kernel-only Header v{boot_hdr} boot.img (ramdisk_size=0) requires init_boot.img"
-            )
-        if boot_rd_size > 0 and "init_boot" in parsed:
-            raise SystemExit(
-                f"ERROR: boot.img already carries a ramdisk (ramdisk_size={boot_rd_size}) alongside init_boot.img"
-            )
-
-    return parsed
+    except (ValueError, struct.error, OSError) as exc:
+        raise SystemExit(f"ERROR: {exc}") from exc
 
 
 def _required_partitions_for_device(device: str) -> tuple[str, ...]:
@@ -737,26 +625,15 @@ def _required_partitions_for_device(device: str) -> tuple[str, ...]:
     dev = device.strip()
     if not dev:
         return ()
-    if dev in DEVICE_REQUIRED_BOOT_PARTITIONS:
-        return DEVICE_REQUIRED_BOOT_PARTITIONS[dev]
     env_path = Path(__file__).resolve().parent.parent / "devices" / dev / "device.env"
-    if env_path.is_file():
-        try:
-            vals = parse_env_file(env_path.read_text(encoding="utf-8"), source_label=str(env_path), strict=True)
-        except OSError:
-            return ()
-        except ValueError as exc:
-            raise SystemExit(f"ERROR: invalid device profile {env_path}: {exc}") from exc
-        if vals.get("HAS_VENDOR_KERNEL_BOOT") == "1":
-            req = ["boot"]
-            if vals.get("HAS_INIT_BOOT") == "1":
-                req.append("init_boot")
-            if vals.get("HAS_VENDOR_BOOT", "1") == "1":
-                req.append("vendor_boot")
-            req.append("vendor_kernel_boot")
-            if vals.get("HAS_DTBO", "1") == "1":
-                req.append("dtbo")
-            return tuple(req)
+    if not env_path.is_file():
+        return ()
+    try:
+        prof = _parse_profile_env(env_path)
+    except OSError:
+        return ()
+    if "vendor_kernel_boot" in prof["required_partitions"]:
+        return tuple(p for p in ALLOWED_BOOT_PARTITIONS if p in prof["allowed_partitions"])
     return ()
 
 
@@ -840,13 +717,19 @@ def resolve_boot_plan(
             seen_parts.add(part)
             plan.append((part, fpath))
 
-        parsed = _validate_boot_plan_binaries(plan, hdr_ver, keep_stock_partitions)
         shell_mode = manifest.get("shell_mode")
         device_raw = manifest.get("device")
         if device_raw is not None and not isinstance(device_raw, str):
             raise SystemExit(f"ERROR: invalid device in boot-manifest.json: {device_raw!r}")
         device_name = (device_raw or "").strip()
         effective_device = (expected_device or device_name or "").strip()
+        trusted_prof = _load_trusted_profile(effective_device) if effective_device else None
+        parsed = _validate_boot_plan_binaries(
+            plan,
+            hdr_ver,
+            keep_stock_partitions,
+            require_boot_shim=bool(trusted_prof and trusted_prof.get("boot_shim")),
+        )
         if enforce_device_requirements:
             _enforce_device_required_boot_partitions(plan, effective_device, keep_stock_partitions)
         fastboot_products: list[str] = []
@@ -891,7 +774,8 @@ def resolve_boot_plan(
         has_vboot = (boot_dir / "vendor_boot.img").is_file()
         has_vkboot = (boot_dir / "vendor_kernel_boot.img").is_file()
         has_dtbo = (boot_dir / "dtbo.img").is_file()
-        if not (has_vboot or has_vkboot):
+        keeps_stock_vboot = "vendor_boot" in (keep_stock_partitions or set()) and has_init
+        if not (has_vboot or has_vkboot or keeps_stock_vboot):
             raise SystemExit(f"ERROR: missing required vendor boot image: {boot_dir / 'vendor_boot.img'}")
         if has_init:
             plan.append(("init_boot", boot_dir / "init_boot.img"))
@@ -902,7 +786,13 @@ def resolve_boot_plan(
         if has_dtbo:
             plan.append(("dtbo", boot_dir / "dtbo.img"))
 
-    parsed = _validate_boot_plan_binaries(plan, expected_hdr_ver=hdr_ver)
+    trusted_prof = _load_trusted_profile(expected_device) if expected_device else None
+    parsed = _validate_boot_plan_binaries(
+        plan,
+        expected_hdr_ver=hdr_ver,
+        keep_stock_partitions=keep_stock_partitions,
+        require_boot_shim=bool(trusted_prof and trusted_prof.get("boot_shim")),
+    )
     if enforce_device_requirements and expected_device:
         _enforce_device_required_boot_partitions(plan, expected_device, keep_stock_partitions)
     return plan, {
@@ -914,423 +804,17 @@ def resolve_boot_plan(
     }
 
 
-def _parse_linux_cmdline(cmdline: str) -> tuple[list[tuple[str, str | None, str]], bool]:
-    """Parse a Linux kernel command line following lib/cmdline.c next_arg().
-
-    Returns (args, has_unclosed_quote) where each entry is (param, val, raw_token).
-    """
-    out: list[tuple[str, str | None, str]] = []
-    n = len(cmdline)
-    pos = 0
-    unclosed = False
-
-    while pos < n:
-        while pos < n and cmdline[pos] in " \t\n\r\v\f":
-            pos += 1
-        if pos >= n:
-            break
-
-        raw_start = pos
-        quoted = False
-        in_quote = False
-        if cmdline[pos] == '"':
-            pos += 1
-            quoted = True
-            in_quote = True
-
-        arg_start = pos
-        equals = -1
-        while pos < n:
-            ch = cmdline[pos]
-            if ch in " \t\n\r\v\f" and not in_quote:
-                break
-            if equals < 0 and ch == "=":
-                equals = pos - arg_start
-            if ch == '"':
-                in_quote = not in_quote
-            pos += 1
-
-        if in_quote:
-            unclosed = True
-
-        raw_token = cmdline[raw_start:pos]
-        arg = cmdline[arg_start:pos]
-        if equals < 0:
-            if quoted and arg.endswith('"'):
-                arg = arg[:-1]
-            out.append((arg, None, raw_token))
-        else:
-            param = arg[:equals]
-            val = arg[equals + 1 :]
-            if val.startswith('"'):
-                val = val[1:]
-                if val.endswith('"'):
-                    val = val[:-1]
-            elif quoted and val.endswith('"'):
-                val = val[:-1]
-            out.append((param, val, raw_token))
-
-    return out, unclosed
-
-
-def _parse_cpio_stream(cpio_bytes: bytes, start_pos: int, state: dict[str, Any]) -> int | None:
-    """Parse one complete SVR4 newc CPIO archive through TRAILER!!! with strict canonical path rules.
-
-    Rejects ambiguous paths (leading/trailing slashes, empty segments, `.` or `..` components such
-    as `init/.`) and duplicate `/init` entries so verification can never diverge from Linux
-    init/initramfs.c extraction semantics.
-    """
-    pos = start_pos
-    total = len(cpio_bytes)
-    while pos + 110 <= total:
-        magic = cpio_bytes[pos : pos + 6]
-        if magic not in (b"070701", b"070702"):
-            return None
-        try:
-            mode = int(cpio_bytes[pos + 14 : pos + 22], 16)
-            nlink = int(cpio_bytes[pos + 38 : pos + 46], 16)
-            filesize = int(cpio_bytes[pos + 54 : pos + 62], 16)
-            namesize = int(cpio_bytes[pos + 94 : pos + 102], 16)
-            c_check = int(cpio_bytes[pos + 102 : pos + 110], 16)
-        except ValueError:
-            return None
-        if namesize <= 0 or pos + 110 + namesize > total:
-            return None
-        if cpio_bytes[pos + 110 + namesize - 1] != 0:
-            return None
-        raw_name = cpio_bytes[pos + 110 : pos + 110 + namesize - 1]
-        if b"\x00" in raw_name:
-            return None
-        name = raw_name.decode("utf-8", errors="surrogateescape")
-        data_start = pos + ((110 + namesize + 3) & ~3)
-        data_end = data_start + filesize
-        if data_end > total:
-            return None
-        next_pos = data_start + ((filesize + 3) & ~3)
-        if next_pos > total:
-            if filesize != 0:
-                return None
-            next_pos = total
-
-        # Validate SVR4 CRC (`070702`) 32-bit unsigned byte-sum checksum on regular files
-        # matching Linux init/initramfs.c do_header()/do_copy().
-        if magic == b"070702" and (mode & 0o170000) == 0o100000:
-            if (sum(cpio_bytes[data_start:data_end]) & 0xFFFFFFFF) != c_check:
-                return None
-
-        if name == "TRAILER!!!":
-            if filesize != 0:
-                return None
-            return next_pos
-
-        if name == ".":
-            if (mode & 0o170000) != 0o040000:
-                return None
-            pos = next_pos
-            continue
-
-        # Allow at most one optional leading "./", then require strictly canonical segments
-        # (no leading/trailing "/", no "//", no "." or ".." components like "init/.").
-        clean = name[2:] if name.startswith("./") else name
-        if not clean or clean.startswith("/") or clean.endswith("/"):
-            return None
-        parts = clean.split("/")
-        if any(p in ("", ".", "..") for p in parts):
-            return None
-
-        # Reject any entry traversing a previously extracted archive symlink (including across
-        # concatenated members), since Linux init/initramfs.c follows parent symlinks and could
-        # redirect a differently named entry onto /init.
-        symlinks: set[str] = state["symlinks"]
-        for depth in range(1, len(parts)):
-            if "/".join(parts[:depth]) in symlinks:
-                return None
-
-        entry_path = "/".join(parts)
-        is_symlink = (mode & 0o170000) == 0o120000
-        if is_symlink:
-            symlinks.add(entry_path)
-
-        if parts[0] == "init":
-            if len(parts) > 1:
-                return None
-            state["init_count"] += 1
-            if state["init_count"] > 1:
-                return None
-            is_regular = (mode & 0o170000) == 0o100000
-            is_exec = (mode & 0o111) != 0
-            if is_regular and is_exec and nlink == 1:
-                state["init_bytes"] = cpio_bytes[data_start:data_end]
-                state["init_valid"] = True
-            else:
-                state["init_bytes"] = None
-                state["init_valid"] = False
-
-        pos = next_pos
-    return None
-
-
-def _consume_cpio_buffer(buf: bytes, state: dict[str, Any]) -> bool:
-    """Parse one or more concatenated SVR4 newc/crc CPIO archives from a decompressed member.
-
-    Matches Linux init/initramfs.c: decompressed streams begin in Start state (byte 0 must be
-    a valid CPIO header with no leading NULs), and any subsequent archive after TRAILER!!!
-    must start on a 4-byte boundary (do_reset checks `this_header & 3`).
-    """
-    pos = 0
-    total = len(buf)
-    if total < 6 or buf[:6] not in (b"070701", b"070702"):
-        return False
-    found_any = False
-    while pos < total:
-        if found_any:
-            while pos < total and buf[pos] == 0:
-                pos += 1
-            if pos >= total:
-                break
-            if (pos & 3) != 0:
-                return False
-        if buf[pos : pos + 6] not in (b"070701", b"070702"):
-            return False
-        nxt = _parse_cpio_stream(buf, pos, state)
-        if nxt is None or nxt <= pos:
-            return False
-        found_any = True
-        pos = nxt
-    return found_any
-
-
-def _lz4_decompress_block(src: bytes, max_output: int) -> bytes | None:
-    """Pure-Python LZ4_decompress_safe enforcing max_output DURING decompression
-    and Linux lib/lz4/lz4_decompress.c block-end constraints (LASTLITERALS=5, MFLIMIT=12)."""
-    out = bytearray()
-    i = 0
-    n = len(src)
-    if n == 0:
-        return None
-    has_match = False
-    while i < n:
-        token = src[i]
-        i += 1
-
-        lit_len = token >> 4
-        if lit_len == 15:
-            while True:
-                if i >= n:
-                    return None
-                b = src[i]
-                i += 1
-                lit_len += b
-                if len(out) + lit_len > max_output:
-                    return None
-                if b != 255:
-                    break
-        if i + lit_len > n or len(out) + lit_len > max_output:
-            return None
-        out.extend(src[i : i + lit_len])
-        i += lit_len
-
-        # Per LZ4 block format & Linux lib/lz4/lz4_decompress.c:
-        # - The last sequence contains only literals (low token nibble == 0).
-        # - Whenever a block contains any match, the final sequence must contain >= 5 literals (LASTLITERALS).
-        if i == n:
-            if (token & 0x0F) != 0:
-                return None
-            if has_match and lit_len < 5:
-                return None
-            return bytes(out)
-
-        # Before a match: Linux checks `ip + length > iend - (2 + 1 + LASTLITERALS)` and `cpy > oend - MFLIMIT`.
-        if (n - i) < 8 or len(out) > LZ4_LEGACY_BLOCK_MAX - 12:
-            return None
-
-        offset = src[i] | (src[i + 1] << 8)
-        i += 2
-        if offset == 0 or offset > len(out):
-            return None
-
-        match_len = (token & 0x0F) + 4
-        if (token & 0x0F) == 15:
-            while True:
-                if i >= n:
-                    return None
-                b = src[i]
-                i += 1
-                match_len += b
-                if len(out) + match_len > max_output:
-                    return None
-                if b != 255:
-                    break
-        # After reading match length, at least 1 final token + 5 LASTLITERALS must remain in src,
-        # and the match cannot extend into the last 5 bytes of the 8 MiB block buffer.
-        if (n - i) < 6 or len(out) + match_len > min(max_output, LZ4_LEGACY_BLOCK_MAX - 5):
-            return None
-
-        start = len(out) - offset
-        if offset >= match_len:
-            out.extend(out[start : start + match_len])
-        else:
-            pattern = bytes(out[start:])
-            reps, rem = divmod(match_len, offset)
-            out.extend(pattern * reps)
-            if rem:
-                out.extend(pattern[:rem])
-        has_match = True
-    # A valid LZ4 block cannot end immediately after a match sequence without a final literal sequence.
-    return None
-
-
-def _decompress_lz4_legacy_stream(
-    raw_rd: bytes,
-    start_pos: int,
-    max_output: int,
-) -> tuple[bytes, int] | None:
-    """Decompress a Linux legacy LZ4 (0x184c2102) initramfs member matching lib/decompress_unlz4.c.
-
-    Enforces max_output during block-by-block decoding and stops cleanly at EOF, <4 trailing bytes
-    (which the outer loop verifies are NUL padding), or a 4-byte zero sentinel (`0x00000000`).
-    """
-    total = len(raw_rd)
-    if start_pos + 4 > total or struct.unpack_from("<I", raw_rd, start_pos)[0] != LZ4_LEGACY_MAGIC:
-        return None
-    p = start_pos + 4
-    chunks: list[bytes] = []
-    out_len = 0
-    decoded_blocks = 0
-
-    while p < total:
-        if total - p < 4:
-            # Matches Linux lib/decompress_unlz4.c (!fill && size < 4 -> goto exit_3):
-            # outer loop accepts 1..3 trailing NUL padding bytes and rejects non-NUL garbage.
-            break
-        chunksize = struct.unpack_from("<I", raw_rd, p)[0]
-        if chunksize == LZ4_LEGACY_MAGIC:
-            p += 4
-            continue
-        p += 4
-        if chunksize == 0:
-            # Matches Linux lib/decompress_unlz4.c zero-padding sentinel.
-            break
-        if chunksize > LZ4_LEGACY_COMPRESS_BOUND or p + chunksize > total:
-            return None
-        rem_budget = max_output - out_len
-        if rem_budget <= 0:
-            return None
-        blk_cap = min(LZ4_LEGACY_BLOCK_MAX, rem_budget)
-        dec = _lz4_decompress_block(raw_rd[p : p + chunksize], blk_cap)
-        if dec is None:
-            return None
-        out_len += len(dec)
-        chunks.append(dec)
-        decoded_blocks += 1
-        p += chunksize
-
-    if decoded_blocks == 0:
-        return None
-    return b"".join(chunks), p
-
-
-def _decompress_gzip_member_bounded(
-    raw_rd: bytes,
-    start_pos: int,
-    max_output: int,
-) -> tuple[bytes, int] | None:
-    """Decompress one gzip member with strict streaming output cap enforcement."""
-    decomp = zlib.decompressobj(16 + zlib.MAX_WBITS)
-    chunks: list[bytes] = []
-    out_len = 0
-    cur = start_pos
-    total = len(raw_rd)
-
-    try:
-        while not decomp.eof:
-            if decomp.unconsumed_tail:
-                src = decomp.unconsumed_tail
-            else:
-                if cur >= total:
-                    return None
-                src = raw_rd[cur : cur + 65536]
-                cur += len(src)
-            budget = max_output - out_len
-            if budget < 0:
-                return None
-            piece = decomp.decompress(src, budget + 1)
-            out_len += len(piece)
-            if out_len > max_output:
-                return None
-            if piece:
-                chunks.append(piece)
-            if decomp.unconsumed_tail and not decomp.eof:
-                return None
-    except zlib.error:
-        return None
-
-    end_pos = cur - len(decomp.unused_data)
-    if end_pos <= start_pos:
-        return None
-    return b"".join(chunks), end_pos
+_parse_linux_cmdline = _bootimg.parse_linux_cmdline
+_lz4_decompress_block = _bootimg.lz4_decompress_block
+_decompress_lz4_legacy_stream = _bootimg.decompress_lz4_legacy_stream
+_decompress_gzip_member_bounded = _bootimg.decompress_gzip_member_bounded
 
 
 def _extract_initramfs_init(raw_rd: bytes) -> bytes | None:
-    """Validate an entire Linux initramfs buffer (raw CPIO, gzip, legacy LZ4 0x184c2102,
-    and concatenated/NUL-padded streams) with strict cumulative memory bounds, returning
-    the unique effective `/init` regular-file payload or None on any ambiguity or error."""
-    state: dict[str, Any] = {"init_bytes": None, "init_valid": False, "init_count": 0, "symlinks": set()}
-    pos = 0
-    total = len(raw_rd)
-    parsed_any = False
-    total_decompressed = 0
-
-    while pos < total:
-        while pos < total and raw_rd[pos] == 0:
-            pos += 1
-        if pos >= total:
-            break
-
-        if raw_rd[pos : pos + 6] in (b"070701", b"070702"):
-            # Matches Linux init/initramfs.c unpack_to_rootfs(): raw CPIO headers must be 4-byte aligned.
-            if (pos & 3) != 0:
-                return None
-            nxt = _parse_cpio_stream(raw_rd, pos, state)
-            if nxt is None or nxt <= pos:
-                return None
-            parsed_any = True
-            pos = nxt
-            continue
-
-        if raw_rd[pos : pos + 2] == b"\x1f\x8b":
-            rem_cap = MAX_INITRAMFS_DECOMPRESSED - total_decompressed
-            res = _decompress_gzip_member_bounded(raw_rd, pos, rem_cap)
-            if res is None:
-                return None
-            payload, end_pos = res
-            total_decompressed += len(payload)
-            if not _consume_cpio_buffer(payload, state):
-                return None
-            parsed_any = True
-            pos = end_pos
-            continue
-
-        if raw_rd[pos : pos + 4] == b"\x02\x21\x4c\x18":
-            rem_cap = MAX_INITRAMFS_DECOMPRESSED - total_decompressed
-            res = _decompress_lz4_legacy_stream(raw_rd, pos, rem_cap)
-            if res is None:
-                return None
-            payload, end_pos = res
-            total_decompressed += len(payload)
-            if not _consume_cpio_buffer(payload, state):
-                return None
-            parsed_any = True
-            pos = end_pos
-            continue
-
-        # Unknown compressor (including modern LZ4 frame 0x184d2204 not supported by Linux
-        # lib/decompress.c) or trailing garbage -> fail closed.
+    info = _bootimg.inspect_initramfs(raw_rd, max_decompressed=MAX_INITRAMFS_DECOMPRESSED)
+    if not info["init_valid"]:
         return None
-
-    if not parsed_any or state["init_count"] != 1 or not state["init_valid"]:
-        return None
-    return state["init_bytes"]
+    return info["init_bytes"]
 
 
 def _known_recovery_init_bytes() -> bytes | None:
@@ -1506,6 +990,13 @@ def preflight_fastboot_device(
                 planned_parts=actual_boot_parts,
                 keep_stock_partitions=keep_stock_partitions,
             )
+            if connected_profile.get("boot_shim"):
+                _validate_boot_plan_binaries(
+                    boot_targets,
+                    expected_hdr_ver=boot_hdr_ver,
+                    keep_stock_partitions=keep_stock_partitions,
+                    require_boot_shim=True,
+                )
 
     if ram_boot:
         return layout
@@ -1656,23 +1147,17 @@ def preflight_fastboot_device(
         if target_part == "userdata":
             ud_info = validate_userdata_image(fpath)
             need = int(ud_info["payload_size"])
-            ud_dev = ud_info.get("device_marker")
             target_codename = (
                 connected_profile["codename"]
                 if connected_profile is not None
                 else (expected_device.strip().lower() if expected_device else None)
             )
-            if target_codename:
-                if not ud_dev:
-                    raise SystemExit(
-                        f"ERROR: userdata rootfs image {fpath} is missing readable /etc/headless-phone/device "
-                        f"(expected {target_codename!r}); refusing to flash unverified rootfs image"
-                    )
-                if ud_dev != target_codename:
-                    raise SystemExit(
-                        f"ERROR: userdata rootfs image {fpath} targets device {ud_dev!r}, "
-                        f"but connected target device is {target_codename!r} (refusing mismatched rootfs)"
-                    )
+            _verify_userdata_device_marker(
+                fpath,
+                ud_info.get("device_marker"),
+                target_codename,
+                target_desc="connected target device",
+            )
         if need > limit:
             raise SystemExit(
                 f"ERROR: image {fpath} ({need} bytes) exceeds partition {target_part!r} size ({limit} bytes) on {serial}"
@@ -1712,34 +1197,64 @@ def preflight_fastboot_device(
         else "vendor_kernel_boot" in target_by_base
     )
     req_dtb_syms = list(connected_profile["required_dtb_symbols"]) if connected_profile is not None else []
-    dtb_holder: str | None = None
-    if has_vkb_all and "vendor_kernel_boot" in target_by_base:
-        dtb_holder = "vendor_kernel_boot"
-    elif not has_vkb_all and "vendor_boot" in target_by_base:
-        dtb_holder = "vendor_boot"
-    elif (
-        not has_vkb_all
-        and "vendor_boot" not in target_by_base
-        and "boot" in target_by_base
-        and connected_profile is not None
-        and connected_profile.get("boot_header_version") == 2
-    ):
-        dtb_holder = "boot"
-    if dtb_holder is not None and (req_dtb_syms or "dtbo" in target_by_base):
-        try:
-            verify_dtb_and_overlays(
-                target_by_base[dtb_holder],
-                target_by_base.get("dtbo"),
-                vendor_boot_max_size=avb_orig_sizes.get(dtb_holder),
-                dtbo_max_size=avb_orig_sizes.get("dtbo"),
-                required_dtb_symbols=req_dtb_syms,
-            )
-        except (ValueError, struct.error, OSError) as exc:
-            raise SystemExit(
-                f"ERROR: DTB/DTBO validation failed for {actual_product or expected_device} on {serial}: {exc}"
-            ) from exc
+    boot_hdr_ver = int(connected_profile.get("boot_header_version") or 0) if connected_profile is not None else 0
+    _validate_dtb_and_overlays_for_targets(
+        target_by_base,
+        has_vkb=has_vkb_all,
+        boot_header_version=boot_hdr_ver,
+        avb_orig_sizes=avb_orig_sizes,
+        required_dtb_symbols=req_dtb_syms,
+        context_label=f"{actual_product or expected_device} on {serial}",
+    )
 
     return layout
+
+
+def _verify_userdata_device_marker(
+    userdata_path: Path,
+    ud_dev: str | None,
+    expected_codename: str | None,
+    *,
+    target_desc: str,
+) -> None:
+    if not expected_codename:
+        return
+    if not ud_dev:
+        raise SystemExit(
+            f"ERROR: userdata rootfs image {userdata_path} is missing readable /etc/headless-phone/device "
+            f"(expected {expected_codename!r}); refusing to flash unverified rootfs image"
+        )
+    if ud_dev != expected_codename:
+        raise SystemExit(
+            f"ERROR: userdata rootfs image {userdata_path} targets device {ud_dev!r}, "
+            f"but {target_desc} is {expected_codename!r} (refusing mismatched rootfs)"
+        )
+
+
+def _validate_dtb_and_overlays_for_targets(
+    parts_map: dict[str, Path],
+    *,
+    has_vkb: bool,
+    boot_header_version: int,
+    avb_orig_sizes: dict[str, int],
+    required_dtb_symbols: list[str],
+    context_label: str,
+) -> None:
+    if has_vkb:
+        dtb_holder = "vendor_kernel_boot" if "vendor_kernel_boot" in parts_map else None
+    else:
+        dtb_holder = _bootimg.select_dtb_holder(parts_map, boot_header_version=boot_header_version)
+    if dtb_holder is not None and (required_dtb_symbols or "dtbo" in parts_map):
+        try:
+            verify_dtb_and_overlays(
+                parts_map[dtb_holder],
+                parts_map.get("dtbo"),
+                vendor_boot_max_size=avb_orig_sizes.get(dtb_holder),
+                dtbo_max_size=avb_orig_sizes.get("dtbo"),
+                required_dtb_symbols=required_dtb_symbols,
+            )
+        except (ValueError, struct.error, OSError) as exc:
+            raise SystemExit(f"ERROR: DTB/DTBO validation failed for {context_label}: {exc}") from exc
 
 
 def inject_seed_into_ext4(raw_ext4: Path, seed_dir: Path, files: dict[str, str]) -> Path:
@@ -1876,6 +1391,7 @@ def _parse_profile_env(env_path: Path) -> dict[str, Any]:
         "products": list(dict.fromkeys([codename, *products])),
         "avb_hash_footer": avb_hash_footer,
         "boot_header_version": boot_header_version,
+        "boot_shim": vals.get("BOOT_SHIM", "").strip(),
         "required_partitions": required_partitions,
         "allowed_partitions": allowed_partitions,
         "required_dtb_symbols": required_dtb_symbols,
@@ -2085,30 +1601,14 @@ def main(argv: list[str] | None = None) -> int:
 
     if not args.ram_boot:
         plan_by_part = dict(plan)
-        has_vkb_plan = "vendor_kernel_boot" in plan_by_part
-        req_dtb_syms_plan = list(active_profile["required_dtb_symbols"]) if active_profile is not None else []
-        dtb_holder = (
-            "vendor_kernel_boot"
-            if has_vkb_plan
-            else (
-                "vendor_boot"
-                if "vendor_boot" in plan_by_part
-                else ("boot" if int(boot_meta.get("header_version") or 0) == 2 else None)
-            )
+        _validate_dtb_and_overlays_for_targets(
+            plan_by_part,
+            has_vkb="vendor_kernel_boot" in plan_by_part,
+            boot_header_version=int(boot_meta.get("header_version") or 0),
+            avb_orig_sizes=main_avb_orig_sizes,
+            required_dtb_symbols=list(active_profile["required_dtb_symbols"]) if active_profile is not None else [],
+            context_label=expected_device or bundle_device or "bundle",
         )
-        if dtb_holder is not None and (req_dtb_syms_plan or "dtbo" in plan_by_part):
-            try:
-                verify_dtb_and_overlays(
-                    plan_by_part[dtb_holder],
-                    plan_by_part.get("dtbo"),
-                    vendor_boot_max_size=main_avb_orig_sizes.get(dtb_holder),
-                    dtbo_max_size=main_avb_orig_sizes.get("dtbo"),
-                    required_dtb_symbols=req_dtb_syms_plan,
-                )
-            except (ValueError, struct.error, OSError) as exc:
-                raise SystemExit(
-                    f"ERROR: DTB/DTBO validation failed for {expected_device or bundle_device or 'bundle'}: {exc}"
-                ) from exc
 
     if args.ram_boot:
         if args.userdata is not None or args.vbmeta is not None:
@@ -2138,9 +1638,6 @@ def main(argv: list[str] | None = None) -> int:
         vinfo = _parse_image_file(args.vbmeta)
         if vinfo.get("format") != "vbmeta":
             raise SystemExit(f"ERROR: {args.vbmeta} is not a valid AVB0 vbmeta image")
-
-    if args.userdata is not None and not args.userdata.is_file():
-        raise SystemExit(f"ERROR: missing userdata image: {args.userdata}")
 
     has_seed_opts = any(
         [
@@ -2173,23 +1670,17 @@ def main(argv: list[str] | None = None) -> int:
                 f"ERROR: --distro {args.distro} does not match userdata rootfs image {args.userdata}, "
                 f"which is {ud_meta['distro']!r} (/etc/headless-phone/distro)"
             )
-        ud_dev = ud_meta.get("device_marker")
         expected_codename = (
             active_profile["codename"]
             if active_profile is not None
             else (expected_device.strip().lower() if expected_device else None)
         )
-        if expected_codename:
-            if not ud_dev:
-                raise SystemExit(
-                    f"ERROR: userdata rootfs image {args.userdata} is missing readable /etc/headless-phone/device "
-                    f"(expected {expected_codename!r}); refusing to flash unverified rootfs image"
-                )
-            if ud_dev != expected_codename:
-                raise SystemExit(
-                    f"ERROR: userdata rootfs image {args.userdata} targets device {ud_dev!r}, "
-                    f"but flashing plan targets {expected_codename!r} (refusing mismatched rootfs)"
-                )
+        _verify_userdata_device_marker(
+            args.userdata,
+            ud_meta.get("device_marker"),
+            expected_codename,
+            target_desc="flashing plan target",
+        )
 
     fastboot = find_fastboot() if not args.dry_run else (shutil.which("fastboot") or "fastboot")
     pinned_serial = args.serial
@@ -2221,9 +1712,6 @@ def main(argv: list[str] | None = None) -> int:
         userdata_to_flash = args.userdata
 
         if has_seed_opts and args.userdata is not None:
-            if args.userdata.suffix == ".simg":
-                raise SystemExit("ERROR: pass the raw .ext4 rootfs image (not .simg) when injecting pre-boot config")
-
             cfg = load_yaml_config(args.config) if args.config else {}
             if args.hostname:
                 cfg["hostname"] = args.hostname

@@ -243,6 +243,7 @@ const ZERO_BLOCK = new Uint8Array(BLOCK_SIZE);
 export class SparseBlockStore {
   private readonly backing: BlockBackingStore;
   private blockMap: Int32Array;
+  private readonly freeSlots: number[] = [];
   private allocatedSlots = 0;
   private readonly tmpBlock = new Uint8Array(BLOCK_SIZE);
 
@@ -268,10 +269,6 @@ export class SparseBlockStore {
     return this.blockMap.length * BLOCK_SIZE;
   }
 
-  get allocatedBlockCount(): number {
-    return this.allocatedSlots;
-  }
-
   getBlockState(blockIdx: number): number {
     if (blockIdx < 0 || blockIdx >= this.blockMap.length) {
       throw new RangeError(`Block index out of range: ${blockIdx}`);
@@ -279,11 +276,20 @@ export class SparseBlockStore {
     return this.blockMap[blockIdx]!;
   }
 
+  private releaseBlockSlot(blockIdx: number): void {
+    const existing = this.blockMap[blockIdx]!;
+    if (existing >= 0) {
+      this.freeSlots.push(existing);
+    }
+  }
+
   setDontCare(blockIdx: number): void {
+    this.releaseBlockSlot(blockIdx);
     this.blockMap[blockIdx] = BLOCK_DONT_CARE;
   }
 
   setZeroFill(blockIdx: number): void {
+    this.releaseBlockSlot(blockIdx);
     this.blockMap[blockIdx] = BLOCK_ZERO_FILL;
   }
 
@@ -297,19 +303,24 @@ export class SparseBlockStore {
     const existing = this.blockMap[blockIdx]!;
     if (isAllZeroBlock(data)) {
       if (existing >= 0) {
-        // Keep physical slot zeroed if reused later, and mark explicitly as ZERO_FILL
-        this.backing.writeAt(existing * BLOCK_SIZE, ZERO_BLOCK);
+        this.freeSlots.push(existing);
       }
       this.blockMap[blockIdx] = BLOCK_ZERO_FILL;
       return;
     }
-    let slot = existing;
-    if (slot < 0) {
-      slot = this.allocatedSlots;
-      this.allocatedSlots += 1;
-      this.blockMap[blockIdx] = slot;
+    if (existing >= 0) {
+      this.backing.writeAt(existing * BLOCK_SIZE, data);
+      return;
     }
+    const reuseFree = this.freeSlots.length > 0;
+    const slot = reuseFree ? this.freeSlots[this.freeSlots.length - 1]! : this.allocatedSlots;
     this.backing.writeAt(slot * BLOCK_SIZE, data);
+    if (reuseFree) {
+      this.freeSlots.pop();
+    } else {
+      this.allocatedSlots += 1;
+    }
+    this.blockMap[blockIdx] = slot;
   }
 
   readFullBlock(blockIdx: number, dst: Uint8Array): void {
@@ -353,8 +364,6 @@ export class SparseBlockStore {
 
       if (slot < 0) {
         dst.fill(0, dstOff, dstOff + take);
-      } else if (inBlkOff === 0 && take === BLOCK_SIZE) {
-        this.backing.readAt(slot * BLOCK_SIZE, dst.subarray(dstOff, dstOff + BLOCK_SIZE));
       } else {
         this.backing.readAt(slot * BLOCK_SIZE + inBlkOff, dst.subarray(dstOff, dstOff + take));
       }
@@ -727,7 +736,6 @@ export class StreamingSparseDecoder {
   private smallPos = 0;
 
   private runningCrc = 0;
-  private trackCrc = false;
   private crcVerified = false;
 
   constructor(
@@ -782,9 +790,7 @@ export class StreamingSparseDecoder {
         this.blockAccumPos += take;
         off += take;
         if (this.blockAccumPos === BLOCK_SIZE) {
-          if (this.trackCrc) {
-            this.runningCrc = crc32Update(this.runningCrc, this.blockAccum);
-          }
+          this.runningCrc = crc32Update(this.runningCrc, this.blockAccum);
           this.store!.writeFullBlock(this.currentBlock, this.blockAccum);
           this.currentBlock += 1;
           this.rawBlocksRemaining -= 1;
@@ -880,9 +886,6 @@ export class StreamingSparseDecoder {
       );
     }
 
-    // Always track running CRC-32 so trailing CHUNK_TYPE_CRC32 chunks are genuinely verified
-    // even when file header image_checksum is 0.
-    this.trackCrc = true;
     this.store = this.createStore(this.totalBlocks);
 
     if (this.fileHdrSz > SPARSE_FILE_HDR_SIZE) {
@@ -944,9 +947,7 @@ export class StreamingSparseDecoder {
         throw new Error(`Sparse DONT_CARE chunk payload must be 0 bytes, got ${payloadBytes}`);
       }
       for (let i = 0; i < this.chunkBlocks; i += 1) {
-        if (this.trackCrc) {
-          this.runningCrc = crc32Update(this.runningCrc, ZERO_BLOCK);
-        }
+        this.runningCrc = crc32Update(this.runningCrc, ZERO_BLOCK);
         this.store!.setDontCare(this.currentBlock + i);
       }
       this.currentBlock += this.chunkBlocks;
@@ -966,9 +967,7 @@ export class StreamingSparseDecoder {
     const fillVal = new DataView(this.smallBuf.buffer).getUint32(0, true);
     if (fillVal === 0) {
       for (let i = 0; i < this.chunkBlocks; i += 1) {
-        if (this.trackCrc) {
-          this.runningCrc = crc32Update(this.runningCrc, ZERO_BLOCK);
-        }
+        this.runningCrc = crc32Update(this.runningCrc, ZERO_BLOCK);
         this.store!.setZeroFill(this.currentBlock + i);
       }
     } else {
@@ -976,9 +975,7 @@ export class StreamingSparseDecoder {
       const u32 = new Uint32Array(filled.buffer);
       u32.fill(fillVal);
       for (let i = 0; i < this.chunkBlocks; i += 1) {
-        if (this.trackCrc) {
-          this.runningCrc = crc32Update(this.runningCrc, filled);
-        }
+        this.runningCrc = crc32Update(this.runningCrc, filled);
         this.store!.writeFullBlock(this.currentBlock + i, filled);
       }
     }
@@ -997,48 +994,71 @@ export class StreamingSparseDecoder {
 }
 
 /**
- * Ingest a raw .ext4 image (e.g., local rootfs-<device>.ext4 build) into a SparseBlockStore.
- * All-zero blocks are marked BLOCK_ZERO_FILL (-2, NOT DONT_CARE) so previous userdata
+ * Streaming 4 KiB block writer for ingesting a raw `.ext4` image into a `SparseBlockStore`.
+ * All-zero blocks are marked `BLOCK_ZERO_FILL` (-2, NOT `DONT_CARE`) so previous userdata
  * contents on the phone are actively zeroed.
  */
+export class RawExt4BlockWriter {
+  readonly store: SparseBlockStore;
+  private readonly totalByteSize: number;
+  private readonly totalBlocks: number;
+  private readonly blockBuf = new Uint8Array(BLOCK_SIZE);
+  private blockPos = 0;
+  private blockIdx = 0;
+
+  constructor(
+    totalByteSize: number,
+    backing: BlockBackingStore,
+    maxLogicalBytes = DEFAULT_MAX_LOGICAL_BYTES
+  ) {
+    if (!Number.isInteger(totalByteSize) || totalByteSize <= 0 || totalByteSize % BLOCK_SIZE !== 0) {
+      throw new Error(
+        `Raw ext4 image size (${totalByteSize} bytes) must be a positive multiple of ${BLOCK_SIZE} bytes`
+      );
+    }
+    this.totalByteSize = totalByteSize;
+    this.totalBlocks = totalByteSize / BLOCK_SIZE;
+    this.store = new SparseBlockStore(this.totalBlocks, backing, maxLogicalBytes);
+  }
+
+  push(chunk: Uint8Array): void {
+    let off = 0;
+    while (off < chunk.byteLength) {
+      const take = Math.min(BLOCK_SIZE - this.blockPos, chunk.byteLength - off);
+      this.blockBuf.set(chunk.subarray(off, off + take), this.blockPos);
+      this.blockPos += take;
+      off += take;
+      if (this.blockPos === BLOCK_SIZE) {
+        if (this.blockIdx >= this.totalBlocks) {
+          throw new Error("Raw ext4 input exceeded declared byte length");
+        }
+        this.store.writeFullBlock(this.blockIdx, this.blockBuf);
+        this.blockIdx += 1;
+        this.blockPos = 0;
+      }
+    }
+  }
+
+  finish(): SparseBlockStore {
+    if (this.blockPos !== 0 || this.blockIdx !== this.totalBlocks) {
+      throw new Error(
+        `Truncated raw ext4 input: read ${this.blockIdx * BLOCK_SIZE + this.blockPos} of ${this.totalByteSize} bytes`
+      );
+    }
+    this.store.flush();
+    return this.store;
+  }
+}
+
 export function ingestRawExt4Chunks(
   totalByteSize: number,
   backing: BlockBackingStore,
   chunks: Iterable<Uint8Array>,
   maxLogicalBytes = DEFAULT_MAX_LOGICAL_BYTES
 ): SparseBlockStore {
-  if (!Number.isInteger(totalByteSize) || totalByteSize <= 0 || totalByteSize % BLOCK_SIZE !== 0) {
-    throw new Error(
-      `Raw ext4 image size (${totalByteSize} bytes) must be a positive multiple of ${BLOCK_SIZE} bytes`
-    );
-  }
-  const totalBlocks = totalByteSize / BLOCK_SIZE;
-  const store = new SparseBlockStore(totalBlocks, backing, maxLogicalBytes);
-  const blockBuf = new Uint8Array(BLOCK_SIZE);
-  let blockPos = 0;
-  let blockIdx = 0;
-
+  const writer = new RawExt4BlockWriter(totalByteSize, backing, maxLogicalBytes);
   for (const chunk of chunks) {
-    let off = 0;
-    while (off < chunk.byteLength) {
-      const take = Math.min(BLOCK_SIZE - blockPos, chunk.byteLength - off);
-      blockBuf.set(chunk.subarray(off, off + take), blockPos);
-      blockPos += take;
-      off += take;
-      if (blockPos === BLOCK_SIZE) {
-        if (blockIdx >= totalBlocks) {
-          throw new Error("Raw ext4 input exceeded declared byte length");
-        }
-        store.writeFullBlock(blockIdx, blockBuf);
-        blockIdx += 1;
-        blockPos = 0;
-      }
-    }
+    writer.push(chunk);
   }
-
-  if (blockPos !== 0 || blockIdx !== totalBlocks) {
-    throw new Error(`Truncated raw ext4 input: read ${blockIdx * BLOCK_SIZE + blockPos} of ${totalByteSize} bytes`);
-  }
-  store.flush();
-  return store;
+  return writer.finish();
 }

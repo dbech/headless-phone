@@ -8,7 +8,6 @@ from __future__ import annotations
 import functools
 import hashlib
 import http.server
-import importlib.util
 import json
 import os
 import pathlib
@@ -18,21 +17,17 @@ import tempfile
 import threading
 import unittest
 
+REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
 from packages.btop import recipe_digest
 from tests import test_apt_repo, test_pacman_repo
-
-REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
+from tests._helpers import load_script_module
 
 
 def _load_module(name: str, rel_path: str):
-    path = REPO_ROOT / rel_path
-    spec = importlib.util.spec_from_file_location(name, path)
-    if spec is None or spec.loader is None:
-        raise RuntimeError(f"failed to load {path}")
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules[name] = mod
-    spec.loader.exec_module(mod)
-    return mod
+    return load_script_module(rel_path, name)
 
 
 class _CountingHTTPHandler(http.server.SimpleHTTPRequestHandler):
@@ -92,6 +87,14 @@ class TestBtopRecipeReuse(unittest.TestCase):
             hpp.write_text(hpp.read_text(encoding="utf-8") + "\n// change\n", encoding="utf-8")
             self.assertNotEqual(recipe_digest.compute_debian_btop_recipe_sha256(root), deb_base)
             self.assertNotEqual(recipe_digest.compute_arch_btop_recipe_sha256(root), arch_base)
+
+            # BUG071: mutating VERSIONS.env (e.g. BTOP_SOURCE_DATE_EPOCH) invalidates BOTH Debian and Arch digests.
+            deb_after_hpp = recipe_digest.compute_debian_btop_recipe_sha256(root)
+            arch_after_hpp = recipe_digest.compute_arch_btop_recipe_sha256(root)
+            venv = root / "packages/btop/VERSIONS.env"
+            venv.write_text(venv.read_text(encoding="utf-8") + "\n# bump\n", encoding="utf-8")
+            self.assertNotEqual(recipe_digest.compute_debian_btop_recipe_sha256(root), deb_after_hpp)
+            self.assertNotEqual(recipe_digest.compute_arch_btop_recipe_sha256(root), arch_after_hpp)
 
     def test_manifest_matchers_reject_empty_malformed_and_mismatched_inputs(self) -> None:
         with tempfile.TemporaryDirectory(prefix="btop-match-test-") as td:

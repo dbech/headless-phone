@@ -76,6 +76,10 @@ export interface DeviceProfile {
   fastbootInterfaceLabel: string;
   fastbootEntrySteps: string[];
   fastbootReturnHint: string;
+  unlockHint?: string;
+  windowsDriverLabel?: string;
+  manualRebootHint?: string;
+  stockOsLabel?: string;
   cameras: CameraPresetOption[];
 }
 

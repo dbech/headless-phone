@@ -144,8 +144,8 @@ done
 # (respecting both pre-existing manual entries and subsequent user removals).
 PACMAN_CONF_REL="/etc/pacman.conf"
 PACMAN_CONF="${ROOT_DIR}${PACMAN_CONF_REL}"
+check_no_symlink "${PACMAN_CONF_REL}" || exit 1
 if [[ -e "${PACMAN_CONF}" ]]; then
-  check_no_symlink "${PACMAN_CONF_REL}" || exit 1
   if [[ ! -f "${PACMAN_CONF}" ]]; then
     echo "[pacman-repo-sync] ERROR: refusing non-regular destination path: ${PACMAN_CONF}" >&2
     exit 1

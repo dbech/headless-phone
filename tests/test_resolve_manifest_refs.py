@@ -95,6 +95,28 @@ class ResolveManifestRefsTests(unittest.TestCase):
         self.assertEqual(out_xml, SAMPLE_MANIFEST)
         self.assertIn("WARN: kernel_build: upstream ref refs/heads/17 is missing on remote", stderr.getvalue())
 
+    def test_leaves_non_branch_tag_and_change_upstream_refs_untouched(self) -> None:
+        tag_manifest = """<?xml version="1.0" encoding="UTF-8"?>
+<manifest>
+  <remote name="grapheneos" fetch="https://github.com/GrapheneOS/"/>
+  <project name="kernel_tag_repo" path="tag_repo" remote="grapheneos" revision="5720ea70c1823c44acb7703edc68be3946312880" upstream="refs/tags/android-17.0.0_r1" dest-branch="refs/tags/android-17.0.0_r1" clone-depth="1"/>
+  <project name="kernel_change_repo" path="chg_repo" remote="grapheneos" revision="08326849a1d2fa63cea307c4fa7b673a7c706da2" upstream="refs/changes/12/3456/1" clone-depth="1"/>
+</manifest>
+"""
+        queried: list[str] = []
+
+        def fake_ls_remote(url: str) -> dict[str, str]:
+            queried.append(url)
+            return {"refs/heads/main": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}
+
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            out_xml, changes = mod.rewrite_manifest_xml(tag_manifest, ls_remote=fake_ls_remote)
+        self.assertEqual(changes, [])
+        self.assertEqual(queried, [])
+        self.assertEqual(stderr.getvalue(), "")
+        self.assertEqual(out_xml, tag_manifest)
+
     def test_main_returns_input_when_unchanged_and_writes_output_when_rewritten(self) -> None:
         def fake_unchanged(_url: str) -> dict[str, str]:
             return {

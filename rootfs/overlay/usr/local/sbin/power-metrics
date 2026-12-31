@@ -25,10 +25,7 @@ import time
 
 IIO_ROOT = pathlib.Path("/sys/bus/iio/devices")
 POWER_SUPPLY_ROOT = pathlib.Path("/sys/class/power_supply")
-_DEFAULT_BATTERY_ROOT = POWER_SUPPLY_ROOT / "battery"
-BATTERY_ROOT = _DEFAULT_BATTERY_ROOT
 THERMAL_ROOT = pathlib.Path("/sys/class/thermal")
-_ORIG_PATH_READ_TEXT = pathlib.Path.read_text
 
 RAIL_META_RE = re.compile(r"^CH\d+\[([^\]]+)\]:(.*)$")
 ENERGY_HEADER_RE = re.compile(r"^t=\d+$")
@@ -52,11 +49,6 @@ _CHARGER_SUPPLY_TYPES = frozenset(
 
 def _read_sysfs_raw(path: pathlib.Path) -> str:
     """Read sysfs content via read_bytes() to avoid Python 3.13 -ENODATA TextIOWrapper TypeError."""
-    if pathlib.Path.read_text is not _ORIG_PATH_READ_TEXT:
-        raw_text = path.read_text(encoding="utf-8", errors="replace")
-        if raw_text is None:
-            raise OSError("sysfs read returned None")
-        return raw_text
     raw_bytes = path.read_bytes()
     if raw_bytes is None:
         raise OSError("sysfs read returned None")
@@ -253,12 +245,6 @@ def discover_battery_supplies(power_supply_root: pathlib.Path | None = None) -> 
     return sorted(found, key=_sort_key)
 
 
-def discover_battery_supply(ps_root: pathlib.Path | None = None) -> pathlib.Path | None:
-    """Locate the primary battery power_supply directory (preferring `battery` for Pixel)."""
-    supplies = discover_battery_supplies(ps_root)
-    return supplies[0] if supplies else None
-
-
 def discover_charger_supplies(ps_root: pathlib.Path | None = None) -> list[pathlib.Path]:
     """Return sorted list of charger/external power_supply directories (USB, PD, wireless, mains)."""
     root = POWER_SUPPLY_ROOT if ps_root is None else ps_root
@@ -375,17 +361,12 @@ _BATTERY_NUMERIC_KEYS = ("capacity_percent", "voltage_v", "current_ma", "power_m
 def read_battery_telemetry(
     battery_root: pathlib.Path | None = None,
     ps_root: pathlib.Path | None = None,
-    *,
-    power_supply_root: pathlib.Path | None = None,
 ) -> dict[str, object]:
     """Read Linux power_supply battery telemetry (single or dual-battery)."""
-    effective_ps_root = power_supply_root if power_supply_root is not None else ps_root
     if battery_root is not None:
         return _read_single_battery_telemetry(battery_root)
-    if effective_ps_root is None and BATTERY_ROOT != _DEFAULT_BATTERY_ROOT:
-        return _read_single_battery_telemetry(BATTERY_ROOT)
 
-    root = POWER_SUPPLY_ROOT if effective_ps_root is None else effective_ps_root
+    root = POWER_SUPPLY_ROOT if ps_root is None else ps_root
     candidates = discover_battery_supplies(root)
     if not candidates:
         return {}
@@ -569,34 +550,42 @@ def format_prometheus(
 
     supplies = battery.get("supplies")
     if isinstance(supplies, list) and len(supplies) > 1:
-        cap_s = [s for s in supplies if isinstance(s, dict) and "capacity_percent" in s]
-        if cap_s:
-            lines.append("# HELP headless_phone_battery_supply_capacity_percent Per-supply battery state of charge percentage.")
-            lines.append("# TYPE headless_phone_battery_supply_capacity_percent gauge")
-            for s in cap_s:
+        supply_metrics: tuple[tuple[str, str, str, str], ...] = (
+            (
+                "capacity_percent",
+                "headless_phone_battery_supply_capacity_percent",
+                "Per-supply battery state of charge percentage.",
+                "d",
+            ),
+            (
+                "voltage_v",
+                "headless_phone_battery_supply_voltage_volts",
+                "Per-supply battery terminal voltage in volts.",
+                ".4f",
+            ),
+            (
+                "power_mw",
+                "headless_phone_battery_supply_power_milliwatts",
+                "Per-supply net battery power in milliwatts.",
+                ".3f",
+            ),
+            (
+                "temp_c",
+                "headless_phone_battery_supply_temperature_celsius",
+                "Per-supply battery temperature in degrees Celsius.",
+                ".1f",
+            ),
+        )
+        for field, metric_name, help_text, fmt in supply_metrics:
+            matching = [s for s in supplies if isinstance(s, dict) and field in s]
+            if not matching:
+                continue
+            lines.append(f"# HELP {metric_name} {help_text}")
+            lines.append(f"# TYPE {metric_name} gauge")
+            for s in matching:
                 lbl = f'supply="{_prom_escape(str(s["supply"]))}"'
-                lines.append(f"headless_phone_battery_supply_capacity_percent{{{lbl}}} {s['capacity_percent']}")
-        volt_s = [s for s in supplies if isinstance(s, dict) and "voltage_v" in s]
-        if volt_s:
-            lines.append("# HELP headless_phone_battery_supply_voltage_volts Per-supply battery terminal voltage in volts.")
-            lines.append("# TYPE headless_phone_battery_supply_voltage_volts gauge")
-            for s in volt_s:
-                lbl = f'supply="{_prom_escape(str(s["supply"]))}"'
-                lines.append(f"headless_phone_battery_supply_voltage_volts{{{lbl}}} {float(s['voltage_v']):.4f}")
-        pow_s = [s for s in supplies if isinstance(s, dict) and "power_mw" in s]
-        if pow_s:
-            lines.append("# HELP headless_phone_battery_supply_power_milliwatts Per-supply net battery power in milliwatts.")
-            lines.append("# TYPE headless_phone_battery_supply_power_milliwatts gauge")
-            for s in pow_s:
-                lbl = f'supply="{_prom_escape(str(s["supply"]))}"'
-                lines.append(f"headless_phone_battery_supply_power_milliwatts{{{lbl}}} {float(s['power_mw']):.3f}")
-        temp_s = [s for s in supplies if isinstance(s, dict) and "temp_c" in s]
-        if temp_s:
-            lines.append("# HELP headless_phone_battery_supply_temperature_celsius Per-supply battery temperature in degrees Celsius.")
-            lines.append("# TYPE headless_phone_battery_supply_temperature_celsius gauge")
-            for s in temp_s:
-                lbl = f'supply="{_prom_escape(str(s["supply"]))}"'
-                lines.append(f"headless_phone_battery_supply_temperature_celsius{{{lbl}}} {float(s['temp_c']):.1f}")
+                val = int(s[field]) if fmt == "d" else float(s[field])
+                lines.append(f"{metric_name}{{{lbl}}} {format(val, fmt)}")
 
     if chargers:
         online_rows = [c for c in chargers if "online" in c]

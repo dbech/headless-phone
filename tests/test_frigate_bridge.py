@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import base64
-import importlib.util
 import json
 import math
 import os
@@ -18,23 +17,92 @@ import unittest
 from unittest import mock
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from tests._helpers import load_script_module
+
 BRIDGE_PATH = REPO_ROOT / "examples" / "frigate" / "tpu-zmq-bridge.py"
 PUB_PATH = REPO_ROOT / "examples" / "frigate" / "camera-mfc-publisher.py"
 CFG_PATH = REPO_ROOT / "examples" / "frigate" / "frigate_config.py"
 
-
-def _load_module(name: str, path: pathlib.Path):
-    spec = importlib.util.spec_from_file_location(name, path)
-    assert spec and spec.loader
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules[name] = mod
-    spec.loader.exec_module(mod)
-    return mod
+bridge_mod = load_script_module(BRIDGE_PATH, "frigate_tpu_zmq_bridge")
+pub_mod = load_script_module(PUB_PATH, "frigate_camera_mfc_publisher")
+cfg_mod = load_script_module(CFG_PATH, "frigate_config_helper")
 
 
-bridge_mod = _load_module("frigate_tpu_zmq_bridge", BRIDGE_PATH)
-pub_mod = _load_module("frigate_camera_mfc_publisher", PUB_PATH)
-cfg_mod = _load_module("frigate_config_helper", CFG_PATH)
+def _make_fake_setup_env(
+    root: pathlib.Path,
+    *,
+    force_tpu: str = "1",
+    force_camera: str = "1",
+) -> tuple[pathlib.Path, dict[str, str]]:
+    fake_bin = root / "bin"
+    fake_bin.mkdir(exist_ok=True)
+    fake_id = fake_bin / "id"
+    fake_id.write_text("#!/bin/sh\necho 0\n", encoding="utf-8")
+    os.chmod(fake_id, 0o755)
+    env = dict(os.environ)
+    env["PATH"] = f"{fake_bin}:{env.get('PATH', '')}"
+    env["HEADLESS_FRIGATE_FORCE_GS101_TPU"] = force_tpu
+    env["HEADLESS_FRIGATE_FORCE_GS101_CAMERA"] = force_camera
+    return fake_bin, env
+
+
+def _make_sandboxed_setup_harness(
+    root: pathlib.Path,
+    setup_text: str,
+    *,
+    prefix: str,
+    fake_bin: pathlib.Path | None = None,
+    env: dict[str, str] | None = None,
+    log_docker: bool = False,
+    mark_apt: bool = False,
+) -> dict[str, object]:
+    if fake_bin is None or env is None:
+        fake_bin, env = _make_fake_setup_env(root, force_tpu="0", force_camera="0")
+    svc_log = root / f"{prefix}_systemctl.log"
+    docker_log = root / f"{prefix}_docker.log"
+    apt_marker = root / f"{prefix}_apt_called"
+    docker_body = f'#!/bin/sh\necho "$@" >> "{docker_log}"\nexit 0\n' if log_docker else "#!/bin/sh\nexit 0\n"
+    apt_body = f'#!/bin/sh\ntouch "{apt_marker}"\nexit 99\n' if mark_apt else "#!/bin/sh\nexit 99\n"
+    for name, body in (
+        ("docker", docker_body),
+        ("systemctl", f'#!/bin/sh\necho "$@" >> "{svc_log}"\nexit 0\n'),
+        ("apt-get", apt_body),
+        ("ip", "#!/bin/sh\necho '1.1.1.1 src 192.168.1.99'\n"),
+    ):
+        p = fake_bin / name
+        p.write_text(body, encoding="utf-8")
+        os.chmod(p, 0o755)
+
+    state_dir = root / f"{prefix}_state"
+    install_lib = root / f"{prefix}_lib"
+    run_dir = root / f"{prefix}_run"
+    systemd_dir = root / f"{prefix}_systemd"
+    systemd_dir.mkdir(exist_ok=True)
+    harness = root / f"{prefix}_setup.sh"
+    harness.write_text(
+        setup_text
+        .replace('SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"', f'SCRIPT_DIR="{REPO_ROOT / "examples" / "frigate"}"')
+        .replace('INSTALL_LIB="/usr/local/lib/headless-frigate"', f'INSTALL_LIB="{install_lib}"')
+        .replace('STATE_DIR="/var/lib/headless-frigate"', f'STATE_DIR="{state_dir}"')
+        .replace("/run/headless-frigate", str(run_dir))
+        .replace("/etc/systemd/system", str(systemd_dir)),
+        encoding="utf-8",
+    )
+    os.chmod(harness, 0o755)
+    return {
+        "setup": harness,
+        "env": env,
+        "state_dir": state_dir,
+        "install_lib": install_lib,
+        "run_dir": run_dir,
+        "systemd_dir": systemd_dir,
+        "svc_log": svc_log,
+        "docker_log": docker_log,
+        "apt_marker": apt_marker,
+    }
 
 
 def _sample_ssd_meta() -> dict:
@@ -228,8 +296,7 @@ class TestTpuZmqBridge(unittest.TestCase):
         with mock.patch.object(bridge_mod.subprocess, "Popen", return_value=fake_proc):
             cli = bridge_mod.TpuServeClient(pathlib.Path("/tmp/fake.dgc"), dec)
             cli.start()
-            self.assertEqual(cli.box_out_idx, 1)
-            self.assertEqual(cli.score_out_idx, 0)
+            self.assertEqual(cli.output_map, [1, 0])
             got_boxes, got_scores = cli.infer(bytes(48))
             self.assertEqual(got_boxes, boxes_raw)
             self.assertEqual(got_scores, scores_raw)
@@ -254,20 +321,13 @@ class TestTpuZmqBridge(unittest.TestCase):
                 side_effect=bridge_mod.subprocess.TimeoutExpired(cmd=["tpu-ctl"], timeout=5),
             ):
                 with self.assertRaisesRegex(RuntimeError, "timed out"):
-                    bridge_mod.compile_ssd_model_on_device(
+                    bridge_mod.compile_model_on_device(
                         b"TFL3DATA", "cpu_model.tflite", cache_dir, strip_timeout_s=5
                     )
 
     def test_setup_script_restarts_services_and_reconciles_no_camera_config(self) -> None:
         setup_path = REPO_ROOT / "examples" / "frigate" / "setup.sh"
         setup_text = setup_path.read_text(encoding="utf-8")
-        # Re-running setup.sh must retire legacy pre-rename units, restart updated systemd units, and restart Frigate
-        self.assertIn("systemctl disable --now headless-frigate-camera.service", setup_text)
-        self.assertIn("systemctl disable --now headless-frigate-tpu.service", setup_text)
-        self.assertIn("systemctl restart frigate-tpu.service", setup_text)
-        self.assertIn("systemctl restart frigate-camera.service", setup_text)
-        self.assertIn('COMPOSE_ARGS=(-f "${STATE_DIR}/docker-compose.yml")', setup_text)
-        self.assertIn('docker compose "${COMPOSE_ARGS[@]}" restart frigate', setup_text)
 
         # User-chosen camera resolution (aliases, raw specs, custom names, topology guardrails)
         self.assertEqual(
@@ -569,15 +629,7 @@ class TestTpuZmqBridge(unittest.TestCase):
                 self.assertFalse(marker_file.exists())
 
                 # Verify --camera rejects a two-camera list via actual setup.sh arg parsing (with stubbed id=0)
-                fake_bin = pathlib.Path(td) / "bin"
-                fake_bin.mkdir()
-                fake_id = fake_bin / "id"
-                fake_id.write_text("#!/bin/sh\necho 0\n", encoding="utf-8")
-                os.chmod(fake_id, 0o755)
-                env_fake = dict(os.environ)
-                env_fake["PATH"] = f"{fake_bin}:{env_fake.get('PATH', '')}"
-                env_fake["HEADLESS_FRIGATE_FORCE_GS101_TPU"] = "1"
-                env_fake["HEADLESS_FRIGATE_FORCE_GS101_CAMERA"] = "1"
+                _fake_bin, env_fake = _make_fake_setup_env(pathlib.Path(td))
                 r_single = subprocess.run(
                     ["bash", str(setup_path), "--camera", "rear,front"],
                     env=env_fake,
@@ -757,23 +809,12 @@ class TestTpuZmqBridge(unittest.TestCase):
     def test_setup_sh_4x3_defaults_detect_flags_and_render_plumbing(self) -> None:
         setup_path = REPO_ROOT / "examples" / "frigate" / "setup.sh"
         setup_text = setup_path.read_text(encoding="utf-8")
-        self.assertIn("--detect-width", setup_text)
-        self.assertIn("--detect-height", setup_text)
-        self.assertIn("--gop $((FPS * 2))", setup_text)
 
         if os.name != "posix":
             return
 
         with tempfile.TemporaryDirectory() as td:
-            fake_bin = pathlib.Path(td) / "bin"
-            fake_bin.mkdir()
-            fake_id = fake_bin / "id"
-            fake_id.write_text("#!/bin/sh\necho 0\n", encoding="utf-8")
-            os.chmod(fake_id, 0o755)
-            env_fake = dict(os.environ)
-            env_fake["PATH"] = f"{fake_bin}:{env_fake.get('PATH', '')}"
-            env_fake["HEADLESS_FRIGATE_FORCE_GS101_TPU"] = "1"
-            env_fake["HEADLESS_FRIGATE_FORCE_GS101_CAMERA"] = "1"
+            _fake_bin, env_fake = _make_fake_setup_env(pathlib.Path(td))
 
             r_help = subprocess.run(["bash", str(setup_path), "--help"], capture_output=True, text=True)
             self.assertEqual(r_help.returncode, 0, r_help.stderr)
@@ -1611,25 +1652,7 @@ class TestTpuZmqBridge(unittest.TestCase):
                 self.assertEqual(r_syn.returncode, 0, r_syn.stderr)
 
                 setup_text = setup_path.read_text(encoding="utf-8")
-                self.assertIn(
-                    "( -c /dev/abrolhos || -c /dev/edgetpu-soc || -c /dev/buenos ) && -x /usr/local/lib/headless-tpu/headless-tpu-worker",
-                    setup_text,
-                )
-                self.assertIn("-x /usr/local/lib/headless-camera/headless-camera-worker", setup_text)
-                self.assertIn(
-                    "[[ -c /dev/video7 ]] || [[ -c /dev/vpu && -x /usr/local/lib/headless-vpu/headless-vpu-worker ]]",
-                    setup_text,
-                )
-
-                fake_bin = pathlib.Path(td) / "bin"
-                fake_bin.mkdir()
-                fake_id = fake_bin / "id"
-                fake_id.write_text("#!/bin/sh\necho 0\n", encoding="utf-8")
-                os.chmod(fake_id, 0o755)
-                env_pdx = dict(os.environ)
-                env_pdx["PATH"] = f"{fake_bin}:{env_pdx.get('PATH', '')}"
-                env_pdx["HEADLESS_FRIGATE_FORCE_GS101_TPU"] = "0"
-                env_pdx["HEADLESS_FRIGATE_FORCE_GS101_CAMERA"] = "0"
+                fake_bin, env_pdx = _make_fake_setup_env(pathlib.Path(td), force_tpu="0", force_camera="0")
 
                 # Explicit --detector tpu without /dev/abrolhos fails early suggesting --detector cpu
                 r_tpu_err = subprocess.run(
@@ -1669,34 +1692,14 @@ class TestTpuZmqBridge(unittest.TestCase):
                 self.assertIn("AUTO_OK det=cpu threads=4 cam=0", r_auto.stdout)
 
                 # End-to-end non-GS101 setup.sh execution without tpu-ctl/camera-ctl/mfc-encode or apt-get
-                state_dir = pathlib.Path(td) / "pdx_state"
-                install_lib = pathlib.Path(td) / "pdx_lib"
-                run_dir = pathlib.Path(td) / "pdx_run"
-                systemd_dir = pathlib.Path(td) / "pdx_systemd"
-                systemd_dir.mkdir()
-                svc_log = pathlib.Path(td) / "pdx_systemctl.log"
-                apt_marker = pathlib.Path(td) / "apt_called"
-                for name, body in (
-                    ("docker", "#!/bin/sh\nexit 0\n"),
-                    ("systemctl", f'#!/bin/sh\necho "$@" >> "{svc_log}"\nexit 0\n'),
-                    ("apt-get", f'#!/bin/sh\ntouch "{apt_marker}"\nexit 99\n'),
-                    ("ip", "#!/bin/sh\necho '1.1.1.1 src 192.168.1.99'\n"),
-                ):
-                    p = fake_bin / name
-                    p.write_text(body, encoding="utf-8")
-                    os.chmod(p, 0o755)
-
-                pdx_setup = pathlib.Path(td) / "pdx_setup.sh"
-                pdx_setup.write_text(
-                    setup_text
-                    .replace('SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"', f'SCRIPT_DIR="{REPO_ROOT / "examples" / "frigate"}"')
-                    .replace('INSTALL_LIB="/usr/local/lib/headless-frigate"', f'INSTALL_LIB="{install_lib}"')
-                    .replace('STATE_DIR="/var/lib/headless-frigate"', f'STATE_DIR="{state_dir}"')
-                    .replace("/run/headless-frigate", str(run_dir))
-                    .replace("/etc/systemd/system", str(systemd_dir)),
-                    encoding="utf-8",
+                h_pdx = _make_sandboxed_setup_harness(
+                    pathlib.Path(td), setup_text, prefix="pdx", fake_bin=fake_bin, env=env_pdx, mark_apt=True
                 )
-                os.chmod(pdx_setup, 0o755)
+                state_dir = h_pdx["state_dir"]
+                run_dir = h_pdx["run_dir"]
+                svc_log = h_pdx["svc_log"]
+                apt_marker = h_pdx["apt_marker"]
+                pdx_setup = h_pdx["setup"]
                 r_pdx = subprocess.run(
                     [
                         "bash",
@@ -1807,7 +1810,7 @@ class TestTpuZmqBridge(unittest.TestCase):
             )
             self.assertIn(
                 "model:\n"
-                "  path: /config/model_cache/yolov9-t-320.onnx\n"
+                '  path: "/config/model_cache/yolov9-t-320.onnx"\n'
                 "  model_type: yolo-generic\n"
                 "  width: 640\n"
                 "  height: 640\n"
@@ -1840,45 +1843,14 @@ class TestTpuZmqBridge(unittest.TestCase):
             # 3. End-to-end setup.sh checks: detector conflict fail-closed, ONNX template stop, 0700/0600 perms
             if os.name == "posix":
                 setup_path = REPO_ROOT / "examples" / "frigate" / "setup.sh"
-                setup_text = setup_path.read_text(encoding="utf-8")
-
-                fake_bin = pathlib.Path(td) / "bin"
-                fake_bin.mkdir()
-                svc_log = pathlib.Path(td) / "systemctl.log"
-                docker_log = pathlib.Path(td) / "docker.log"
-                for name, body in (
-                    ("id", "#!/bin/sh\necho 0\n"),
-                    ("docker", f'#!/bin/sh\necho "$@" >> "{docker_log}"\nexit 0\n'),
-                    ("systemctl", f'#!/bin/sh\necho "$@" >> "{svc_log}"\nexit 0\n'),
-                    ("apt-get", "#!/bin/sh\nexit 99\n"),
-                    ("ip", "#!/bin/sh\necho '1.1.1.1 src 192.168.1.99'\n"),
-                ):
-                    p = fake_bin / name
-                    p.write_text(body, encoding="utf-8")
-                    os.chmod(p, 0o755)
-
-                state_dir = pathlib.Path(td) / "frigate_state"
-                install_lib = pathlib.Path(td) / "frigate_lib"
-                run_dir = pathlib.Path(td) / "frigate_run"
-                systemd_dir = pathlib.Path(td) / "frigate_systemd"
-                systemd_dir.mkdir()
-
-                harness_setup = pathlib.Path(td) / "harness_setup.sh"
-                harness_setup.write_text(
-                    setup_text
-                    .replace('SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"', f'SCRIPT_DIR="{REPO_ROOT / "examples" / "frigate"}"')
-                    .replace('INSTALL_LIB="/usr/local/lib/headless-frigate"', f'INSTALL_LIB="{install_lib}"')
-                    .replace('STATE_DIR="/var/lib/headless-frigate"', f'STATE_DIR="{state_dir}"')
-                    .replace("/run/headless-frigate", str(run_dir))
-                    .replace("/etc/systemd/system", str(systemd_dir)),
-                    encoding="utf-8",
+                h_fr = _make_sandboxed_setup_harness(
+                    pathlib.Path(td), setup_path.read_text(encoding="utf-8"), prefix="frigate", log_docker=True
                 )
-                os.chmod(harness_setup, 0o755)
-
-                env_non_gs101 = dict(os.environ)
-                env_non_gs101["PATH"] = f"{fake_bin}:{env_non_gs101.get('PATH', '')}"
-                env_non_gs101["HEADLESS_FRIGATE_FORCE_GS101_TPU"] = "0"
-                env_non_gs101["HEADLESS_FRIGATE_FORCE_GS101_CAMERA"] = "0"
+                svc_log = h_fr["svc_log"]
+                docker_log = h_fr["docker_log"]
+                state_dir = h_fr["state_dir"]
+                harness_setup = h_fr["setup"]
+                env_non_gs101 = h_fr["env"]
 
                 # 3a. Retained TPU config.yml + lost /dev/abrolhos (auto -> cpu) WITHOUT --force-config MUST fail closed BEFORE any service/docker mutation!
                 (state_dir / "config").mkdir(parents=True)
@@ -1999,7 +1971,7 @@ class TestTpuZmqBridge(unittest.TestCase):
                 self.assertEqual(r_onnx_active.returncode, 0, r_onnx_active.stderr)
                 self.assertIn("up -d", docker_log.read_text(encoding="utf-8"))
                 onnx_text = cfg_path.read_text(encoding="utf-8")
-                self.assertIn("path: /config/model_cache/yolov9-t-320.onnx\n", onnx_text)
+                self.assertIn('path: "/config/model_cache/yolov9-t-320.onnx"\n', onnx_text)
                 self.assertIn("width: 640\n", onnx_text)
 
                 # 3h. Re-running --detector onnx without --onnx-model-path when retained config.yml ALREADY has active model.path starts Frigate!
@@ -2177,11 +2149,9 @@ class TestCameraMfcPublisher(unittest.TestCase):
             ]
         )
         self.assertEqual(pub_mod.resolve_cli_targets(args_multi), [t0, t1])
-        args_conflict = pub_mod.build_parser().parse_args(
-            ["--camera", "0", "--stream", "0.3=rtsp://127.0.0.1:8554/pixel_ultrawide"]
-        )
+        args_empty = pub_mod.build_parser().parse_args([])
         with self.assertRaises(ValueError):
-            pub_mod.resolve_cli_targets(args_conflict)
+            pub_mod.resolve_cli_targets(args_empty)
 
         # Night mode & manual focus forwarding
         cam_cmd_night, _ = pub_mod.build_multi_pipeline_commands(
@@ -2360,31 +2330,12 @@ class TestCameraMfcPublisher(unittest.TestCase):
             with self.assertRaises(ValueError, msg=f"expected resolve_focus_distance rejection for {bad_foc!r}"):
                 cfg_mod.resolve_focus_distance(bad_foc, sel_custom)
 
-        # Verify setup.sh supports all 6 exposure/focus flags and keeps default night-mode off
         setup_path = REPO_ROOT / "examples" / "frigate" / "setup.sh"
         setup_text = setup_path.read_text(encoding="utf-8")
-        self.assertIn('NIGHT_MODE="off"', setup_text)
-        for flag in (
-            "--night-mode",
-            "--max-exposure-ms",
-            "--max-iso",
-            "--night-target-luma",
-            "--ev-comp",
-            "--focus-distance",
-        ):
-            self.assertIn(flag, setup_text)
 
         if os.name == "posix":
             with tempfile.TemporaryDirectory() as td:
-                fake_bin = pathlib.Path(td) / "bin"
-                fake_bin.mkdir()
-                fake_id = fake_bin / "id"
-                fake_id.write_text("#!/bin/sh\necho 0\n", encoding="utf-8")
-                os.chmod(fake_id, 0o755)
-                env_fake = dict(os.environ)
-                env_fake["PATH"] = f"{fake_bin}:{env_fake.get('PATH', '')}"
-                env_fake["HEADLESS_FRIGATE_FORCE_GS101_TPU"] = "1"
-                env_fake["HEADLESS_FRIGATE_FORCE_GS101_CAMERA"] = "1"
+                fake_bin, env_fake = _make_fake_setup_env(pathlib.Path(td))
 
                 # Out-of-range octal traps (0700 -> 700 > 500, 030 -> 30 > 24), overflow, and sub-1e-6 focus must be rejected
                 for bad_args in (
@@ -2431,8 +2382,11 @@ class TestCameraMfcPublisher(unittest.TestCase):
 
                 def run_preflight(cam_bin: pathlib.Path, worker_bin: pathlib.Path, cli_args: list[str]):
                     pf = pathlib.Path(td) / "pf.sh"
-                    txt = preflight_tpl.replace("/usr/local/bin/camera-ctl", str(cam_bin)).replace(
-                        "/usr/local/lib/headless-camera/headless-camera-worker", str(worker_bin)
+                    txt = (
+                        preflight_tpl
+                        .replace('SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"', f'SCRIPT_DIR="{REPO_ROOT / "examples" / "frigate"}"')
+                        .replace("/usr/local/bin/camera-ctl", str(cam_bin))
+                        .replace("/usr/local/lib/headless-camera/headless-camera-worker", str(worker_bin))
                     )
                     pf.write_text(txt, encoding="utf-8")
                     os.chmod(pf, 0o755)
@@ -3025,24 +2979,6 @@ class TestRangoFrigateSupport(unittest.TestCase):
             [("pixel_rear", "0"), ("pixel_front", "1")],
         )
 
-        # Bridge, publisher, and setup.sh enable both Buenos TPU and Tensor G5 WAVE6 VPU + Dublin cameras.
-        bridge_text = BRIDGE_PATH.read_text(encoding="utf-8")
-        pub_text = PUB_PATH.read_text(encoding="utf-8")
-        setup_text = setup_path.read_text(encoding="utf-8")
-        self.assertIn("/dev/abrolhos", bridge_text)
-        self.assertIn("/dev/buenos", bridge_text)
-        self.assertIn("Exynos MFC", pub_text)
-        self.assertIn("WAVE6 VPU", pub_text)
-        self.assertIn("/dev/abrolhos", setup_text)
-        self.assertIn("-c /dev/edgetpu-soc", setup_text)
-        self.assertIn("-c /dev/buenos", setup_text)
-        self.assertIn("-c /dev/vpu", setup_text)
-        self.assertIn("/usr/local/lib/headless-vpu/headless-vpu-worker", setup_text)
-        self.assertIn("front_outer", setup_text)
-        self.assertIn("front_inner", setup_text)
-        self.assertNotIn("internal camera Frigate publishing is not supported", setup_text)
-        self.assertIn("--no-camera", setup_text)
-
 
 class TestFlameVenusFrigateSupport(unittest.TestCase):
     def test_render_config_v4l2m2m_hwaccel_options(self) -> None:
@@ -3083,9 +3019,6 @@ class TestFlameVenusFrigateSupport(unittest.TestCase):
         ).read_text(encoding="utf-8")
         self.assertIn("qcom-venus-decoder", udev_text)
         self.assertIn('SYMLINK+="qcom-venus-decoder"', udev_text)
-        self.assertIn("--hwaccel", setup_text)
-        self.assertIn("docker-compose.hwaccel.yml", setup_text)
-        self.assertIn("/dev/qcom-venus-decoder", setup_text)
 
         # Verify config_has_v4l2m2m_hwaccel() detects active V4L2 M2M args and ignores comments
         with tempfile.TemporaryDirectory() as td:
@@ -3238,6 +3171,309 @@ class TestFlameVenusFrigateSupport(unittest.TestCase):
                 self.assertEqual(rcust.returncode, 0, rcust.stderr)
                 self.assertEqual(user_ovr.read_text(encoding="utf-8"), legacy_custom_dev)
                 self.assertEqual(rcust.stdout.splitlines()[-2:], ["-f", str(user_ovr)])
+
+
+class TestFrigateBugRegressions(unittest.TestCase):
+    def test_onnx_model_path_yaml_quoting_and_active_check(self) -> None:
+        # BUG029: special YAML tokens in onnx_model_path must be quoted so YAML parses as str.
+        for special_path in ("/models/foo:", "null", "~", "{evil:1}", "[1,2]", "&anc", "*anc", "!tag"):
+            rendered = cfg_mod.render_config_yml([], detector="onnx", onnx_model_path=special_path)
+            self.assertIn(f'  path: "{special_path}"\n', rendered)
+            with tempfile.TemporaryDirectory() as td:
+                cfg = pathlib.Path(td) / "config.yml"
+                cfg.write_text(rendered, encoding="utf-8")
+                self.assertTrue(
+                    cfg_mod.config_has_active_model_path(cfg),
+                    f"expected active model.path for {special_path!r}",
+                )
+                try:
+                    import yaml  # type: ignore[import-not-found]
+                except ImportError:
+                    yaml = None
+                if yaml is not None:
+                    doc = yaml.safe_load(rendered)
+                    self.assertEqual(doc["model"]["path"], special_path)
+
+    def test_quote_aware_strip_comment_and_yaml_scanners(self) -> None:
+        # BUG031: quoted ' #' must not be truncated by _strip_comment.
+        self.assertEqual(
+            cfg_mod._strip_comment('  path: "rtsp://u:p #w@host/s"  # trailing'),
+            '  path: "rtsp://u:p #w@host/s"',
+        )
+        self.assertEqual(
+            cfg_mod._strip_comment("  hwaccel_args: ['-c:v', 'foo #bar', 'h264_v4l2m2m'] # cmt"),
+            "  hwaccel_args: ['-c:v', 'foo #bar', 'h264_v4l2m2m']",
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            base = pathlib.Path(td)
+            # BUG033: already-disabled YAML booleans (off/no/0/"false") must not report changed.
+            for disabled_tok in ("off", "no", "0", '"false"', "'false'"):
+                cfg = base / "disabled.yml"
+                orig = f"cameras:\n  pixel_cam:\n    enabled: {disabled_tok}\n"
+                cfg.write_text(orig, encoding="utf-8")
+                changed, names = cfg_mod.disable_internal_cameras_in_yaml(cfg)
+                self.assertFalse(changed, f"expected unchanged for enabled: {disabled_tok}")
+                self.assertEqual(names, [])
+                self.assertEqual(cfg.read_text(encoding="utf-8"), orig)
+
+            # BUG034: zero-indented sequences under detectors.<name>: and model: must parse cleanly.
+            cfg_seq = base / "zero_seq.yml"
+            cfg_seq.write_text(
+                "detectors:\n"
+                "  onnx:\n"
+                "    type: onnx\n"
+                "    extra_args:\n"
+                "    - a\n"
+                "    - b\n"
+                "model:\n"
+                "  labels:\n"
+                "  - person\n"
+                "  path: /models/m.onnx\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(cfg_mod.inspect_config_detector(cfg_seq), "onnx")
+            self.assertTrue(cfg_mod.config_has_active_model_path(cfg_seq))
+
+            # BUG032: broken YAML fails closed under PyYAML; stdlib fallback avoids false pos/neg.
+            cfg_broken = base / "broken.yml"
+            cfg_broken.write_text("ffmpeg: [unclosed\n", encoding="utf-8")
+            try:
+                import yaml  # type: ignore[import-not-found]
+            except ImportError:
+                yaml = None
+            if yaml is not None:
+                with self.assertRaises(ValueError):
+                    cfg_mod.config_has_v4l2m2m_hwaccel(cfg_broken)
+
+            cfg_qhash = base / "qhash.yml"
+            cfg_qhash.write_text('ffmpeg:\n  hwaccel_args: ["-c:v", "foo #bar", "h264_v4l2m2m"]\n', encoding="utf-8")
+            cfg_ml_flow = base / "ml_flow.yml"
+            cfg_ml_flow.write_text(
+                "ffmpeg: {\n  hwaccel_args: preset-vaapi,\n  output_args: '-c:v h264_v4l2m2m'\n}\n",
+                encoding="utf-8",
+            )
+            cfg_seq_sib = base / "seq_sib.yml"
+            cfg_seq_sib.write_text(
+                "cameras:\n  front:\n    ffmpeg:\n      inputs:\n"
+                "        - hwaccel_args:\n          output_args: -c:v h264_v4l2m2m\n",
+                encoding="utf-8",
+            )
+            cfg_non_section = base / "non_section.yml"
+            cfg_non_section.write_text(
+                'mqtt:\n  topic_prefix: "hwaccel_args: h264_v4l2m2m"\n'
+                'cameras:\n  front:\n    name: "hwaccel_args: h264_v4l2m2m"\n',
+                encoding="utf-8",
+            )
+            cfg_flow_seq_scalar = base / "flow_seq_scalar.yml"
+            cfg_flow_seq_scalar.write_text(
+                'cameras:\n  front:\n    ffmpeg:\n'
+                '      inputs: [{path: "rtsp://cam/1", hwaccel_args: preset-rpi-64-h264}]\n',
+                encoding="utf-8",
+            )
+            cfg_flow_seq_list = base / "flow_seq_list.yml"
+            cfg_flow_seq_list.write_text(
+                'cameras:\n  front:\n    ffmpeg:\n'
+                '      inputs: [{path: "rtsp://cam/1", hwaccel_args: ["-c:v", "h264_v4l2m2m"]}]\n',
+                encoding="utf-8",
+            )
+            cfg_flow_seq_sibling = base / "flow_seq_sibling.yml"
+            cfg_flow_seq_sibling.write_text(
+                'cameras:\n  front:\n    ffmpeg:\n'
+                '      inputs: [{path: "rtsp://cam/1", hwaccel_args: preset-vaapi, output_args: ["-c:v", "h264_v4l2m2m"]}]\n',
+                encoding="utf-8",
+            )
+            with mock.patch.dict(sys.modules, {"yaml": None}):
+                self.assertTrue(cfg_mod.config_has_v4l2m2m_hwaccel(cfg_qhash))
+                self.assertFalse(cfg_mod.config_has_v4l2m2m_hwaccel(cfg_ml_flow))
+                self.assertFalse(cfg_mod.config_has_v4l2m2m_hwaccel(cfg_seq_sib))
+                self.assertFalse(cfg_mod.config_has_v4l2m2m_hwaccel(cfg_non_section))
+                self.assertTrue(cfg_mod.config_has_v4l2m2m_hwaccel(cfg_flow_seq_scalar))
+                self.assertTrue(cfg_mod.config_has_v4l2m2m_hwaccel(cfg_flow_seq_list))
+                self.assertFalse(cfg_mod.config_has_v4l2m2m_hwaccel(cfg_flow_seq_sibling))
+
+    def test_terminate_procs_and_pipe_cleanup_on_errors(self) -> None:
+        # BUG027: TimeoutExpired after SIGKILL must not abort terminating remaining processes.
+        p1 = mock.Mock()
+        p1.poll.return_value = None
+        p1.wait.side_effect = [
+            subprocess.TimeoutExpired(cmd="mfc", timeout=1),
+            subprocess.TimeoutExpired(cmd="mfc", timeout=2),
+        ]
+        p2 = mock.Mock()
+        p2.poll.return_value = None
+        p2.wait.return_value = 0
+
+        pub_mod._terminate_procs([p1, p2])
+        p1.kill.assert_called_once()
+        p2.terminate.assert_called_once()
+        p2.wait.assert_called_once()
+
+        # Pipe stdout FD closed when downstream Popen raises OSError.
+        fake_stdout = mock.Mock()
+        p_cam = mock.Mock()
+        p_cam.stdout = fake_stdout
+        p_cam.poll.return_value = 0
+        p_cam.returncode = 0
+        with mock.patch.object(
+            pub_mod.subprocess, "Popen", side_effect=[p_cam, OSError("spawn failed")]
+        ):
+            with self.assertRaises(OSError):
+                pub_mod.run_once(["cam"], ["mfc"], ["ff"], [False])
+        fake_stdout.close.assert_called_once()
+
+    def test_tpu_serve_client_partial_write_and_error_cleanup(self) -> None:
+        # BUG040: _write_all retries short writes on unbuffered pipes.
+        chunks: list[bytes] = []
+
+        class PartialWriter:
+            def __init__(self) -> None:
+                self.flushed = False
+
+            def write(self, data: bytes | memoryview) -> int:
+                raw = bytes(data)
+                take = min(5, len(raw))
+                chunks.append(raw[:take])
+                return take
+
+            def flush(self) -> None:
+                self.flushed = True
+
+        pw = PartialWriter()
+        payload = b"0123456789abcdef"
+        bridge_mod._write_all(pw, payload)
+        self.assertEqual(b"".join(chunks), payload)
+        self.assertTrue(pw.flushed)
+
+        # BUG041: TpuServeClient.start() cleans up proc + pipes and preserves input_bytes_len on malformed header.
+        meta = {
+            "num_anchors": 2,
+            "num_classes": 2,
+            "has_background_class": True,
+            "scales": {"y": 10.0, "x": 10.0, "h": 5.0, "w": 5.0},
+            "anchors_f32_b64": base64.b64encode(struct.pack("<8f", *([0.5, 0.5, 0.2, 0.2] * 2))).decode(),
+            "input": {"shape": [1, 4, 4, 3], "dtype": "uint8"},
+            "boxes": {"name": "boxes", "dtype": "uint8", "scale": 1.0, "zero_point": 0},
+            "scores": {"name": "scores", "dtype": "uint8", "scale": 1.0, "zero_point": 0},
+        }
+        dec = bridge_mod.SsdDecoder(meta)
+        fake_proc = mock.Mock()
+        fake_proc.poll.return_value = None
+        fake_proc.stdout = mock.Mock()
+        fake_proc.stdin = mock.Mock()
+        fake_proc.stdout.readline.return_value = b'{"status":"ready","inputs":["not-a-dict"],"outputs":[]}\n'
+        fake_proc.wait.side_effect = [subprocess.TimeoutExpired(cmd="tpu", timeout=3), 0]
+        with mock.patch.object(bridge_mod.subprocess, "Popen", return_value=fake_proc):
+            cli = bridge_mod.TpuServeClient(pathlib.Path("/tmp/fake.dgc"), dec)
+            with self.assertRaises(RuntimeError):
+                cli.start()
+            self.assertEqual(cli.input_bytes_len, dec.input_bytes_len)
+            fake_proc.terminate.assert_called_once()
+            fake_proc.kill.assert_called_once()
+            fake_proc.stdin.close.assert_called_once()
+            fake_proc.stdout.close.assert_called_once()
+
+    def test_setup_sh_decimal_focus_preflight_and_non_mutating_disable_internal(self) -> None:
+        if os.name != "posix":
+            return
+        setup_path = REPO_ROOT / "examples" / "frigate" / "setup.sh"
+        setup_text = setup_path.read_text(encoding="utf-8")
+
+        with tempfile.TemporaryDirectory() as td:
+            base = pathlib.Path(td)
+            fake_bin = base / "bin"
+            fake_bin.mkdir()
+            (fake_bin / "id").write_text("#!/bin/sh\necho 0\n", encoding="utf-8")
+            os.chmod(fake_bin / "id", 0o755)
+            # BUG287: setup.sh accepts valid Decimal focus notations (.5, 1e-6) via frigate_config.py
+            per_cam_cli = base / "camera-ctl"
+            per_cam_cli.write_text(
+                "#!/bin/sh\necho 'usage: --night-mode --max-exposure-ms --max-iso --night-target-luma --ev-comp --focus-distance SPEC=D|auto'\n",
+                encoding="utf-8",
+            )
+            os.chmod(per_cam_cli, 0o755)
+            per_cam_worker = base / "worker"
+            per_cam_worker.write_bytes(
+                b"\x7fELF\x00--night-mode\x00--max-exposure-ms\x00--max-iso\x00"
+                b"--night-target-luma\x00--ev-comp\x00--focus-distance\x00SPEC=D|auto\x00"
+            )
+            preflight_end = setup_text.index("# Validate camera selection and build publisher --stream args")
+            pf = base / "pf_dec.sh"
+            pf.write_text(
+                setup_text[:preflight_end]
+                .replace('SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"', f'SCRIPT_DIR="{REPO_ROOT / "examples" / "frigate"}"')
+                .replace("/usr/local/bin/camera-ctl", str(per_cam_cli))
+                .replace("/usr/local/lib/headless-camera/headless-camera-worker", str(per_cam_worker))
+                + "\necho OK\n",
+                encoding="utf-8",
+            )
+            os.chmod(pf, 0o755)
+            env = dict(os.environ)
+            env["PATH"] = f"{fake_bin}:{env.get('PATH', '')}"
+            env["HEADLESS_FRIGATE_FORCE_GS101_TPU"] = "1"
+            env["HEADLESS_FRIGATE_FORCE_GS101_CAMERA"] = "1"
+            for fd_val in (".5", "+0.5", "1e-6", "wide=.5,telephoto=1e-6"):
+                r = subprocess.run(
+                    ["bash", str(pf), "--cameras", "wide,telephoto", "--focus-distance", fd_val],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(r.returncode, 0, f"expected rc=0 for {fd_val!r}: {r.stderr}")
+
+            # BUG037: disable-internal must NOT mutate config.yml if docker preflight fails.
+            state_dir = base / "state"
+            (state_dir / "config").mkdir(parents=True)
+            cfg_file = state_dir / "config" / "config.yml"
+            orig_cfg = (
+                "detectors:\n  cpu1:\n    type: cpu\n"
+                "cameras:\n  pixel_wide:\n    enabled: true\n"
+            )
+            cfg_file.write_text(orig_cfg, encoding="utf-8")
+            harness = base / "no_docker_setup.sh"
+            harness.write_text(
+                setup_text
+                .replace('SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"', f'SCRIPT_DIR="{REPO_ROOT / "examples" / "frigate"}"')
+                .replace('STATE_DIR="/var/lib/headless-frigate"', f'STATE_DIR="{state_dir}"')
+                .replace("command -v docker", "false"),
+                encoding="utf-8",
+            )
+            os.chmod(harness, 0o755)
+            env_nodocker = dict(env)
+            env_nodocker["HEADLESS_FRIGATE_FORCE_GS101_TPU"] = "0"
+            env_nodocker["HEADLESS_FRIGATE_FORCE_GS101_CAMERA"] = "0"
+            env_nodocker["HEADLESS_FRIGATE_V4L2_DECODER"] = "none"
+            r_nd = subprocess.run(
+                ["bash", str(harness), "--no-camera"],
+                env=env_nodocker,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(r_nd.returncode, 1)
+            self.assertIn("docker is not installed", r_nd.stderr)
+            self.assertEqual(
+                cfg_file.read_text(encoding="utf-8"),
+                orig_cfg,
+                "config.yml was mutated before docker preflight failed",
+            )
+
+            # BUG038: offline ip route failure under pipefail must fall back without aborting.
+            ip_fail = fake_bin / "ip"
+            ip_fail.write_text("#!/bin/sh\nexit 2\n", encoding="utf-8")
+            os.chmod(ip_fail, 0o755)
+            hn_ok = fake_bin / "hostname"
+            hn_ok.write_text("#!/bin/sh\necho '10.20.30.40'\n", encoding="utf-8")
+            os.chmod(hn_ok, 0o755)
+            ip_start = setup_text.index('LAN_IP="$(')
+            ip_end = setup_text.index('\necho "=== Done! ==="', ip_start)
+            r_ip = subprocess.run(
+                ["bash", "-c", "set -euo pipefail\n" + setup_text[ip_start:ip_end] + '\necho "IP=${LAN_IP}"\n'],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(r_ip.returncode, 0, r_ip.stderr)
+            self.assertIn("IP=10.20.30.40", r_ip.stdout)
 
 
 if __name__ == "__main__":

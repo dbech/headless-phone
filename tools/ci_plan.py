@@ -68,6 +68,30 @@ ARCH_ONLY_PACKAGE_PATHS = frozenset({
 CHECKS_ONLY_PACKAGE_PATHS = frozenset({
     "packages/btop/update_upstream.py",
 })
+SHARED_BIONIC_RUNTIME_PATHS = frozenset({
+    "tools/_bionic_common.sh",
+    "tools/_bionic_common.h",
+})
+SHARED_RUNTIME_FILE_CONSUMERS: dict[str, tuple[str, ...]] = {
+    "tools/lm/shim_log.c": ("lm", "tpu"),
+    "tools/sensors/shim_nobinder.c": ("sensors", "gnss"),
+}
+ROOTFS_BOTH_ACTIONS = (
+    ".github/actions/prepare-boot-bundle/",
+    ".github/actions/scripts/verify-rootfs-image.sh",
+    ".github/actions/scripts/fetch-live-btop.sh",
+)
+ARCH_ONLY_ACTIONS = (
+    ".github/actions/build-rootfs-arch/",
+    ".github/actions/scripts/verify-arch-release-sources.sh",
+)
+CHECKS_ONLY_ACTIONS = (
+    ".github/actions/publish-r2-repo/",
+    ".github/actions/scripts/stage-dedup.sh",
+    ".github/actions/scripts/btop-ci-build.sh",
+    ".github/actions/scripts/gh-btop-lookup.py",
+    ".github/actions/scripts/alarm-chroot.sh",
+)
 
 
 @dataclass(frozen=True)
@@ -508,33 +532,6 @@ def build_rootfs_matrix(
     return entries
 
 
-def classify_changed_files(
-    changed_files: list[str],
-    verified_devices: list[str],
-    infos: dict[str, DeviceInfo],
-    *,
-    event: str,
-    versions_diff: str | None = None,
-    verified_arch_devices: list[str] | None = None,
-    ci_yml_diff: str | None = None,
-    ci_yml_text: str | None = None,
-    base_ci_yml_text: str | None = None,
-) -> tuple[list[str], list[str], list[str]]:
-    """Map changed repo paths to ordered `(kernel_devices, rootfs_devices, reasons)`."""
-    kernel_devices, rootfs_devices, _, reasons = classify_changed_files_full(
-        changed_files,
-        verified_devices,
-        infos,
-        event=event,
-        versions_diff=versions_diff,
-        verified_arch_devices=verified_arch_devices,
-        ci_yml_diff=ci_yml_diff,
-        ci_yml_text=ci_yml_text,
-        base_ci_yml_text=base_ci_yml_text,
-    )
-    return kernel_devices, rootfs_devices, reasons
-
-
 def classify_changed_files_by_distro(
     changed_files: list[str],
     verified_devices: list[str],
@@ -735,7 +732,11 @@ def classify_changed_files_by_distro(
             continue
         if parts[0] == "apt":
             distro_sets[reg.default_distro].update(verified_by_distro[reg.default_distro])
-            add_reason("apt/: Debian rootfs-only for all verified devices")
+            if path == "apt/repo_common.py" and "arch" in distro_sets and verified_by_distro.get("arch"):
+                distro_sets["arch"].update(verified_by_distro["arch"])
+                add_reason("apt/repo_common.py: Debian & Arch rootfs-only for verified devices")
+            else:
+                add_reason("apt/: Debian rootfs-only for all verified devices")
             continue
         if parts[0] == "pacman":
             if "arch" in distro_sets and verified_by_distro.get("arch"):
@@ -761,16 +762,29 @@ def classify_changed_files_by_distro(
                 mark_all_verified_distros()
                 add_reason(f"tools/ci_plan.py: kernel {targets} + all verified rootfs")
                 continue
+            if path in SHARED_BIONIC_RUNTIME_PATHS:
+                devs = [d for d in verified_devices if infos[d].runtimes]
+                mark_all_distros_for_devices(devs)
+                add_reason(f"{path}: shared bionic runtime -> rootfs-only for {devs}")
+                continue
             if parts[1] in RUNTIME_SUBSYSTEMS:
                 subsys = parts[1]
-                # tools/lm/build.sh compiles shared shims from tools/tpu/.
-                needed = ("tpu", "lm") if subsys == "tpu" else (subsys,)
+                # Cross-subsystem shared runtime files:
+                #   - tools/lm/build.sh compiles shared shims from tools/tpu/
+                #   - tools/tpu/build.sh compiles tools/lm/shim_log.c
+                #   - tools/gnss/build.sh compiles tools/sensors/shim_nobinder.c
+                if path in SHARED_RUNTIME_FILE_CONSUMERS:
+                    needed = SHARED_RUNTIME_FILE_CONSUMERS[path]
+                elif subsys == "tpu":
+                    needed = ("tpu", "lm")
+                else:
+                    needed = (subsys,)
                 devs = [d for d in verified_devices if any(r in infos[d].runtimes for r in needed)]
                 mark_all_distros_for_devices(devs)
                 add_reason(f"tools/{subsys}/: rootfs-only for {devs}")
                 continue
 
-        # 7. CI workflow and rootfs composite actions
+        # 7. CI workflow and composite actions
         if path.startswith(".github/actions/"):
             matched_distro_action = False
             for d in reg.order:
@@ -784,9 +798,17 @@ def classify_changed_files_by_distro(
                     break
             if matched_distro_action:
                 continue
-            if path.startswith(".github/actions/build-rootfs/"):
+            if path.startswith(ARCH_ONLY_ACTIONS):
+                if "arch" in distro_sets and verified_by_distro.get("arch"):
+                    distro_sets["arch"].update(verified_by_distro["arch"])
+                    add_reason(f"{path}: Arch rootfs-only for {verified_by_distro['arch']}")
+                continue
+            if path.startswith(".github/actions/build-rootfs/") or path.startswith(ROOTFS_BOTH_ACTIONS):
                 mark_all_verified_distros()
-                add_reason(".github/actions/build-rootfs/: rootfs-only for all verified distros")
+                add_reason(f"{path}: rootfs-only for all verified distros")
+                continue
+            if path.startswith(CHECKS_ONLY_ACTIONS):
+                add_reason(f"{path}: release/repo-only GitHub action (0 kernels, 0 rootfs)")
                 continue
             targets = rep_devices if is_pr else verified_devices
             kernel_set.update(targets)
@@ -901,10 +923,6 @@ def _git_file_at_ref(repo_root: pathlib.Path, ref: str, rel_path: str) -> str | 
     return res.stdout
 
 
-def _git_versions_diff(repo_root: pathlib.Path, base_ref: str, head_ref: str) -> str | None:
-    return _git_file_diff(repo_root, base_ref, head_ref, "kernel/VERSIONS.env")
-
-
 def _git_ref_exists(repo_root: pathlib.Path, ref: str) -> bool:
     if not ref or ref == "0000000000000000000000000000000000000000":
         return False
@@ -1017,7 +1035,7 @@ def plan_automatic_ci(
                 registry=reg,
             )
         if "kernel/VERSIONS.env" in changed_files and versions_diff is None:
-            versions_diff = _git_versions_diff(repo_root, base_ref, "HEAD")
+            versions_diff = _git_file_diff(repo_root, base_ref, "HEAD", "kernel/VERSIONS.env")
         if ".github/workflows/ci.yml" in changed_files:
             if ci_yml_diff is None:
                 ci_yml_diff = _git_file_diff(repo_root, base_ref, "HEAD", ".github/workflows/ci.yml")
@@ -1137,12 +1155,6 @@ def plan_dispatch_ci(
             )
 
     effective_package_sources = bool(package_sources) or ref.startswith("refs/tags/v")
-    has_non_default = any(distro_devices[d] for d in reg.non_default_distros)
-    if not effective_package_sources and has_non_default:
-        raise ValueError(
-            f"workflow_dispatch with distro={target_distro} requires package_sources=true "
-            "so non-default rootfs jobs receive the matching boot-bundle artifact."
-        )
 
     return _format_plan_result(
         kernel_devices,

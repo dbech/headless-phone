@@ -35,6 +35,8 @@ fi
 source "${VERSIONS_ENV}"
 # shellcheck source=/dev/null
 source "${DEVICE_ENV}"
+# shellcheck source=../kernel/build.sh
+source "${REPO_ROOT}/kernel/build.sh"
 
 OUT_DIR="${OUT_DIR:-${REPO_ROOT}/out/${DEVICE}}"
 KERNEL_DIR="${OUT_DIR}/kernel"
@@ -146,30 +148,29 @@ if [[ "${HAS_DTBO}" == "1" ]]; then
   fi
 fi
 
-if [[ -z "${MKBOOTIMG:-}" ]]; then
+HAS_ANY_VENDOR_BOOT="0"
+if [[ "${HAS_VENDOR_BOOT}" == "1" || "${HAS_VENDOR_KERNEL_BOOT}" == "1" ]]; then
+  HAS_ANY_VENDOR_BOOT="1"
+fi
+
+find_bootimg_tool() {
+  local script_name="$1" bin_name="$2"
+  local cand
   for cand in \
-    "${KERNEL_DIR}/mkbootimg/mkbootimg.py" \
-    "/opt/headless-phone/mkbootimg/mkbootimg.py" \
-    "${REPO_ROOT}/build/tools/mkbootimg/mkbootimg.py" \
-    "$(command -v mkbootimg 2>/dev/null || true)"; do
+    "${KERNEL_DIR}/mkbootimg/${script_name}" \
+    "/opt/headless-phone/mkbootimg/${script_name}" \
+    "${REPO_ROOT}/build/tools/mkbootimg/${script_name}" \
+    "$(command -v "${bin_name}" 2>/dev/null || true)"; do
     if [[ -n "${cand}" && -f "${cand}" ]]; then
-      MKBOOTIMG="${cand}"
-      break
+      printf '%s' "${cand}"
+      return 0
     fi
   done
-fi
-if [[ -z "${UNPACK_BOOTIMG:-}" ]]; then
-  for cand in \
-    "${KERNEL_DIR}/mkbootimg/unpack_bootimg.py" \
-    "/opt/headless-phone/mkbootimg/unpack_bootimg.py" \
-    "${REPO_ROOT}/build/tools/mkbootimg/unpack_bootimg.py" \
-    "$(command -v unpack_bootimg 2>/dev/null || true)"; do
-    if [[ -n "${cand}" && -f "${cand}" ]]; then
-      UNPACK_BOOTIMG="${cand}"
-      break
-    fi
-  done
-fi
+  return 0
+}
+
+MKBOOTIMG="${MKBOOTIMG:-$(find_bootimg_tool mkbootimg.py mkbootimg)}"
+UNPACK_BOOTIMG="${UNPACK_BOOTIMG:-$(find_bootimg_tool unpack_bootimg.py unpack_bootimg)}"
 
 if [[ -z "${MKBOOTIMG:-}" || ! -f "${MKBOOTIMG}" ]]; then
   echo "ERROR: mkbootimg not found (set MKBOOTIMG or install mkbootimg)" >&2
@@ -239,19 +240,48 @@ if [[ ! -f "${KERNEL_DIR}/${KERNEL_IMAGE}" ]]; then
   exit 1
 fi
 
-run_mkbootimg() {
-  if [[ "${MKBOOTIMG}" == *.py ]]; then
-    python3 "${MKBOOTIMG}" "$@"
+run_bootimg_tool() {
+  local tool="$1"
+  shift
+  if [[ "${tool}" == *.py ]]; then
+    python3 "${tool}" "$@"
   else
-    "${MKBOOTIMG}" "$@"
+    "${tool}" "$@"
   fi
 }
 
-run_unpack_bootimg() {
-  if [[ "${UNPACK_BOOTIMG}" == *.py ]]; then
-    python3 "${UNPACK_BOOTIMG}" "$@"
-  else
-    "${UNPACK_BOOTIMG}" "$@"
+run_depmod() {
+  local root_dir="$1" mod_dir="$2" ko_count="$3" label="$4" check_unknown="$5" allow_empty="$6"
+  local depmod_args=(-b "${root_dir}" -a)
+  if [[ -f "${KERNEL_DIR}/System.map" ]]; then
+    depmod_args+=(-e -F "${KERNEL_DIR}/System.map")
+  fi
+  if [[ "${ko_count}" -eq 0 ]]; then
+    if [[ "${allow_empty}" == "1" && -n "${DEPMOD_BIN}" ]]; then
+      "${DEPMOD_BIN}" "${depmod_args[@]}" "${KVER}" >/dev/null 2>&1 || : > "${mod_dir}/modules.dep"
+    else
+      : > "${mod_dir}/modules.dep"
+    fi
+    return 0
+  fi
+  if [[ -z "${DEPMOD_BIN}" ]]; then
+    echo "ERROR: depmod not found (install kmod) — cannot index ${ko_count} kernel module(s)" >&2
+    exit 1
+  fi
+  local rc=0 err=""
+  err="$("${DEPMOD_BIN}" "${depmod_args[@]}" "${KVER}" 2>&1)" || rc=$?
+  if [[ "${check_unknown}" == "1" ]] && grep -qi "needs unknown symbol" <<< "${err}"; then
+    echo "ERROR: unresolved module symbols ${label}:" >&2
+    echo "${err}" >&2
+    exit 1
+  fi
+  if [[ "${rc}" -ne 0 || ! -f "${mod_dir}/modules.dep" ]] || grep -Eq '^depmod: ERROR:' <<< "${err}"; then
+    echo "ERROR: depmod failed (rc=${rc}) ${label} (${ko_count} module(s)):" >&2
+    [[ -n "${err}" ]] && echo "${err}" >&2
+    exit 1
+  fi
+  if [[ "${check_unknown}" != "1" && -n "${err}" ]]; then
+    echo "${err}"
   fi
 }
 
@@ -282,7 +312,10 @@ esac
 rm -rf "${STAGE_DIR}" "${BOOT_OUT}"
 mkdir -p "${STAGE_DIR}/generic" "${STAGE_DIR}/vendor" "${STAGE_DIR}/all-modules" "${BOOT_OUT}"
 
-# Detect kernel release string (vermagic) from kernel.release, nested lib/modules/*, or a flat .ko.
+MODINFO_BIN="$(resolve_kmod_tool modinfo)"
+DEPMOD_BIN="$(resolve_kmod_tool depmod)"
+
+# Detect kernel release string (vermagic) from kernel.release, nested lib/modules/*, or any .ko/.ko.* module.
 KVER=""
 if [[ -f "${KERNEL_DIR}/kernel.release" ]]; then
   KVER="$(tr -d '[:space:]' < "${KERNEL_DIR}/kernel.release")"
@@ -290,20 +323,14 @@ fi
 if [[ -z "${KVER}" && -d "${KERNEL_DIR}/lib/modules" ]]; then
   KVER="$(find "${KERNEL_DIR}/lib/modules" -mindepth 1 -maxdepth 1 -type d -printf '%f\n' | head -n 1 || true)"
 fi
-SAMPLE_KO="$(find "${KERNEL_DIR}" -maxdepth 1 -name '*.ko' -print -quit 2>/dev/null || true)"
-if [[ -z "${KVER}" && -n "${SAMPLE_KO}" ]]; then
-  KVER="$(modinfo -F vermagic "${SAMPLE_KO}" | awk '{print $1}')"
-fi
-if [[ -z "${KVER}" && -d "${KERNEL_DIR}/lib/modules" ]]; then
-  SAMPLE_KO="$(find "${KERNEL_DIR}/lib/modules" -name '*.ko' -print -quit 2>/dev/null || true)"
-  if [[ -n "${SAMPLE_KO}" ]]; then
-    KVER="$(modinfo -F vermagic "${SAMPLE_KO}" | awk '{print $1}')"
-  fi
-fi
 if [[ -z "${KVER}" ]]; then
-  SAMPLE_KO="$(find "${KERNEL_DIR}" -type f -name '*.ko' -print -quit 2>/dev/null || true)"
+  SAMPLE_KO="$(find "${KERNEL_DIR}" -type f \( -name '*.ko' -o -name '*.ko.*' \) -print -quit 2>/dev/null || true)"
   if [[ -n "${SAMPLE_KO}" ]]; then
-    KVER="$(modinfo -F vermagic "${SAMPLE_KO}" | awk '{print $1}')"
+    if [[ -z "${MODINFO_BIN}" ]]; then
+      echo "ERROR: modinfo not found (install kmod) — cannot determine kernel release from ${SAMPLE_KO}" >&2
+      exit 1
+    fi
+    KVER="$("${MODINFO_BIN}" -F vermagic "${SAMPLE_KO}" | awk '{print $1}')"
   fi
 fi
 if [[ -z "${KVER}" ]]; then
@@ -325,50 +352,40 @@ if [[ -d "${KERNEL_DIR}/lib/modules/${KVER}" ]]; then
   rm -f "${ALL_MOD_DIR}/build" "${ALL_MOD_DIR}/source"
 fi
 shopt -s nullglob
-FLAT_KOS=("${KERNEL_DIR}"/*.ko)
+FLAT_KOS=("${KERNEL_DIR}"/*.ko "${KERNEL_DIR}"/*.ko.*)
 shopt -u nullglob
 if [[ "${#FLAT_KOS[@]}" -gt 0 ]]; then
   cp -a "${FLAT_KOS[@]}" "${ALL_MOD_DIR}/"
 fi
-# Also collect nested .ko files if Kleaf stages modules under subdirs outside lib/modules.
+# Also collect nested .ko/.ko.* files if Kleaf stages modules under subdirs outside lib/modules.
 while IFS= read -r nested_ko; do
   [[ -z "${nested_ko}" ]] && continue
   base_ko="$(basename "${nested_ko}")"
   if [[ ! -f "${ALL_MOD_DIR}/${base_ko}" ]]; then
     cp -a "${nested_ko}" "${ALL_MOD_DIR}/${base_ko}"
   fi
-done < <(find "${KERNEL_DIR}" -mindepth 2 -not -path "${KERNEL_DIR}/lib/modules/*" -type f -name '*.ko' 2>/dev/null | sort || true)
+done < <(find "${KERNEL_DIR}" -mindepth 2 -not -path "${KERNEL_DIR}/lib/modules/*" -type f \( -name '*.ko' -o -name '*.ko.*' \) 2>/dev/null | sort || true)
 for bfile in modules.builtin modules.builtin.modinfo modules.order; do
   if [[ -f "${KERNEL_DIR}/${bfile}" && ! -f "${ALL_MOD_DIR}/${bfile}" ]]; then
     cp -a "${KERNEL_DIR}/${bfile}" "${ALL_MOD_DIR}/"
   fi
 done
-for meta in modules.load vendor_kernel_boot.modules.load system_dlkm.modules.load vendor_dlkm.modules.load vendor_dlkm.modules.blocklist init.insmod.*.cfg; do
-  for f in "${KERNEL_DIR}"/${meta}; do
-    if [[ -f "${f}" ]]; then
-      cp -a "${f}" "${ALL_MOD_DIR}/"
-    fi
-  done
+shopt -s nullglob
+for f in \
+  "${KERNEL_DIR}/modules.load" \
+  "${KERNEL_DIR}/vendor_kernel_boot.modules.load" \
+  "${KERNEL_DIR}/system_dlkm.modules.load" \
+  "${KERNEL_DIR}/vendor_dlkm.modules.load" \
+  "${KERNEL_DIR}/vendor_dlkm.modules.blocklist" \
+  "${KERNEL_DIR}"/init.insmod.*.cfg; do
+  if [[ -f "${f}" ]]; then
+    cp -a "${f}" "${ALL_MOD_DIR}/"
+  fi
 done
+shopt -u nullglob
 
 ALL_KO_COUNT="$(find "${ALL_MOD_DIR}" -type f \( -name '*.ko' -o -name '*.ko.*' \) | wc -l | tr -d '[:space:]')"
-DEPMOD_ARGS=(-b "${ALL_MOD_ROOT}" -a)
-if [[ -f "${KERNEL_DIR}/System.map" ]]; then
-  DEPMOD_ARGS+=(-e -F "${KERNEL_DIR}/System.map")
-fi
-if [[ "${ALL_KO_COUNT}" -gt 0 ]]; then
-  DEPMOD_RC=0
-  DEPMOD_ERR="$(depmod "${DEPMOD_ARGS[@]}" "${KVER}" 2>&1)" || DEPMOD_RC=$?
-  if [[ -n "${DEPMOD_ERR}" ]]; then
-    echo "${DEPMOD_ERR}"
-  fi
-  if [[ "${DEPMOD_RC}" -ne 0 || ! -f "${ALL_MOD_DIR}/modules.dep" ]] || grep -Eq '^depmod: ERROR:' <<< "${DEPMOD_ERR}"; then
-    echo "ERROR: depmod failed (rc=${DEPMOD_RC}) while indexing ${ALL_KO_COUNT} kernel module(s)" >&2
-    exit 1
-  fi
-else
-  : > "${ALL_MOD_DIR}/modules.dep"
-fi
+run_depmod "${ALL_MOD_ROOT}" "${ALL_MOD_DIR}" "${ALL_KO_COUNT}" "while indexing kernel modules" "0" "0"
 
 # ---------------------------------------------------------------------------
 # 2. Boot module closure (staged into VEN for v3/v4, or merged into GEN for v2)
@@ -479,31 +496,13 @@ for bfile in modules.builtin modules.builtin.modinfo modules.order; do
 done
 
 VEN_KO_COUNT="$(find "${VEN_MOD_DIR}" -type f \( -name '*.ko' -o -name '*.ko.*' \) | wc -l | tr -d '[:space:]')"
-VEN_DEPMOD_ARGS=(-b "${VEN}" -a)
-if [[ -f "${KERNEL_DIR}/System.map" ]]; then
-  VEN_DEPMOD_ARGS+=(-e -F "${KERNEL_DIR}/System.map")
-fi
-if [[ "${VEN_KO_COUNT}" -gt 0 ]]; then
-  VEN_DEPMOD_RC=0
-  VEN_DEPMOD_ERR="$(depmod "${VEN_DEPMOD_ARGS[@]}" "${KVER}" 2>&1)" || VEN_DEPMOD_RC=$?
-  if grep -qi "needs unknown symbol" <<< "${VEN_DEPMOD_ERR}"; then
-    echo "ERROR: unresolved module symbols in boot ramdisk:" >&2
-    echo "${VEN_DEPMOD_ERR}" >&2
-    exit 1
-  fi
-  if [[ "${VEN_DEPMOD_RC}" -ne 0 || ! -f "${VEN_MOD_DIR}/modules.dep" ]] || grep -Eq '^depmod: ERROR:' <<< "${VEN_DEPMOD_ERR}"; then
-    echo "ERROR: depmod failed (rc=${VEN_DEPMOD_RC}) for boot ramdisk (${VEN_KO_COUNT} module(s)):" >&2
-    echo "${VEN_DEPMOD_ERR}" >&2
-    exit 1
-  fi
-else
-  depmod "${VEN_DEPMOD_ARGS[@]}" "${KVER}" >/dev/null 2>&1 || : > "${VEN_MOD_DIR}/modules.dep"
-fi
+run_depmod "${VEN}" "${VEN_MOD_DIR}" "${VEN_KO_COUNT}" "for boot ramdisk" "1" "1"
 chmod 0755 "${VEN}" "${VEN}/lib" "${VEN}/lib/modules" "${VEN_MOD_DIR}"
 
 # ---------------------------------------------------------------------------
 # 3. Generic ramdisk: /dev/console node + static arm64 BusyBox + /init
-#    (for Header v2, also merges boot modules directly into the single ramdisk)
+#    (for single-ramdisk layouts like Header v2 or Header v4 BOOT_SHIM without
+#     vendor_boot, also merges boot modules directly into this ramdisk)
 # ---------------------------------------------------------------------------
 GEN="${STAGE_DIR}/generic"
 mkdir -p "${GEN}/bin" "${GEN}/sbin" "${GEN}/etc" "${GEN}/proc" "${GEN}/sys" "${GEN}/dev" "${GEN}/run" "${GEN}/mnt/root"
@@ -549,8 +548,9 @@ chmod 0644 "${GEN}/etc/headless-kver"
 printf '%s\n' "${ROOTFS_LABEL}" > "${GEN}/etc/headless-root-label"
 chmod 0644 "${GEN}/etc/headless-root-label"
 
-if [[ "${BOOT_HEADER_VERSION}" -lt 3 ]]; then
-  # Header v2 has a single ramdisk in boot.img: merge boot modules directly into GEN.
+if [[ "${HAS_ANY_VENDOR_BOOT}" == "0" ]]; then
+  # Single-ramdisk layout (Header v2 or Header v4 BOOT_SHIM without vendor_boot):
+  # merge staged boot modules directly into GEN so Stage 1 modules are never dropped.
   cp -a "${VEN}/lib" "${GEN}/"
 fi
 
@@ -601,21 +601,17 @@ compress_ramdisk < "${STAGE_DIR}/generic.cpio" > "${STAGE_DIR}/generic_ramdisk.c
 # 4. Concatenate DTBs + prepare cmdline & bootconfig
 # ---------------------------------------------------------------------------
 DTB_CAT="${STAGE_DIR}/dtb.img"
-HAS_DTB_PAYLOAD="0"
 : > "${DTB_CAT}"
-if [[ -n "${DTB_FILES:-}" ]]; then
-  for dtb in ${DTB_FILES}; do
-    if [[ -f "${KERNEL_DIR}/${dtb}" ]]; then
-      cat "${KERNEL_DIR}/${dtb}" >> "${DTB_CAT}"
-    elif [[ -f "${KERNEL_DIR}/dtbs/${dtb}" ]]; then
-      cat "${KERNEL_DIR}/dtbs/${dtb}" >> "${DTB_CAT}"
-    else
-      echo "ERROR: missing DTB ${KERNEL_DIR}/${dtb}" >&2
-      exit 1
-    fi
-  done
-  HAS_DTB_PAYLOAD="1"
-fi
+for dtb in ${DTB_FILES}; do
+  if [[ -f "${KERNEL_DIR}/${dtb}" ]]; then
+    cat "${KERNEL_DIR}/${dtb}" >> "${DTB_CAT}"
+  elif [[ -f "${KERNEL_DIR}/dtbs/${dtb}" ]]; then
+    cat "${KERNEL_DIR}/dtbs/${dtb}" >> "${DTB_CAT}"
+  else
+    echo "ERROR: missing DTB ${KERNEL_DIR}/${dtb}" >&2
+    exit 1
+  fi
+done
 
 FINAL_CMDLINE="${KERNEL_CMDLINE} headless.root_part=${ROOTFS_PARTITION}"
 if [[ -n "${ROOTFS_LABEL:-}" && "${ROOTFS_LABEL}" != "headless-root" ]]; then
@@ -641,67 +637,8 @@ printf '%s\n' "${VENDOR_BOOTCONFIG:-}" > "${BOOTCONFIG_FILE}"
 # 4b. Mandatory vermagic verification across ALL modules + packed kernel payload
 # ---------------------------------------------------------------------------
 if [[ "${ALL_KO_COUNT}" -gt 0 ]]; then
-  MODINFO_BIN="$(command -v modinfo 2>/dev/null || true)"
-  if [[ -z "${MODINFO_BIN}" && -x /usr/sbin/modinfo ]]; then
-    MODINFO_BIN="/usr/sbin/modinfo"
-  elif [[ -z "${MODINFO_BIN}" && -x /sbin/modinfo ]]; then
-    MODINFO_BIN="/sbin/modinfo"
-  fi
-  if [[ -z "${MODINFO_BIN}" ]]; then
-    echo "ERROR: modinfo not found (install kmod) — cannot verify vermagic for ${ALL_KO_COUNT} kernel module(s)" >&2
-    exit 1
-  fi
-
-  EXPECTED_VM=""
-  VM_MISMATCH=0
-  while IFS= read -r ko_path; do
-    ko_vm="$("${MODINFO_BIN}" -F vermagic "${ko_path}" 2>/dev/null | sed 's/[[:space:]]*$//' || true)"
-    if [[ -z "${ko_vm}" ]]; then
-      echo "ERROR: empty vermagic in module $(basename "${ko_path}")" >&2
-      VM_MISMATCH=$((VM_MISMATCH + 1))
-    elif [[ "${ko_vm%% *}" != "${KVER}" ]]; then
-      echo "ERROR: module $(basename "${ko_path}") vermagic release '${ko_vm%% *}' != KVER '${KVER}'" >&2
-      VM_MISMATCH=$((VM_MISMATCH + 1))
-    elif [[ -z "${EXPECTED_VM}" ]]; then
-      EXPECTED_VM="${ko_vm}"
-    elif [[ "${ko_vm}" != "${EXPECTED_VM}" ]]; then
-      echo "ERROR: module vermagic mismatch in $(basename "${ko_path}"): '${ko_vm}' != '${EXPECTED_VM}'" >&2
-      VM_MISMATCH=$((VM_MISMATCH + 1))
-    fi
-  done < <(find "${ALL_MOD_DIR}" -type f \( -name '*.ko' -o -name '*.ko.*' \) | sort)
-  if [[ "${VM_MISMATCH}" -gt 0 || -z "${EXPECTED_VM}" ]]; then
-    echo "ERROR: ${VM_MISMATCH}/${ALL_KO_COUNT} module(s) have invalid or mismatched vermagic (refusing to pack)" >&2
-    exit 1
-  fi
-
-  PACKED_KERNEL="${KERNEL_DIR}/${KERNEL_IMAGE}"
-  case "${KERNEL_IMAGE}" in
-    *.lz4)
-      if ! lz4 -dc "${PACKED_KERNEL}" | grep -aF -- "${EXPECTED_VM}" >/dev/null; then
-        echo "ERROR: packed kernel ${PACKED_KERNEL} does not match module vermagic '${EXPECTED_VM}'" >&2
-        exit 1
-      fi
-      ;;
-    *.gz)
-      if ! gzip -dc "${PACKED_KERNEL}" | grep -aF -- "${EXPECTED_VM}" >/dev/null; then
-        echo "ERROR: packed kernel ${PACKED_KERNEL} does not match module vermagic '${EXPECTED_VM}'" >&2
-        exit 1
-      fi
-      ;;
-    *.zst)
-      if ! zstd -dc "${PACKED_KERNEL}" | grep -aF -- "${EXPECTED_VM}" >/dev/null; then
-        echo "ERROR: packed kernel ${PACKED_KERNEL} does not match module vermagic '${EXPECTED_VM}'" >&2
-        exit 1
-      fi
-      ;;
-    *)
-      if ! grep -aF -- "${EXPECTED_VM}" "${PACKED_KERNEL}" >/dev/null; then
-        echo "ERROR: packed kernel ${PACKED_KERNEL} does not match module vermagic '${EXPECTED_VM}'" >&2
-        exit 1
-      fi
-      ;;
-  esac
-  echo "  vermagic verified    : ${EXPECTED_VM} (${ALL_KO_COUNT} module(s) + ${KERNEL_IMAGE})"
+  verify_kernel_vermagic "${ALL_MOD_DIR}" "${KERNEL_DIR}/${KERNEL_IMAGE}" "${KVER}"
+  echo "  vermagic verified    : ${VERIFIED_VERMAGIC} (${VERIFIED_KO_COUNT} module(s) + ${KERNEL_IMAGE})"
 fi
 
 # ---------------------------------------------------------------------------
@@ -723,31 +660,58 @@ if [[ "${BOOT_HEADER_VERSION}" -lt 3 ]]; then
     --cmdline "${FINAL_CMDLINE}"
     --os_version "${OS_VERSION}"
     --os_patch_level "${OS_PATCH_LEVEL}"
+    --dtb "${DTB_CAT}"
+    --dtb_offset "${DTB_OFFSET}"
     --output "${BOOT_OUT}/boot.img"
   )
-  if [[ "${BOOT_HEADER_VERSION}" -eq 2 && "${HAS_DTB_PAYLOAD}" == "1" ]]; then
-    BOOT_ARGS+=(--dtb "${DTB_CAT}" --dtb_offset "${DTB_OFFSET}")
-  fi
-  run_mkbootimg "${BOOT_ARGS[@]}"
+  run_bootimg_tool "${MKBOOTIMG}" "${BOOT_ARGS[@]}"
   MANIFEST_ENTRIES+=("boot:boot.img")
 else
-  # Header v3 / v4: build vendor DLKM + minimal platform ramdisks
-  (
-    cd "${VEN}"
-    find . -mindepth 1 -printf '%P\0' | LC_ALL=C sort -z | cpio --null -o -H newc --owner 0:0 --quiet
-  ) | compress_ramdisk > "${STAGE_DIR}/vendor_dlkm_ramdisk.cpio.${RD_EXT}"
+  if [[ "${HAS_INIT_BOOT}" == "1" ]]; then
+    run_bootimg_tool "${MKBOOTIMG}" \
+      --header_version "${BOOT_HEADER_VERSION}" \
+      --kernel "${BOOT_KERNEL}" \
+      --os_version "${OS_VERSION}" \
+      --os_patch_level "${OS_PATCH_LEVEL}" \
+      --output "${BOOT_OUT}/boot.img"
+    MANIFEST_ENTRIES+=("boot:boot.img")
 
-  PLAT="${STAGE_DIR}/platform"
-  mkdir -p "${PLAT}/first_stage_ramdisk"
-  chmod 0755 "${PLAT}" "${PLAT}/first_stage_ramdisk"
-  (
-    cd "${PLAT}"
-    find . -mindepth 1 -printf '%P\0' | LC_ALL=C sort -z | cpio --null -o -H newc --owner 0:0 --quiet
-  ) | compress_ramdisk > "${STAGE_DIR}/vendor_plat_ramdisk.cpio.${RD_EXT}"
+    run_bootimg_tool "${MKBOOTIMG}" \
+      --header_version "${BOOT_HEADER_VERSION}" \
+      --ramdisk "${STAGE_DIR}/generic_ramdisk.cpio.${RD_EXT}" \
+      --os_version "${OS_VERSION}" \
+      --os_patch_level "${OS_PATCH_LEVEL}" \
+      --output "${BOOT_OUT}/init_boot.img"
+    MANIFEST_ENTRIES+=("init_boot:init_boot.img")
+  else
+    run_bootimg_tool "${MKBOOTIMG}" \
+      --header_version "${BOOT_HEADER_VERSION}" \
+      --kernel "${BOOT_KERNEL}" \
+      --ramdisk "${STAGE_DIR}/generic_ramdisk.cpio.${RD_EXT}" \
+      --os_version "${OS_VERSION}" \
+      --os_patch_level "${OS_PATCH_LEVEL}" \
+      --output "${BOOT_OUT}/boot.img"
+    MANIFEST_ENTRIES+=("boot:boot.img")
+  fi
 
-  if [[ "${BOOT_HEADER_VERSION}" -ge 4 ]]; then
-    # Zero-pad v4 vendor ramdisk fragments to 16 bytes (>=4 trailing zeros for unlz4/gunzip boundary).
-    python3 - "${STAGE_DIR}/vendor_plat_ramdisk.cpio.${RD_EXT}" "${STAGE_DIR}/vendor_dlkm_ramdisk.cpio.${RD_EXT}" <<'PY'
+  if [[ "${HAS_ANY_VENDOR_BOOT}" == "1" ]]; then
+    # Header v3 / v4: build vendor DLKM + minimal platform ramdisks
+    (
+      cd "${VEN}"
+      find . -mindepth 1 -printf '%P\0' | LC_ALL=C sort -z | cpio --null -o -H newc --owner 0:0 --quiet
+    ) | compress_ramdisk > "${STAGE_DIR}/vendor_dlkm_ramdisk.cpio.${RD_EXT}"
+
+    PLAT="${STAGE_DIR}/platform"
+    mkdir -p "${PLAT}/first_stage_ramdisk"
+    chmod 0755 "${PLAT}" "${PLAT}/first_stage_ramdisk"
+    (
+      cd "${PLAT}"
+      find . -mindepth 1 -printf '%P\0' | LC_ALL=C sort -z | cpio --null -o -H newc --owner 0:0 --quiet
+    ) | compress_ramdisk > "${STAGE_DIR}/vendor_plat_ramdisk.cpio.${RD_EXT}"
+
+    if [[ "${BOOT_HEADER_VERSION}" -ge 4 ]]; then
+      # Zero-pad v4 vendor ramdisk fragments to 16 bytes (>=4 trailing zeros for unlz4/gunzip boundary).
+      python3 - "${STAGE_DIR}/vendor_plat_ramdisk.cpio.${RD_EXT}" "${STAGE_DIR}/vendor_dlkm_ramdisk.cpio.${RD_EXT}" <<'PY'
 import pathlib, sys
 for arg in sys.argv[1:]:
     p = pathlib.Path(arg)
@@ -757,111 +721,85 @@ for arg in sys.argv[1:]:
         pad += 16
     p.write_bytes(data + (b"\x00" * pad))
 PY
-  fi
-
-  if [[ "${HAS_INIT_BOOT}" == "1" ]]; then
-    run_mkbootimg \
-      --header_version "${BOOT_HEADER_VERSION}" \
-      --kernel "${BOOT_KERNEL}" \
-      --os_version "${OS_VERSION}" \
-      --os_patch_level "${OS_PATCH_LEVEL}" \
-      --output "${BOOT_OUT}/boot.img"
-    MANIFEST_ENTRIES+=("boot:boot.img")
-
-    run_mkbootimg \
-      --header_version "${BOOT_HEADER_VERSION}" \
-      --ramdisk "${STAGE_DIR}/generic_ramdisk.cpio.${RD_EXT}" \
-      --os_version "${OS_VERSION}" \
-      --os_patch_level "${OS_PATCH_LEVEL}" \
-      --output "${BOOT_OUT}/init_boot.img"
-    MANIFEST_ENTRIES+=("init_boot:init_boot.img")
-  else
-    run_mkbootimg \
-      --header_version "${BOOT_HEADER_VERSION}" \
-      --kernel "${BOOT_KERNEL}" \
-      --ramdisk "${STAGE_DIR}/generic_ramdisk.cpio.${RD_EXT}" \
-      --os_version "${OS_VERSION}" \
-      --os_patch_level "${OS_PATCH_LEVEL}" \
-      --output "${BOOT_OUT}/boot.img"
-    MANIFEST_ENTRIES+=("boot:boot.img")
-  fi
-
-  pack_vendor_boot_image() {
-    local out_img="$1"
-    local mode="$2" # full | dlkm_only | plat_cmdline | vkb_dtb_only
-    local vargs=(
-      --header_version "${BOOT_HEADER_VERSION}"
-      --pagesize "${VENDOR_BOOT_PAGESIZE}"
-      --base "${KERNEL_BASE}"
-      --kernel_offset "${KERNEL_OFFSET}"
-      --ramdisk_offset "${RAMDISK_OFFSET}"
-      --tags_offset "${TAGS_OFFSET}"
-      --dtb_offset "${DTB_OFFSET}"
-    )
-    if [[ "${HAS_DTB_PAYLOAD}" == "1" && "${mode}" != "plat_cmdline" ]]; then
-      vargs+=(--dtb "${DTB_CAT}")
     fi
-    if [[ "${mode}" != "vkb_dtb_only" ]]; then
-      vargs+=(--vendor_cmdline "${FINAL_CMDLINE}")
-    fi
-    if [[ "${BOOT_HEADER_VERSION}" -ge 4 ]]; then
+
+    pack_vendor_boot_image() {
+      local out_img="$1"
+      local mode="$2" # full | dlkm_only | plat_cmdline | vkb_dtb_only
+      local vargs=(
+        --header_version "${BOOT_HEADER_VERSION}"
+        --pagesize "${VENDOR_BOOT_PAGESIZE}"
+        --base "${KERNEL_BASE}"
+        --kernel_offset "${KERNEL_OFFSET}"
+        --ramdisk_offset "${RAMDISK_OFFSET}"
+        --tags_offset "${TAGS_OFFSET}"
+        --dtb_offset "${DTB_OFFSET}"
+      )
+      if [[ "${mode}" != "plat_cmdline" ]]; then
+        vargs+=(--dtb "${DTB_CAT}")
+      fi
       if [[ "${mode}" != "vkb_dtb_only" ]]; then
-        vargs+=(--vendor_bootconfig "${BOOTCONFIG_FILE}")
+        vargs+=(--vendor_cmdline "${FINAL_CMDLINE}")
       fi
-      if [[ "${mode}" == "full" || "${mode}" == "plat_cmdline" ]]; then
-        vargs+=(
-          --ramdisk_type platform
-          --ramdisk_name ""
-          --vendor_ramdisk_fragment "${STAGE_DIR}/vendor_plat_ramdisk.cpio.${RD_EXT}"
-        )
-      fi
-      if [[ "${mode}" == "full" || "${mode}" == "dlkm_only" ]]; then
-        if [[ "${mode}" == "full" && "${VENDOR_BOOT_SINGLE_PLATFORM_RAMDISK}" == "1" && "${VEN_KO_COUNT}" -eq 0 ]]; then
-          echo "  vendor_boot ramdisk  : single platform fragment (0 boot modules)"
-        else
+      if [[ "${BOOT_HEADER_VERSION}" -ge 4 ]]; then
+        if [[ "${mode}" != "vkb_dtb_only" ]]; then
+          vargs+=(--vendor_bootconfig "${BOOTCONFIG_FILE}")
+        fi
+        if [[ "${mode}" == "full" || "${mode}" == "plat_cmdline" ]]; then
           vargs+=(
-            --ramdisk_type dlkm
-            --ramdisk_name "dlkm"
+            --ramdisk_type platform
+            --ramdisk_name ""
+            --vendor_ramdisk_fragment "${STAGE_DIR}/vendor_plat_ramdisk.cpio.${RD_EXT}"
+          )
+        fi
+        if [[ "${mode}" == "full" || "${mode}" == "dlkm_only" ]]; then
+          if [[ "${mode}" == "full" && "${VENDOR_BOOT_SINGLE_PLATFORM_RAMDISK}" == "1" && "${VEN_KO_COUNT}" -eq 0 ]]; then
+            echo "  vendor_boot ramdisk  : single platform fragment (0 boot modules)"
+          else
+            vargs+=(
+              --ramdisk_type dlkm
+              --ramdisk_name "dlkm"
+              --vendor_ramdisk_fragment "${STAGE_DIR}/vendor_dlkm_ramdisk.cpio.${RD_EXT}"
+            )
+          fi
+        elif [[ "${mode}" == "vkb_dtb_only" ]]; then
+          # Stock Pixel 10 (rango) vendor_kernel_boot packs early-boot modules as a single
+          # platform ramdisk fragment (type=1, name="") alongside DTB, with cmdline/bootconfig
+          # carried in vendor_boot.img.
+          vargs+=(
+            --ramdisk_type platform
+            --ramdisk_name ""
             --vendor_ramdisk_fragment "${STAGE_DIR}/vendor_dlkm_ramdisk.cpio.${RD_EXT}"
           )
         fi
-      elif [[ "${mode}" == "vkb_dtb_only" ]]; then
-        # Stock Pixel 10 (rango) vendor_kernel_boot packs early-boot modules as a single
-        # platform ramdisk fragment (type=1, name="") alongside DTB, with cmdline/bootconfig
-        # carried in vendor_boot.img.
-        vargs+=(
-          --ramdisk_type platform
-          --ramdisk_name ""
-          --vendor_ramdisk_fragment "${STAGE_DIR}/vendor_dlkm_ramdisk.cpio.${RD_EXT}"
-        )
+      else
+        vargs+=(--vendor_ramdisk "${STAGE_DIR}/vendor_dlkm_ramdisk.cpio.${RD_EXT}")
+      fi
+      vargs+=(--vendor_boot "${out_img}")
+      run_bootimg_tool "${MKBOOTIMG}" "${vargs[@]}"
+    }
+
+    if [[ "${HAS_VENDOR_KERNEL_BOOT}" == "1" ]]; then
+      if [[ "${HAS_VENDOR_BOOT}" == "1" ]]; then
+        # Split 5-partition Pixel 10 layout (verified against stock rango headers):
+        #   - vendor_boot.img        : platform ramdisk + cmdline + bootconfig (no DTB)
+        #   - vendor_kernel_boot.img : DTB + boot modules ramdisk (no cmdline/bootconfig)
+        pack_vendor_boot_image "${BOOT_OUT}/vendor_boot.img" "plat_cmdline"
+        MANIFEST_ENTRIES+=("vendor_boot:vendor_boot.img")
+        pack_vendor_boot_image "${BOOT_OUT}/vendor_kernel_boot.img" "vkb_dtb_only"
+        MANIFEST_ENTRIES+=("vendor_kernel_boot:vendor_kernel_boot.img")
+      else
+        pack_vendor_boot_image "${BOOT_OUT}/vendor_kernel_boot.img" "dlkm_only"
+        MANIFEST_ENTRIES+=("vendor_kernel_boot:vendor_kernel_boot.img")
       fi
     else
-      vargs+=(--vendor_ramdisk "${STAGE_DIR}/vendor_dlkm_ramdisk.cpio.${RD_EXT}")
-    fi
-    vargs+=(--vendor_boot "${out_img}")
-    run_mkbootimg "${vargs[@]}"
-  }
-
-  if [[ "${HAS_VENDOR_KERNEL_BOOT}" == "1" ]]; then
-    if [[ "${HAS_VENDOR_BOOT}" == "1" ]]; then
-      # Split 5-partition Pixel 10 layout (verified against stock rango headers):
-      #   - vendor_boot.img        : platform ramdisk + cmdline + bootconfig (no DTB)
-      #   - vendor_kernel_boot.img : DTB + boot modules ramdisk (no cmdline/bootconfig)
-      pack_vendor_boot_image "${BOOT_OUT}/vendor_boot.img" "plat_cmdline"
+      pack_vendor_boot_image "${BOOT_OUT}/vendor_boot.img" "full"
       MANIFEST_ENTRIES+=("vendor_boot:vendor_boot.img")
-      pack_vendor_boot_image "${BOOT_OUT}/vendor_kernel_boot.img" "vkb_dtb_only"
-      MANIFEST_ENTRIES+=("vendor_kernel_boot:vendor_kernel_boot.img")
-    else
-      pack_vendor_boot_image "${BOOT_OUT}/vendor_kernel_boot.img" "dlkm_only"
-      MANIFEST_ENTRIES+=("vendor_kernel_boot:vendor_kernel_boot.img")
     fi
-  elif [[ "${HAS_VENDOR_BOOT}" == "1" ]]; then
-    pack_vendor_boot_image "${BOOT_OUT}/vendor_boot.img" "full"
-    MANIFEST_ENTRIES+=("vendor_boot:vendor_boot.img")
   fi
 fi
 
-if [[ "${HAS_DTBO}" == "1" && -n "${DTBO_FILE:-}" ]]; then
+if [[ "${HAS_DTBO}" == "1" ]]; then
   if [[ ! -f "${KERNEL_DIR}/${DTBO_FILE}" ]]; then
     echo "ERROR: DTBO file missing: ${KERNEL_DIR}/${DTBO_FILE}" >&2
     exit 1
@@ -878,12 +816,19 @@ if [[ -n "${UNPACK_BOOTIMG:-}" && -f "${UNPACK_BOOTIMG}" ]]; then
     for img_name in boot.img init_boot.img vendor_boot.img vendor_kernel_boot.img; do
       if [[ -f "${BOOT_OUT}/${img_name}" ]]; then
         echo "=== ${img_name} ==="
-        run_unpack_bootimg --boot_img "${BOOT_OUT}/${img_name}" --out "${STAGE_DIR}/verify-${img_name}"
+        run_bootimg_tool "${UNPACK_BOOTIMG}" --boot_img "${BOOT_OUT}/${img_name}" --out "${STAGE_DIR}/verify-${img_name}"
       fi
     done
   } > "${BOOT_OUT}/bootimg-headers.txt"
   cat "${BOOT_OUT}/bootimg-headers.txt"
 fi
+
+OPTIONAL_PARTITIONS=(
+  "init_boot:INIT_BOOT_PARTITION_SIZE"
+  "vendor_boot:VENDOR_BOOT_PARTITION_SIZE"
+  "vendor_kernel_boot:VENDOR_KERNEL_BOOT_PARTITION_SIZE"
+  "dtbo:DTBO_PARTITION_SIZE"
+)
 
 if [[ "${AVB_HASH_FOOTER}" == "1" ]]; then
   AVB_TOOL="${REPO_ROOT}/tools/avb_footer.py"
@@ -902,30 +847,16 @@ if [[ "${AVB_HASH_FOOTER}" == "1" ]]; then
     --partition-size "${BOOT_PARTITION_SIZE}" \
     --prop "com.android.build.boot.os_version:${OS_VERSION%%.*}" \
     --prop "com.android.build.boot.security_patch:${AVB_PATCH_DATE}"
-  if [[ -f "${BOOT_OUT}/init_boot.img" && -n "${INIT_BOOT_PARTITION_SIZE:-}" ]]; then
-    python3 "${AVB_TOOL}" add-hash-footer \
-      --image "${BOOT_OUT}/init_boot.img" \
-      --partition-name init_boot \
-      --partition-size "${INIT_BOOT_PARTITION_SIZE}"
-  fi
-  if [[ -f "${BOOT_OUT}/vendor_boot.img" && -n "${VENDOR_BOOT_PARTITION_SIZE:-}" ]]; then
-    python3 "${AVB_TOOL}" add-hash-footer \
-      --image "${BOOT_OUT}/vendor_boot.img" \
-      --partition-name vendor_boot \
-      --partition-size "${VENDOR_BOOT_PARTITION_SIZE}"
-  fi
-  if [[ -f "${BOOT_OUT}/vendor_kernel_boot.img" && -n "${VENDOR_KERNEL_BOOT_PARTITION_SIZE:-}" ]]; then
-    python3 "${AVB_TOOL}" add-hash-footer \
-      --image "${BOOT_OUT}/vendor_kernel_boot.img" \
-      --partition-name vendor_kernel_boot \
-      --partition-size "${VENDOR_KERNEL_BOOT_PARTITION_SIZE}"
-  fi
-  if [[ -f "${BOOT_OUT}/dtbo.img" && -n "${DTBO_PARTITION_SIZE:-}" ]]; then
-    python3 "${AVB_TOOL}" add-hash-footer \
-      --image "${BOOT_OUT}/dtbo.img" \
-      --partition-name dtbo \
-      --partition-size "${DTBO_PARTITION_SIZE}"
-  fi
+  for entry in "${OPTIONAL_PARTITIONS[@]}"; do
+    part="${entry%%:*}"
+    size_var="${entry#*:}"
+    if [[ -f "${BOOT_OUT}/${part}.img" ]]; then
+      python3 "${AVB_TOOL}" add-hash-footer \
+        --image "${BOOT_OUT}/${part}.img" \
+        --partition-name "${part}" \
+        --partition-size "${!size_var}"
+    fi
+  done
 fi
 
 check_size() {
@@ -940,18 +871,13 @@ check_size() {
 }
 
 check_size "${BOOT_OUT}/boot.img" "${BOOT_PARTITION_SIZE}" "boot.img"
-if [[ -f "${BOOT_OUT}/init_boot.img" && -n "${INIT_BOOT_PARTITION_SIZE:-}" ]]; then
-  check_size "${BOOT_OUT}/init_boot.img" "${INIT_BOOT_PARTITION_SIZE}" "init_boot.img"
-fi
-if [[ -f "${BOOT_OUT}/vendor_boot.img" && -n "${VENDOR_BOOT_PARTITION_SIZE:-}" ]]; then
-  check_size "${BOOT_OUT}/vendor_boot.img" "${VENDOR_BOOT_PARTITION_SIZE}" "vendor_boot.img"
-fi
-if [[ -f "${BOOT_OUT}/vendor_kernel_boot.img" && -n "${VENDOR_KERNEL_BOOT_PARTITION_SIZE:-}" ]]; then
-  check_size "${BOOT_OUT}/vendor_kernel_boot.img" "${VENDOR_KERNEL_BOOT_PARTITION_SIZE}" "vendor_kernel_boot.img"
-fi
-if [[ -f "${BOOT_OUT}/dtbo.img" && -n "${DTBO_PARTITION_SIZE:-}" ]]; then
-  check_size "${BOOT_OUT}/dtbo.img" "${DTBO_PARTITION_SIZE}" "dtbo.img"
-fi
+for entry in "${OPTIONAL_PARTITIONS[@]}"; do
+  part="${entry%%:*}"
+  size_var="${entry#*:}"
+  if [[ -f "${BOOT_OUT}/${part}.img" ]]; then
+    check_size "${BOOT_OUT}/${part}.img" "${!size_var}" "${part}.img"
+  fi
+done
 
 # Emit boot-manifest.json so tools/flash.py knows the exact partition layout and fails closed.
 python3 - "${BOOT_OUT}" "${DEVICE}" "${KVER}" "${BOOT_HEADER_VERSION}" "${RAMDISK_COMPRESSION}" "${SHELL_MODE}" "${FASTBOOT_PRODUCTS:-}" "${PANEL}" "${MANIFEST_ENTRIES[@]}" <<'PY'
@@ -990,9 +916,7 @@ tar -I 'zstd -T0' -cf "${BOOT_OUT}/modules-${KVER}.tar.zst" -C "${ALL_MOD_ROOT}"
   for f in boot.img init_boot.img vendor_boot.img vendor_kernel_boot.img dtbo.img boot-manifest.json "modules-${KVER}.tar.zst"; do
     [[ -f "${f}" ]] && sum_files+=("${f}")
   done
-  if [[ "${#sum_files[@]}" -gt 0 ]]; then
-    sha256sum "${sum_files[@]}" > SHA256SUMS.txt
-  fi
+  sha256sum "${sum_files[@]}" > SHA256SUMS.txt
 )
 
 rm -rf "${STAGE_DIR}"

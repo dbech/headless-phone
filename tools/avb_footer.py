@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import argparse
 import hashlib
-import hmac
 import os
 import shutil
 import stat
@@ -19,6 +18,12 @@ import struct
 import sys
 import tempfile
 from pathlib import Path
+
+_OVERLAY_LIB_DIR = str(Path(__file__).resolve().parent.parent / "rootfs" / "overlay" / "usr" / "local" / "lib")
+if _OVERLAY_LIB_DIR not in sys.path:
+    sys.path.insert(0, _OVERLAY_LIB_DIR)
+
+import headless_bootimg as _bootimg  # noqa: E402
 
 AVB_MAGIC = b"AVB0"
 AVB_FOOTER_MAGIC = b"AVBf"
@@ -31,8 +36,6 @@ AVB_FOOTER_SIZE = 64
 AVB_BLOCK_SIZE = 4096
 AVB_DESC_TAG_PROPERTY = 0
 AVB_DESC_TAG_HASH = 2
-AVB_VBMETA_FLAGS_HASHTREE_DISABLED = 1 << 0
-AVB_VBMETA_FLAGS_VERIFICATION_DISABLED = 1 << 1
 DEFAULT_RELEASE_STRING = "headless-phone avb 1.0"
 
 
@@ -237,137 +240,11 @@ def verify_hash_footer(
     expected_partition_size: int | None = None,
 ) -> dict[str, int | str]:
     """Strictly verify a trailing AVB v1.0 AVBf hash footer, partition name, digest, and live size."""
-    total_size = image_path.stat().st_size
-    if expected_partition_size is not None and total_size != expected_partition_size:
-        raise ValueError(
-            f"{image_path.name}: AVB hash-footered image size ({total_size} bytes) does not equal "
-            f"target partition size ({expected_partition_size} bytes); footer would not land in final 64 bytes"
-        )
-    if total_size < AVB_VBMETA_HEADER_SIZE + AVB_FOOTER_SIZE:
-        raise ValueError(f"{image_path.name}: file too small ({total_size} bytes) to contain an AVBf hash footer")
-
-    with image_path.open("rb") as fp:
-        fp.seek(total_size - AVB_FOOTER_SIZE)
-        footer = fp.read(AVB_FOOTER_SIZE)
-        if len(footer) != AVB_FOOTER_SIZE or footer[:4] != AVB_FOOTER_MAGIC:
-            raise ValueError(f"{image_path.name}: missing required AVB v1.0 AVBf hash footer")
-        _fmagic, f_maj, f_min, orig_sz, vb_off, vb_sz = struct.unpack_from("!4s2LQQQ", footer, 0)
-        if (f_maj, f_min) != (1, 0):
-            raise ValueError(f"{image_path.name}: unsupported AVB footer version {f_maj}.{f_min}")
-        if orig_sz <= 0 or vb_off < orig_sz or vb_sz < AVB_VBMETA_HEADER_SIZE or (vb_off + vb_sz) > (total_size - AVB_FOOTER_SIZE):
-            raise ValueError(
-                f"{image_path.name}: AVBf offsets out of bounds "
-                f"(orig={orig_sz}, vbmeta={vb_off}+{vb_sz}, total={total_size})"
-            )
-
-        fp.seek(vb_off)
-        vb = fp.read(vb_sz)
-        if len(vb) != vb_sz or vb[:4] != AVB_MAGIC:
-            raise ValueError(f"{image_path.name}: invalid AVB0 header at offset {vb_off}")
-        (
-            _magic,
-            req_maj,
-            req_min,
-            auth_sz,
-            aux_sz,
-            _alg,
-            _h_off,
-            _h_sz,
-            _s_off,
-            _s_sz,
-            _pk_off,
-            _pk_sz,
-            _pkm_off,
-            _pkm_sz,
-            desc_off,
-            desc_sz,
-            _rb_idx,
-            _flags,
-            _rb_loc,
-        ) = struct.unpack_from("!4s2L2QL2Q2Q2Q2Q2QQLL", vb, 0)
-        if req_maj != 1 or req_min > 3:
-            raise ValueError(f"{image_path.name}: unsupported AVB0 version {req_maj}.{req_min}")
-        if (auth_sz % 64) != 0 or (aux_sz % 64) != 0 or (AVB_VBMETA_HEADER_SIZE + auth_sz + aux_sz) > vb_sz:
-            raise ValueError(f"{image_path.name}: AVB0 block sizes invalid or truncated")
-        if (desc_off + desc_sz) > aux_sz:
-            raise ValueError(f"{image_path.name}: AVB0 descriptor range out of bounds")
-
-        aux_start = AVB_VBMETA_HEADER_SIZE + auth_sz
-        desc_blob = vb[aux_start + desc_off : aux_start + desc_off + desc_sz]
-        pos = 0
-        matched: dict[str, object] | None = None
-        while pos + 16 <= len(desc_blob):
-            tag, num_following = struct.unpack_from("!QQ", desc_blob, pos)
-            pos += 16
-            if (num_following % 8) != 0 or pos + num_following > len(desc_blob):
-                raise ValueError(f"{image_path.name}: truncated or unaligned AVB descriptor at +{pos}")
-            body = desc_blob[pos : pos + num_following]
-            pos += num_following
-            if tag != AVB_DESC_TAG_HASH:
-                continue
-            if len(body) < 116:
-                raise ValueError(f"{image_path.name}: truncated AVB hash descriptor")
-            img_sz, alg_raw, pname_len, salt_len, dig_len, _dflags = struct.unpack_from("!Q32sLLLL", body, 0)
-            var_off = 116
-            if var_off + pname_len + salt_len + dig_len > len(body):
-                raise ValueError(f"{image_path.name}: AVB hash descriptor fields exceed descriptor body")
-            alg = alg_raw.split(b"\x00", 1)[0].decode("ascii", errors="strict").lower()
-            pname = body[var_off : var_off + pname_len].decode("utf-8", errors="strict")
-            salt = body[var_off + pname_len : var_off + pname_len + salt_len]
-            digest = body[var_off + pname_len + salt_len : var_off + pname_len + salt_len + dig_len]
-            matched = {
-                "image_size": img_sz,
-                "hash_algorithm": alg,
-                "partition_name": pname,
-                "salt": salt,
-                "digest": digest,
-            }
-            break
-
-        if matched is None:
-            raise ValueError(f"{image_path.name}: AVB0 vbmeta contains no hash descriptor")
-        if matched["partition_name"] != expected_partition:
-            raise ValueError(
-                f"{image_path.name}: AVB hash descriptor partition {matched['partition_name']!r} "
-                f"does not match expected partition {expected_partition!r}"
-            )
-        if matched["image_size"] != orig_sz:
-            raise ValueError(
-                f"{image_path.name}: AVB hash descriptor image_size ({matched['image_size']}) "
-                f"!= footer original_image_size ({orig_sz})"
-            )
-        alg = str(matched["hash_algorithm"])
-        if alg not in ("sha256", "sha512"):
-            raise ValueError(f"{image_path.name}: unsupported AVB hash algorithm {alg!r}")
-
-        h = hashlib.new(alg)
-        h.update(matched["salt"])  # type: ignore[arg-type]
-        fp.seek(0)
-        remaining = orig_sz
-        while remaining > 0:
-            chunk = fp.read(min(1024 * 1024, remaining))
-            if not chunk:
-                raise ValueError(f"{image_path.name}: unexpected EOF while hashing AVB payload")
-            h.update(chunk)
-            remaining -= len(chunk)
-        computed = h.digest()
-        expected_digest = matched["digest"]
-        assert isinstance(expected_digest, bytes)
-        if not hmac.compare_digest(computed, expected_digest):
-            raise ValueError(
-                f"{image_path.name}: AVB {alg} digest mismatch "
-                f"(got {computed.hex()[:16]}..., want {expected_digest.hex()[:16]}...)"
-            )
-
-    return {
-        "partition_name": expected_partition,
-        "original_image_size": orig_sz,
-        "partition_size": total_size,
-        "vbmeta_offset": vb_off,
-        "vbmeta_size": vb_sz,
-        "hash_algorithm": alg,
-        "digest": computed.hex(),
-    }
+    return _bootimg.verify_avb_hash_footer(
+        image_path,
+        expected_partition=expected_partition,
+        expected_partition_size=expected_partition_size,
+    )
 
 
 def make_vbmeta_disabled(output_path: Path, flags: int = 3, image_size: int = 4096) -> None:

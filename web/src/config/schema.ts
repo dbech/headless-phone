@@ -1,9 +1,20 @@
-import { DEFAULT_DISTRO, distroSupportsWorkload, isTensorFrigateSoc, type Distro } from "../types/devices";
+import { ARCHIVE_REF_RE, COMMIT_SHA_RE } from "../../functions/api/releases/_types";
+import {
+  DEFAULT_DISTRO,
+  DISTRO_LABELS,
+  distroSupportsWorkload,
+  getEffectiveVerificationStatus,
+  isExperimentalDistroInstall,
+  isTensorFrigateSoc,
+  supportsFrigateInternalCamera,
+  supportsFrigatePreset,
+  type DeviceProfile,
+  type Distro,
+} from "../types/devices";
 import { parseSshKeysBlock, type ValidatedSshKey } from "./ssh-key";
 
 export const FACTORY_USER = "admin";
 export const LEGACY_FACTORY_USER = "pixel";
-export const FACTORY_PASSWORD_DOC = "headless";
 export const DEFAULT_CHARGE_START = 55;
 export const DEFAULT_CHARGE_STOP = 70;
 export const DEFAULT_WIFI_AP_IP_CIDR = "10.42.0.1/24";
@@ -22,7 +33,6 @@ export const WIFI_AP_BAND_CONFIG: Record<WifiApBand, { frequency: number; channe
 
 export interface FrigatePresetConfig {
   enabled: boolean;
-  /** Either "--no-camera" or a validated comma-separated lens alias list (e.g., "ultrawide,telephoto"). */
   cameraMode: "internal" | "external-only";
   cameras: string;
   width: number;
@@ -188,7 +198,7 @@ export const CHARGE_PRESET_VALUES: Record<Exclude<ChargeLimitPreset, "custom">, 
 };
 
 const HOSTNAME_RE = /^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$/;
-const USERNAME_RE = /^[a-z_][a-z0-9_-]{0,31}$/;
+export const USERNAME_RE = /^[a-z_][a-z0-9_-]{0,31}$/;
 const TIMEZONE_RE = /^[A-Za-z0-9_+-]+(?:\/[A-Za-z0-9_+-]+)*$/;
 const COUNTRY_RE = /^[A-Z]{2}$/;
 const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
@@ -250,9 +260,43 @@ export function parseApIpv4Cidr(raw: string): { ok: true; value: ParsedApIpv4Cid
   };
 }
 const CAMERA_TOKEN_RE = /^(?:wide|ultrawide|telephoto|tele|rear|front|front_outer|outer_front|front_inner|inner_front|0|1|0\.2|0\.3|0\.4|1\.5|1\.6)$/;
-export const PINNED_REF_RE = /^(?:v[0-9A-Za-z._-]{1,63}|[0-9a-f]{40})$/;
+export const PINNED_REF_RE = ARCHIVE_REF_RE;
 export const SHA256_HEX_RE = /^[0-9a-f]{64}$/i;
-const COMMIT_SHA_RE = /^[0-9a-f]{40}$/;
+
+const STRICT_SEMVER_TAG_RE =
+  /^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-((?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*))*))?(?:\+([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$/;
+
+export interface ParsedSemverTag {
+  major: number;
+  minor: number;
+  patch: number;
+  prerelease: string | undefined;
+}
+
+export function parseSemverTag(ref: string): ParsedSemverTag | null {
+  const m = STRICT_SEMVER_TAG_RE.exec(ref.trim());
+  if (!m) return null;
+  return {
+    major: Number.parseInt(m[1]!, 10),
+    minor: Number.parseInt(m[2]!, 10),
+    patch: Number.parseInt(m[3]!, 10),
+    prerelease: m[4],
+  };
+}
+
+/**
+ * Strict SemVer >= comparison for `vX.Y.Z[-prerelease][+build]` tags.
+ * SemVer precedence: `v0.6.0-rc.1 < v0.6.0`, whereas `v0.6.1-rc.1 > v0.6.0`.
+ * Returns null for commit SHAs or non-semver refs.
+ */
+export function isSemverAtLeast(ref: string, minMajor: number, minMinor: number, minPatch = 0): boolean | null {
+  const v = parseSemverTag(ref);
+  if (!v) return null;
+  if (v.major !== minMajor) return v.major > minMajor;
+  if (v.minor !== minMinor) return v.minor > minMinor;
+  if (v.patch !== minPatch) return v.patch > minPatch;
+  return !v.prerelease;
+}
 
 export type ExpectedFrigateCliLayout = "descriptive" | "legacy" | null;
 
@@ -263,12 +307,9 @@ export type ExpectedFrigateCliLayout = "descriptive" | "legacy" | null;
  * Returns null for commit SHAs or tags earlier than v0.2.0.
  */
 export function expectedFrigateCliLayoutForRef(ref: string): ExpectedFrigateCliLayout {
-  const m = /^v(\d+)\.(\d+)(?:\.(\d+))?(?:[-+].*)?$/.exec(ref.trim());
-  if (!m) return null;
-  const major = Number.parseInt(m[1]!, 10);
-  const minor = Number.parseInt(m[2]!, 10);
-  if (major === 0 && minor < 2) return null;
-  if (major === 0 && minor === 2) return "legacy";
+  const v = parseSemverTag(ref);
+  if (!v || (v.major === 0 && v.minor < 2)) return null;
+  if (v.major === 0 && v.minor === 2) return "legacy";
   return "descriptive";
 }
 
@@ -278,12 +319,7 @@ export function expectedFrigateCliLayoutForRef(ref: string): ExpectedFrigateCliL
  * Returns null for commit SHAs or non-semver refs.
  */
 export function supportsRangoFrigateForRef(ref: string): boolean | null {
-  const m = /^v(\d+)\.(\d+)(?:\.(\d+))?(?:[-+].*)?$/.exec(ref.trim());
-  if (!m) return null;
-  const major = Number.parseInt(m[1]!, 10);
-  const minor = Number.parseInt(m[2]!, 10);
-  if (major > 0) return true;
-  return minor >= 4;
+  return isSemverAtLeast(ref, 0, 4, 0);
 }
 
 /**
@@ -292,20 +328,104 @@ export function supportsRangoFrigateForRef(ref: string): boolean | null {
  * Returns null for commit SHAs or non-semver refs.
  */
 export function supportsFlameFrigateForRef(ref: string): boolean | null {
-  const m =
-    /^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-((?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*))*))?(?:\+([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$/.exec(
-      ref.trim()
+  return isSemverAtLeast(ref, 0, 6, 0);
+}
+
+/**
+ * Return the release tag if it is known to predate Frigate support for `deviceSoc`, or null otherwise.
+ */
+export function getFrigateBlockedTag(selectedReleaseTag: string | null | undefined, deviceSoc: string): string | null {
+  if (!selectedReleaseTag) return null;
+  const soc = deviceSoc.toLowerCase();
+  if (
+    isSemverAtLeast(selectedReleaseTag, 0, 2, 0) === false ||
+    (soc === "lga" && supportsRangoFrigateForRef(selectedReleaseTag) === false) ||
+    (soc === "sm8150" && supportsFlameFrigateForRef(selectedReleaseTag) === false)
+  ) {
+    return selectedReleaseTag;
+  }
+  return null;
+}
+
+export function isCompatibleFrigateTag(tag: string, deviceSoc: string): boolean {
+  return PINNED_REF_RE.test(tag) && getFrigateBlockedTag(tag, deviceSoc) === null;
+}
+
+/**
+ * Validate Frigate release-tag / pinned-ref / CLI-layout compatibility for a target SoC.
+ * Shared by both Configure validation (`validateHeadlessConfig`) and Web Worker rootfs checks.
+ */
+export function checkFrigatePinCompatibility(params: {
+  deviceSoc?: string;
+  pinnedRef: string;
+  selectedReleaseTag?: string | null;
+  rootfsCliLayout?: "descriptive" | "legacy" | "mixed" | "none";
+}): { errors: string[]; warnings: string[] } {
+  const errors: string[] = [];
+  const warnings: string[] = [];
+  const socLower = params.deviceSoc?.toLowerCase() ?? "";
+  const isLga = socLower === "lga";
+  const isFlame = socLower === "sm8150";
+  const pinnedRef = params.pinnedRef.trim();
+
+  if (isFlame) {
+    if (pinnedRef && supportsFlameFrigateForRef(pinnedRef) === false) {
+      errors.push(
+        `Incompatible Frigate pin '${pinnedRef}': archive predates Pixel 4 (flame) external-RTSP + Qualcomm Venus 5.4 (--hwaccel auto) Frigate support. Pin v0.6.0+ or a 40-char commit SHA containing the flame Frigate backend.`
+      );
+    } else if (params.selectedReleaseTag && supportsFlameFrigateForRef(params.selectedReleaseTag) === false) {
+      errors.push(
+        `Selected release '${params.selectedReleaseTag}' predates Pixel 4 (flame) Frigate support. Select v0.6.0+ or a local build.`
+      );
+    } else if (pinnedRef && COMMIT_SHA_RE.test(pinnedRef)) {
+      warnings.push(
+        "Frigate pin is a raw commit SHA: ensure its examples/frigate/setup.sh includes Qualcomm Venus 5.4 (--hwaccel auto) support for Pixel 4."
+      );
+    }
+    return { errors, warnings };
+  }
+
+  const pinLayout = pinnedRef ? expectedFrigateCliLayoutForRef(pinnedRef) : null;
+  const imageLayout =
+    params.rootfsCliLayout ??
+    (params.selectedReleaseTag ? expectedFrigateCliLayoutForRef(params.selectedReleaseTag) : null);
+
+  if (isLga && pinnedRef && supportsRangoFrigateForRef(pinnedRef) === false) {
+    errors.push(
+      `Incompatible Frigate pin '${pinnedRef}': archive predates Tensor G5 (rango) Buenos Edge TPU / WAVE6 VPU support. Pin v0.4.0+ or a 40-char commit SHA containing the rango Frigate backend.`
     );
-  if (!m) return null;
-  const major = Number.parseInt(m[1]!, 10);
-  const minor = Number.parseInt(m[2]!, 10);
-  const patch = Number.parseInt(m[3]!, 10);
-  const prerelease = m[4];
-  if (major > 0) return true;
-  if (minor > 6) return true;
-  if (minor < 6) return false;
-  // SemVer precedence: v0.6.0-rc.1 < v0.6.0, whereas v0.6.1-rc.1 > v0.6.0
-  return patch > 0 || !prerelease;
+  } else if (isLga && params.selectedReleaseTag && supportsRangoFrigateForRef(params.selectedReleaseTag) === false) {
+    errors.push(
+      `Selected release '${params.selectedReleaseTag}' predates Tensor G5 (rango) Buenos Edge TPU / WAVE6 VPU Frigate support. Select v0.4.0+ or a local build.`
+    );
+  } else if (params.rootfsCliLayout === "mixed") {
+    errors.push(
+      "Selected rootfs image mixes legacy headless-*.py tools and renamed CLI tools; use a single clean release image."
+    );
+  } else if (
+    pinLayout &&
+    imageLayout &&
+    (imageLayout === "legacy" || imageLayout === "descriptive") &&
+    pinLayout !== imageLayout
+  ) {
+    const pinDesc =
+      pinLayout === "legacy"
+        ? "legacy v0.2.x CLIs (headless-tpu.py, headless-mfc-encode.py, headless-camera.py)"
+        : "v0.3.0+ descriptive CLIs (tpu-ctl, mfc-encode, camera-ctl)";
+    const imgDesc =
+      imageLayout === "legacy" ? "legacy v0.2.x rootfs image" : "v0.3.0+ renamed rootfs image";
+    errors.push(
+      `Incompatible Frigate pin '${pinnedRef}': archive expects ${pinDesc}, which is incompatible with the selected ${imgDesc}. Pin a tag or commit matching the selected rootfs release.`
+    );
+  } else if (pinnedRef && COMMIT_SHA_RE.test(pinnedRef)) {
+    warnings.push(
+      isLga
+        ? "Frigate pin is a raw commit SHA: ensure its examples/frigate/setup.sh includes Tensor G5 (rango) Buenos TPU and WAVE6 VPU support matching this rootfs."
+        : "Frigate pin is a raw commit SHA: ensure its examples/frigate/setup.sh matches the selected rootfs image's CLI era (v0.2.x headless-*.py vs v0.3.0+ tpu-ctl/mfc-encode/camera-ctl)."
+    );
+  }
+
+  return { errors, warnings };
 }
 
 /**
@@ -314,14 +434,7 @@ export function supportsFlameFrigateForRef(ref: string): boolean | null {
  * verifies examples/kismet/setup.sh exists inside the SHA-256-verified archive.
  */
 export function isKnownKismetIncompatibleRef(ref: string): boolean {
-  const trimmed = ref.trim();
-  const m = /^v(\d+)\.(\d+)(?:\.(\d+))?(?:[-+].*)?$/.exec(trimmed);
-  if (!m) return false;
-  const major = Number.parseInt(m[1]!, 10);
-  const minor = Number.parseInt(m[2]!, 10);
-  const patch = m[3] !== undefined ? Number.parseInt(m[3], 10) : 0;
-  if (major !== 0) return false;
-  return minor < 4 || (minor === 4 && patch === 0);
+  return isSemverAtLeast(ref, 0, 4, 1) === false;
 }
 
 /**
@@ -382,21 +495,96 @@ export function supportsAutoBootctrlForSelection(
   const floor = AUTO_BOOTCTRL_MIN_RELEASE[device.codename];
   if (floor) {
     if (bootOnly || mode === "local" || !selectedReleaseTag) return null;
-    const m =
-      /^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-((?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*))*))?(?:\+([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$/.exec(
-        selectedReleaseTag.trim()
-      );
-    if (!m) return null;
-    const major = Number.parseInt(m[1]!, 10);
-    const minor = Number.parseInt(m[2]!, 10);
-    const patch = Number.parseInt(m[3]!, 10);
-    const prerelease = m[4];
-    if (major > 0) return true;
-    if (minor > floor.minor) return true;
-    if (minor < floor.minor) return false;
-    return patch > 0 || !prerelease ? true : null;
+    const v = parseSemverTag(selectedReleaseTag);
+    if (!v) return null;
+    if (v.major > 0) return true;
+    if (v.minor > floor.minor) return true;
+    if (v.minor < floor.minor) return false;
+    return v.patch > 0 || !v.prerelease ? true : null;
   }
   return true;
+}
+
+/**
+ * Describe the experimental-OS or automatic boot-success (`devinfo` / `gpt-ab` / `BOOTCTRL_BACKEND=none`)
+ * warning/consent message shared between `ImageSource` (notice banner) and `ConnectStep` (consent checkbox).
+ */
+export function describeBootctrlOrExperimentalNotice(params: {
+  device: DeviceProfile;
+  distro: Distro;
+  bootOnly: boolean;
+  mode: "release" | "local";
+  autoBootctrlSupport: boolean | null | undefined;
+  selectedReleaseTag: string | null | undefined;
+  hasRelease: boolean;
+  context: "notice" | "consent";
+}): string | null {
+  const { device, distro, bootOnly, mode, autoBootctrlSupport, selectedReleaseTag, hasRelease, context } = params;
+  const experimentalOs = getEffectiveVerificationStatus(device, distro) === "experimental";
+  const experimentalDistroRootfs = isExperimentalDistroInstall(device, distro, bootOnly);
+
+  if (experimentalOs && device.verificationStatus === "verified") {
+    if (experimentalDistroRootfs) {
+      return context === "consent"
+        ? `${DISTRO_LABELS[distro]} is experimental on ${device.name} (${device.codename}) and ships with automatic boot-success marking disabled (BOOTCTRL_BACKEND=none). Reboots will count down slot retries until marked successful manually. I accept the risks of installing an unverified OS.`
+        : `${DISTRO_LABELS[distro]} is experimental on ${device.name}. This OS has not been verified on hardware yet and ships with automatic boot-success marking disabled (BOOTCTRL_BACKEND=none).`;
+    }
+    return context === "consent"
+      ? `Boot-only updates only the shared boot images on ${device.name} (${device.codename}) and keeps the existing rootfs in place. ${DISTRO_LABELS[distro]} is experimental on this device and ships with BOOTCTRL_BACKEND=none; if the installed rootfs is ${DISTRO_LABELS[distro]}, reboots will count down slot retries until marked successful manually.`
+      : `Boot-only updates only the shared boot images on ${device.name} and keeps your existing rootfs in place. ${DISTRO_LABELS[distro]} is experimental on this device.`;
+  }
+
+  const showNotice =
+    device.verificationStatus === "experimental" ||
+    device.bootctrlBackend === "none" ||
+    autoBootctrlSupport === false ||
+    (autoBootctrlSupport === null && (bootOnly || mode === "local" || hasRelease));
+  if (context === "notice" && !showNotice) return null;
+
+  const expPrefix =
+    context === "consent" && experimentalOs
+      ? `${DISTRO_LABELS[distro]} is experimental on ${device.name}. I accept the risks of installing an unverified OS. `
+      : "";
+
+  if (device.verificationStatus === "experimental") {
+    if (context === "notice") return device.statusSummary;
+    return (
+      expPrefix +
+      (!bootOnly
+        ? `${device.name} (${device.codename}) is an unverified experimental profile without automatic boot-success marking. Confirm you have already verified a non-destructive Stage 1 (boot-only) boot on this device before writing shared userdata, and note that reboots will count down slot retries until marked successful manually.`
+        : `${device.name} (${device.codename}) is an experimental profile without automatic boot-success marking; reboots will count down slot retries until marked successful manually.`)
+    );
+  }
+  if (context === "consent" && autoBootctrlSupport === true) {
+    return expPrefix.trim() || null;
+  }
+  if (device.bootctrlBackend === "none") {
+    if (context === "notice") return device.statusSummary;
+    return `${expPrefix}${device.name} (${device.codename}) does not mark A/B slot success automatically yet; reboots will count down slot retries until marked successful manually.`;
+  }
+  if (autoBootctrlSupport === false) {
+    const remediation =
+      device.bootctrlBackend === "devinfo"
+        ? "reflash a newer release or align both A/B bootloaders and adopt the verified devinfo bootctrl.conf"
+        : `upgrade or enable ${device.bootctrlBackend}`;
+    return `${expPrefix}Release ${selectedReleaseTag ?? "selected"} predates automatic ${device.bootctrlBackend} boot-success marking on ${device.name} (${device.codename}); reboots will count down slot retries until you ${remediation}.`;
+  }
+  const minRelease = autoBootctrlMinReleaseLabel(device.codename) ?? "v0.7.0+";
+  if (bootOnly) {
+    return `${expPrefix}Boot-only installs on ${device.name} (${device.codename}) keep the existing rootfs in place${
+      context === "notice"
+        ? ` and only mark A/B slot success automatically if that rootfs is ${minRelease} (older rootfs installs keep BOOTCTRL_BACKEND=none and count down slot retries).`
+        : `; automatic ${device.bootctrlBackend} boot-success marking only runs if that rootfs is ${minRelease} (older rootfs builds count down slot retries).`
+    }`;
+  }
+  if (mode === "local" || !selectedReleaseTag) {
+    return `${expPrefix}Local image installs on ${device.name} (${device.codename}) only mark A/B slot success automatically if the rootfs is ${minRelease} (older rootfs ${
+      context === "notice" ? "installs keep BOOTCTRL_BACKEND=none and" : "builds"
+    } count down slot retries).`;
+  }
+  return `${expPrefix}Release ${selectedReleaseTag} could not be verified as ${minRelease} for automatic ${device.bootctrlBackend} boot-success marking on ${device.name} (${device.codename}); older rootfs builds ${
+    context === "notice" ? "keep BOOTCTRL_BACKEND=none and " : ""
+  }count down slot retries.`;
 }
 
 /**
@@ -407,12 +595,9 @@ export function supportsAutoBootctrlForSelection(
  */
 export function expectedFactoryUserForRelease(tag: string | null | undefined): string | null {
   if (!tag) return null;
-  const m = /^v(\d+)\.(\d+)(?:\.(\d+))?(?:[-+].*)?$/.exec(tag.trim());
-  if (!m) return null;
-  const major = Number.parseInt(m[1]!, 10);
-  const minor = Number.parseInt(m[2]!, 10);
-  if (major > 0 || minor >= 7) return FACTORY_USER;
-  return LEGACY_FACTORY_USER;
+  const v = parseSemverTag(tag);
+  if (!v) return null;
+  return v.major > 0 || v.minor >= 7 ? FACTORY_USER : LEGACY_FACTORY_USER;
 }
 
 /**
@@ -444,25 +629,122 @@ export interface ConfigValidationResult {
   parsedDns: string[];
 }
 
+export interface HeadlessConfigOptions {
+  deviceCodename?: string;
+  deviceSoc?: string;
+  allowedCameraIds?: string[];
+  frigateSupported?: boolean;
+  frigateInternalCameraSupported?: boolean;
+  kismetSupported?: boolean;
+  distro?: Distro;
+  kdeDesktopSupported?: boolean;
+  supportsChargeLimit?: boolean;
+  selectedReleaseTag?: string | null;
+  imageFactoryUser?: string | null;
+  rootfsCliLayout?: "descriptive" | "legacy" | "mixed" | "none";
+}
+
+export function buildConfigOptionsForDevice(
+  device:
+    | (Pick<DeviceProfile, "soc" | "cameras"> & {
+        codename?: string;
+        supportsFrigate?: boolean;
+        supportsKismet?: boolean;
+        supportsKdeDesktop?: boolean;
+        supportsChargeLimit?: boolean;
+      })
+    | undefined,
+  extra?: {
+    distro?: Distro;
+    selectedReleaseTag?: string | null;
+    frigateSupported?: boolean;
+    supportsChargeLimit?: boolean;
+  }
+): HeadlessConfigOptions {
+  const distro = extra?.distro;
+  const selectedReleaseTag = extra?.selectedReleaseTag;
+  const blockedTag = device ? getFrigateBlockedTag(selectedReleaseTag, device.soc) : null;
+  const defaultFrigateSupported = device
+    ? (distro === undefined || distroSupportsWorkload(distro, "frigate")) && supportsFrigatePreset(device) && !blockedTag
+    : undefined;
+  return {
+    deviceCodename: device?.codename,
+    deviceSoc: device?.soc,
+    allowedCameraIds: device?.cameras.map((c) => c.id),
+    frigateSupported: extra?.frigateSupported ?? defaultFrigateSupported,
+    frigateInternalCameraSupported: device ? supportsFrigateInternalCamera(device) : undefined,
+    kismetSupported: device
+      ? (distro === undefined || distroSupportsWorkload(distro, "kismet")) && device.supportsKismet !== false
+      : undefined,
+    distro,
+    kdeDesktopSupported: device
+      ? (distro === undefined || distroSupportsWorkload(distro, "kde-desktop")) && device.supportsKdeDesktop === true
+      : undefined,
+    supportsChargeLimit: extra?.supportsChargeLimit ?? device?.supportsChargeLimit,
+    selectedReleaseTag,
+  };
+}
+
+export function yamlScalar(val: string): string {
+  return JSON.stringify(val);
+}
+
+export function assertKismetOperatorUser(
+  rawUsername: string,
+  knownFactoryUser: string | null,
+  contextLabel: string
+): string {
+  const operatorUser = resolveTargetUsername(rawUsername, knownFactoryUser);
+  if (!USERNAME_RE.test(operatorUser) || operatorUser === "root" || operatorUser === "kismet") {
+    throw new Error(`Invalid operator username for ${contextLabel}: '${operatorUser}'`);
+  }
+  return operatorUser;
+}
+
+/** Join multi-line POSIX shell lines into a valid single-line command. */
+export function joinShellOneLine(lines: readonly string[]): string {
+  return lines
+    .map((l) => l.trim())
+    .filter(Boolean)
+    .reduce(
+      (acc, line) => (!acc ? line : /(?:then|do|else|\{|;)$/.test(acc) ? `${acc} ${line}` : `${acc}; ${line}`),
+      ""
+    );
+}
+
+/** Legacy v0.5.0/v0.6.0 Kismet setup.sh pre-run sudo & useradd -g guards. */
+export const KISMET_LEGACY_PRE_GUARD_LINES = [
+  "if id kismet >/dev/null 2>&1 && id -nG kismet 2>/dev/null | grep -qw sudo; then",
+  '  echo "[kismet-bootstrap] ERROR: refusing to run kismet.service as sudo-privileged account \'kismet\'" >&2',
+  "  exit 1",
+  "fi",
+  "if ! id kismet >/dev/null 2>&1 && getent group kismet >/dev/null 2>&1; then",
+  "  useradd --system --home-dir /var/lib/headless-kismet --shell /usr/sbin/nologin -g kismet kismet",
+  "fi",
+] as const;
+
+export const KISMET_LEGACY_CHMOD_GUARD_LINES = [
+  "if [ -d /var/lib/headless-kismet/.kismet ] && [ ! -L /var/lib/headless-kismet/.kismet ]; then",
+  "  chmod 0700 /var/lib/headless-kismet/.kismet",
+  "fi",
+] as const;
+
+export function buildKismetOperatorGroupGuardLines(operatorUser: string, sudoPrefix = ""): string[] {
+  const s = sudoPrefix ? `${sudoPrefix} ` : "";
+  return [
+    `if id ${operatorUser} >/dev/null 2>&1 && getent group kismet >/dev/null 2>&1; then`,
+    `  ${s}usermod -aG kismet ${operatorUser}`,
+    "fi",
+  ];
+}
+
 export function isXun(codename?: string, soc?: string): boolean {
   return codename === "xun" || soc?.toLowerCase() === "sm6225";
 }
 
 export function validateHeadlessConfig(
   cfg: HeadlessConfig,
-  options?: {
-    deviceCodename?: string;
-    deviceSoc?: string;
-    allowedCameraIds?: string[];
-    frigateSupported?: boolean;
-    frigateInternalCameraSupported?: boolean;
-    kismetSupported?: boolean;
-    distro?: Distro;
-    kdeDesktopSupported?: boolean;
-    selectedReleaseTag?: string | null;
-    imageFactoryUser?: string | null;
-    rootfsCliLayout?: "descriptive" | "legacy" | "mixed" | "none";
-  }
+  options?: HeadlessConfigOptions
 ): ConfigValidationResult {
   const errors: string[] = [];
   const warnings: string[] = [];
@@ -553,6 +835,8 @@ export function validateHeadlessConfig(
         errors.push("WPA2/WPA3 passphrase must be 8–63 characters.");
       } else if (!PRINTABLE_ASCII_RE.test(cfg.wifiPsk)) {
         errors.push("WPA2/WPA3 passphrase must contain printable ASCII characters only.");
+      } else if (isAp && options?.distro !== "arch" && (cfg.wifiPsk.includes('"') || cfg.wifiPsk.includes("\\"))) {
+        errors.push('Access point passphrase cannot contain double quotes (") or backslashes (\\).');
       } else if (isAp && cfg.wifiPsk.includes('"')) {
         errors.push('Access point passphrase cannot contain double quotes (").');
       }
@@ -616,8 +900,6 @@ export function validateHeadlessConfig(
   if (cfg.frigate.enabled) {
     const socLower = options?.deviceSoc?.toLowerCase() ?? "";
     const isTensor = !socLower || isTensorFrigateSoc(socLower);
-    const isLga = socLower === "lga";
-    const isFlame = socLower === "sm8150";
     if (!distroSupportsWorkload(effectiveDistro, "frigate")) {
       errors.push(
         "The Frigate NVR example preset currently supports Debian only (examples/frigate/setup.sh uses APT)."
@@ -636,66 +918,15 @@ export function validateHeadlessConfig(
     const pinnedRef = cfg.frigate.pinnedRef.trim();
     if (!PINNED_REF_RE.test(pinnedRef)) {
       errors.push("Frigate example bootstrap requires a pinned release tag or 40-char commit SHA.");
-    } else if (isFlame) {
-      if (supportsFlameFrigateForRef(pinnedRef) === false) {
-        errors.push(
-          `Pinned Frigate archive '${pinnedRef}' predates Pixel 4 (flame) external-RTSP + Qualcomm Venus 5.4 (--hwaccel auto) Frigate support. Pin v0.6.0+ or a 40-char commit SHA containing the flame Frigate backend.`
-        );
-      } else if (
-        options?.selectedReleaseTag &&
-        supportsFlameFrigateForRef(options.selectedReleaseTag) === false
-      ) {
-        errors.push(
-          `Selected release '${options.selectedReleaseTag}' predates Pixel 4 (flame) Frigate support. Select v0.6.0+ or a local build.`
-        );
-      } else if (COMMIT_SHA_RE.test(pinnedRef)) {
-        warnings.push(
-          "Frigate pin is a raw commit SHA: ensure its examples/frigate/setup.sh includes Qualcomm Venus 5.4 (--hwaccel auto) support for Pixel 4."
-        );
-      }
     } else {
-      const pinLayout = expectedFrigateCliLayoutForRef(pinnedRef);
-      const imageLayout =
-        options?.rootfsCliLayout ??
-        (options?.selectedReleaseTag ? expectedFrigateCliLayoutForRef(options.selectedReleaseTag) : null);
-      if (isLga && supportsRangoFrigateForRef(pinnedRef) === false) {
-        errors.push(
-          `Pinned Frigate archive '${pinnedRef}' predates Tensor G5 (rango) Buenos Edge TPU / WAVE6 VPU support. Pin v0.4.0+ or a 40-char commit SHA containing the rango Frigate backend.`
-        );
-      } else if (
-        isLga &&
-        options?.selectedReleaseTag &&
-        supportsRangoFrigateForRef(options.selectedReleaseTag) === false
-      ) {
-        errors.push(
-          `Selected release '${options.selectedReleaseTag}' predates Tensor G5 (rango) Buenos Edge TPU / WAVE6 VPU Frigate support. Select v0.4.0+ or a local build.`
-        );
-      } else if (options?.rootfsCliLayout === "mixed") {
-        errors.push(
-          "Selected rootfs image mixes legacy headless-*.py tools and renamed CLI tools; use a single clean release image."
-        );
-      } else if (
-        pinLayout &&
-        imageLayout &&
-        (imageLayout === "legacy" || imageLayout === "descriptive") &&
-        pinLayout !== imageLayout
-      ) {
-        const pinDesc =
-          pinLayout === "legacy"
-            ? "legacy v0.2.x CLIs (headless-tpu.py, headless-mfc-encode.py, headless-camera.py)"
-            : "v0.3.0+ descriptive CLIs (tpu-ctl, mfc-encode, camera-ctl)";
-        const imgDesc =
-          imageLayout === "legacy" ? "legacy v0.2.x rootfs image" : "v0.3.0+ renamed rootfs image";
-        errors.push(
-          `Pinned Frigate archive '${pinnedRef}' expects ${pinDesc}, which is incompatible with the selected ${imgDesc}. Pin a tag or commit matching the selected rootfs release.`
-        );
-      } else if (COMMIT_SHA_RE.test(pinnedRef)) {
-        warnings.push(
-          isLga
-            ? "Frigate pin is a raw commit SHA: ensure its examples/frigate/setup.sh includes Tensor G5 (rango) Buenos TPU and WAVE6 VPU support matching this rootfs."
-            : "Frigate pin is a raw commit SHA: ensure its examples/frigate/setup.sh matches the selected rootfs image's CLI era (v0.2.x headless-*.py vs v0.3.0+ tpu-ctl/mfc-encode/camera-ctl)."
-        );
-      }
+      const compat = checkFrigatePinCompatibility({
+        deviceSoc: options?.deviceSoc,
+        pinnedRef,
+        selectedReleaseTag: options?.selectedReleaseTag,
+        rootfsCliLayout: options?.rootfsCliLayout,
+      });
+      errors.push(...compat.errors);
+      warnings.push(...compat.warnings);
     }
     if (!SHA256_HEX_RE.test(cfg.frigate.pinnedArchiveSha256.trim())) {
       errors.push("Frigate example bootstrap requires a verified SHA-256 digest for the pinned repository archive.");
@@ -846,8 +1077,7 @@ export function resolveChargeThresholds(cfg: HeadlessConfig): { start: number; s
 /**
  * Shared setup.sh flag builder used by both first-boot cloud-init bootstrap and CLI export.
  */
-export function buildKismetSetupArgs(cfg: Pick<HeadlessConfig, "username" | "kismet">): string[] {
-  void cfg.username;
+export function buildKismetSetupArgs(cfg: Pick<HeadlessConfig, "kismet">): string[] {
   const bindAddress = cfg.kismet.webAccess === "lan" ? "0.0.0.0" : "127.0.0.1";
   return [
     "--user",

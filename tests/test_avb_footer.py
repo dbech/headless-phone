@@ -4,21 +4,70 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import struct
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(REPO_ROOT / "tools"))
+for _p in (REPO_ROOT, REPO_ROOT / "tools", REPO_ROOT / "rootfs" / "overlay" / "usr" / "local" / "lib"):
+    if str(_p) not in sys.path:
+        sys.path.insert(0, str(_p))
 
 import avb_footer  # noqa: E402
 import flash  # noqa: E402
+import headless_bootimg  # noqa: E402
 import triage  # noqa: E402
+from tests._helpers import load_script_module  # noqa: E402
+
+
+def _raw_fdt(struct_bytes: bytes, strings_bytes: bytes) -> bytes:
+    """Pack a minimal big-endian FDT v17 blob with 16-byte zero mem_rsvmap."""
+    off_struct = 56
+    off_strings = off_struct + len(struct_bytes)
+    total = off_strings + len(strings_bytes)
+    return (
+        struct.pack(
+            ">10I",
+            0xD00DFEED,
+            total,
+            off_struct,
+            off_strings,
+            40,
+            17,
+            16,
+            0,
+            len(strings_bytes),
+            len(struct_bytes),
+        )
+        + (b"\x00" * 16)
+        + struct_bytes
+        + strings_bytes
+    )
+
+
+def _fake_getvar(product: str = "XQ-CT72", part_hex: str = "0x20000") -> subprocess.CompletedProcess[str]:
+    out = "\n".join(
+        [
+            f"(bootloader) product:{product}",
+            "(bootloader) unlocked:yes",
+            "(bootloader) slot-count:2",
+            "(bootloader) current-slot:a",
+            "(bootloader) has-slot:boot:yes",
+            "(bootloader) has-slot:vendor_boot:yes",
+            "(bootloader) has-slot:dtbo:yes",
+            f"(bootloader) partition-size:boot_a:{part_hex}",
+            f"(bootloader) partition-size:vendor_boot_a:{part_hex}",
+            f"(bootloader) partition-size:dtbo_a:{part_hex}",
+        ]
+    )
+    return subprocess.CompletedProcess(["fastboot"], 0, "", out)
 
 
 def _make_minimal_boot_v4(path: Path) -> None:
@@ -247,19 +296,11 @@ DTC_PDX223_PREPEND_SHADOW_OVL_FDT = bytes.fromhex(
 )
 
 
-def _make_valid_fdt() -> bytes:
-    return DTC_PDX223_BASE_FDT
-
-
-def _make_valid_overlay_fdt() -> bytes:
-    return DTC_PDX223_OVERLAY_FDT
-
-
 def _make_minimal_vendor_boot_v4(path: Path, *, dtb: bytes | None = None) -> None:
     """Create a minimal structurally valid Header v4 vendor_boot image for flasher tests."""
     page = 4096
     vramdisk = b"V" * 128
-    dtb_bytes = _make_valid_fdt() if dtb is None else dtb
+    dtb_bytes = DTC_PDX223_BASE_FDT if dtb is None else dtb
     table_entry = struct.pack("<III32s64s", len(vramdisk), 0, 1, b"", b"")
     buf = bytearray(page)
     struct.pack_into("<8sIIIII", buf, 0, b"VNDRBOOT", 4, page, 0x8000, 0x1000000, len(vramdisk))
@@ -386,7 +427,7 @@ class TestAvbFooter(unittest.TestCase):
 
 
 def _make_minimal_dtbo(path: Path, *, entry_count: int = 1, payload: bytes | None = None) -> None:
-    blob = _make_valid_overlay_fdt() if payload is None else payload
+    blob = DTC_PDX223_OVERLAY_FDT if payload is None else payload
     entries_off = 32
     entry_sz = 32
     payload_start = entries_off + entry_count * entry_sz
@@ -425,7 +466,7 @@ class TestFastbootProductsAllowlist(unittest.TestCase):
             boot.write_bytes(bytes(b3))
             v3 = bytearray(4096 * 3)
             v3[0:8] = b"VNDRBOOT"
-            dtb3 = _make_valid_fdt()
+            dtb3 = DTC_PDX223_BASE_FDT
             struct.pack_into("<IIIII", v3, 8, 3, 4096, 0, 0, 4096)
             struct.pack_into("<IIQ", v3, 2096, 2112, len(dtb3), 0x1F00000)
             v3[8192 : 8192 + len(dtb3)] = dtb3
@@ -484,24 +525,7 @@ class TestFastbootProductsAllowlist(unittest.TestCase):
             plan, meta = flash.resolve_boot_plan(bdir)
             targets = [(f"{p}_a", fp) for p, fp in plan]
 
-            def fake_getvar(product: str, part_hex: str = "0x20000") -> subprocess.CompletedProcess[str]:
-                out = "\n".join(
-                    [
-                        f"(bootloader) product:{product}",
-                        "(bootloader) unlocked:yes",
-                        "(bootloader) slot-count:2",
-                        "(bootloader) current-slot:a",
-                        "(bootloader) has-slot:boot:yes",
-                        "(bootloader) has-slot:vendor_boot:yes",
-                        "(bootloader) has-slot:dtbo:yes",
-                        f"(bootloader) partition-size:boot_a:{part_hex}",
-                        f"(bootloader) partition-size:vendor_boot_a:{part_hex}",
-                        f"(bootloader) partition-size:dtbo_a:{part_hex}",
-                    ]
-                )
-                return subprocess.CompletedProcess(["fastboot"], 0, "", out)
-
-            with mock.patch("flash.subprocess.run", return_value=fake_getvar("XQ-CT72", "0x20000")):
+            with mock.patch("flash.subprocess.run", return_value=_fake_getvar("XQ-CT72", "0x20000")):
                 layout = flash.preflight_fastboot_device(
                     fastboot="fastboot",
                     serial="PDX223TEST01",
@@ -516,7 +540,7 @@ class TestFastbootProductsAllowlist(unittest.TestCase):
             self.assertEqual(layout["product"], "XQ-CT72")
 
             # Live partition larger than AVB-footered image must fail closed (footer wouldn't land at partition end)
-            with mock.patch("flash.subprocess.run", return_value=fake_getvar("XQ-CT72", "0x6000000")):
+            with mock.patch("flash.subprocess.run", return_value=_fake_getvar("XQ-CT72", "0x6000000")):
                 with self.assertRaisesRegex(SystemExit, "AVB hash footer check failed"):
                     flash.preflight_fastboot_device(
                         fastboot="fastboot",
@@ -530,7 +554,7 @@ class TestFastbootProductsAllowlist(unittest.TestCase):
                         require_avb_footer=True,
                     )
 
-            with mock.patch("flash.subprocess.run", return_value=fake_getvar("raven")):
+            with mock.patch("flash.subprocess.run", return_value=_fake_getvar("raven")):
                 with self.assertRaises(SystemExit) as ctx:
                     flash.preflight_fastboot_device(
                         fastboot="fastboot",
@@ -611,25 +635,7 @@ class TestFastbootProductsAllowlist(unittest.TestCase):
             # Direct preflight_fastboot_device call with untrusted device aliasing XQ-CT72 must fail closed
             plan, meta = flash.resolve_boot_plan(bdir)
             targets = [(f"{p}_a", fp) for p, fp in plan]
-            fake_getvar = subprocess.CompletedProcess(
-                ["fastboot"],
-                0,
-                "",
-                "\n".join(
-                    [
-                        "(bootloader) product:XQ-CT72",
-                        "(bootloader) unlocked:yes",
-                        "(bootloader) slot-count:2",
-                        "(bootloader) current-slot:a",
-                        "(bootloader) has-slot:boot:yes",
-                        "(bootloader) has-slot:vendor_boot:yes",
-                        "(bootloader) has-slot:dtbo:yes",
-                        "(bootloader) partition-size:boot_a:0x20000",
-                        "(bootloader) partition-size:vendor_boot_a:0x20000",
-                        "(bootloader) partition-size:dtbo_a:0x20000",
-                    ]
-                ),
-            )
+            fake_getvar = _fake_getvar()
             with mock.patch("flash.subprocess.run", return_value=fake_getvar):
                 with self.assertRaisesRegex(SystemExit, "belongs to trusted profile 'pdx223'"):
                     flash.preflight_fastboot_device(
@@ -678,25 +684,7 @@ class TestFastbootProductsAllowlist(unittest.TestCase):
 
             plan_v3, meta_v3 = flash.resolve_boot_plan(bdir)
             targets_v3 = [(f"{p}_a", fp) for p, fp in plan_v3]
-            fake_getvar = subprocess.CompletedProcess(
-                ["fastboot"],
-                0,
-                "",
-                "\n".join(
-                    [
-                        "(bootloader) product:XQ-CT72",
-                        "(bootloader) unlocked:yes",
-                        "(bootloader) slot-count:2",
-                        "(bootloader) current-slot:a",
-                        "(bootloader) has-slot:boot:yes",
-                        "(bootloader) has-slot:vendor_boot:yes",
-                        "(bootloader) has-slot:dtbo:yes",
-                        "(bootloader) partition-size:boot_a:0x20000",
-                        "(bootloader) partition-size:vendor_boot_a:0x20000",
-                        "(bootloader) partition-size:dtbo_a:0x20000",
-                    ]
-                ),
-            )
+            fake_getvar = _fake_getvar()
             with mock.patch("flash.subprocess.run", return_value=fake_getvar):
                 with self.assertRaisesRegex(SystemExit, "requires Android boot header_version=4"):
                     flash.preflight_fastboot_device(
@@ -780,29 +768,7 @@ class TestFastbootProductsAllowlist(unittest.TestCase):
                 flash.main(["--boot-dir", str(bdir), "--slot", "a", "--dry-run"])
 
             # 7. FDT placing a parent property AFTER a child node violates Devicetree spec and MUST fail closed!
-            prop_after_child_struct = struct.pack(">10I", 1, 0, 1, 0x63000000, 2, 3, 0, 0, 2, 9)
-            prop_after_child_strings = b"p\x00"
-            off_struct = 56
-            off_strings = off_struct + len(prop_after_child_struct)
-            tot_pac = off_strings + len(prop_after_child_strings)
-            prop_after_child_fdt = (
-                struct.pack(
-                    ">10I",
-                    0xD00DFEED,
-                    tot_pac,
-                    off_struct,
-                    off_strings,
-                    40,
-                    17,
-                    16,
-                    0,
-                    len(prop_after_child_strings),
-                    len(prop_after_child_struct),
-                )
-                + (b"\x00" * 16)
-                + prop_after_child_struct
-                + prop_after_child_strings
-            )
+            prop_after_child_fdt = _raw_fdt(struct.pack(">10I", 1, 0, 1, 0x63000000, 2, 3, 0, 0, 2, 9), b"p\x00")
             self._build_bundle(bdir, fastboot_products=["pdx223", "XQ-CT72"], with_avb_footers=True)
             _make_minimal_vendor_boot_v4(bdir / "vendor_boot.img", dtb=prop_after_child_fdt)
             avb_footer.add_hash_footer(image_path=bdir / "vendor_boot.img", partition_name="vendor_boot", partition_size=131072)
@@ -849,25 +815,7 @@ class TestFastbootProductsAllowlist(unittest.TestCase):
 
             plan, meta = flash.resolve_boot_plan(bdir)
             targets = [(f"{p}_a", fp) for p, fp in plan]
-            fake_getvar = subprocess.CompletedProcess(
-                ["fastboot"],
-                0,
-                "",
-                "\n".join(
-                    [
-                        "(bootloader) product:XQ-CT72",
-                        "(bootloader) unlocked:yes",
-                        "(bootloader) slot-count:2",
-                        "(bootloader) current-slot:a",
-                        "(bootloader) has-slot:boot:yes",
-                        "(bootloader) has-slot:vendor_boot:yes",
-                        "(bootloader) has-slot:dtbo:yes",
-                        "(bootloader) partition-size:boot_a:0x20000",
-                        "(bootloader) partition-size:vendor_boot_a:0x20000",
-                        "(bootloader) partition-size:dtbo_a:0x20000",
-                    ]
-                ),
-            )
+            fake_getvar = _fake_getvar()
             with mock.patch("flash.subprocess.run", return_value=fake_getvar):
                 with self.assertRaisesRegex(SystemExit, "truncated ANDROID! v4 image"):
                     flash.preflight_fastboot_device(
@@ -883,12 +831,6 @@ class TestFastbootProductsAllowlist(unittest.TestCase):
                     )
 
     def test_concatenated_fdt_validation_avoids_quadratic_copy(self) -> None:
-        import io
-        import time
-
-        sys.path.insert(0, str(REPO_ROOT / "rootfs" / "overlay" / "usr" / "local" / "lib"))
-        import headless_bootimg
-
         # 5.76 MB multi-DTB section (80,000 real 72-byte FDT blobs + trailing zero padding)
         count = 80_000
         blob = DTC_MINIMAL_FDT * count + b"\x00" * 4096
@@ -916,35 +858,8 @@ class TestFastbootProductsAllowlist(unittest.TestCase):
             )
 
     def test_fdt_property_name_validation_is_constant_time_per_property(self) -> None:
-        import io
-        import time
-
-        sys.path.insert(0, str(REPO_ROOT / "rootfs" / "overlay" / "usr" / "local" / "lib"))
-        import headless_bootimg
-
         def _build_fdt(struct_words: list[int], strings_bytes: bytes) -> bytes:
-            off_rsv = 40
-            off_struct = 56
-            sz_struct = len(struct_words) * 4
-            off_strings = off_struct + sz_struct
-            sz_strings = len(strings_bytes)
-            total = off_strings + sz_strings
-            hdr = struct.pack(
-                ">10I",
-                0xD00DFEED,
-                total,
-                off_struct,
-                off_strings,
-                off_rsv,
-                17,
-                16,
-                0,
-                sz_strings,
-                sz_struct,
-            )
-            rsv = b"\x00" * 16
-            body = struct.pack(f">{len(struct_words)}I", *struct_words)
-            return hdr + rsv + body + strings_bytes
+            return _raw_fdt(struct.pack(f">{len(struct_words)}I", *struct_words), strings_bytes)
 
         # 560 KB fixture: 4,000 properties all referencing one 512 KB NUL-terminated name.
         prop_count = 4000
@@ -1017,26 +932,7 @@ class TestFastbootProductsAllowlist(unittest.TestCase):
                 # Live fastboot preflight MUST also reject before any fastboot write
                 plan, meta = flash.resolve_boot_plan(bdir)
                 targets = [(f"{p}_a", fp) for p, fp in plan]
-                fake_getvar = subprocess.CompletedProcess(
-                    ["fastboot"],
-                    0,
-                    "",
-                    "\n".join(
-                        [
-                            "(bootloader) product:XQ-CT72",
-                            "(bootloader) unlocked:yes",
-                            "(bootloader) slot-count:2",
-                            "(bootloader) current-slot:a",
-                            "(bootloader) has-slot:boot:yes",
-                            "(bootloader) has-slot:vendor_boot:yes",
-                            "(bootloader) has-slot:dtbo:yes",
-                            f"(bootloader) partition-size:boot_a:{hex(part_sz)}",
-                            f"(bootloader) partition-size:vendor_boot_a:{hex(part_sz)}",
-                            f"(bootloader) partition-size:dtbo_a:{hex(part_sz)}",
-                        ]
-                    ),
-                )
-                with mock.patch("flash.subprocess.run", return_value=fake_getvar):
+                with mock.patch("flash.subprocess.run", return_value=_fake_getvar("XQ-CT72", hex(part_sz))):
                     with self.assertRaisesRegex(SystemExit, err_pat):
                         flash.preflight_fastboot_device(
                             fastboot="fastboot",
@@ -1051,33 +947,6 @@ class TestFastbootProductsAllowlist(unittest.TestCase):
                         )
 
     def test_fdt_tree_first_occurrence_and_nop_before_root_match_libfdt(self) -> None:
-        sys.path.insert(0, str(REPO_ROOT / "rootfs" / "overlay" / "usr" / "local" / "lib"))
-        import headless_bootimg
-
-        def _raw_fdt(struct_bytes: bytes, strings_bytes: bytes) -> bytes:
-            rsv = struct.pack(">QQ", 0, 0)
-            off_struct = 56
-            off_strings = off_struct + len(struct_bytes)
-            total = off_strings + len(strings_bytes)
-            return (
-                struct.pack(
-                    ">10I",
-                    0xD00DFEED,
-                    total,
-                    off_struct,
-                    off_strings,
-                    40,
-                    17,
-                    16,
-                    0,
-                    len(strings_bytes),
-                    len(struct_bytes),
-                )
-                + rsv
-                + struct_bytes
-                + strings_bytes
-            )
-
         def _begin(name: bytes) -> bytes:
             raw = name + b"\x00"
             raw += b"\x00" * ((4 - len(raw) % 4) % 4)
@@ -1173,15 +1042,10 @@ class TestFastbootProductsAllowlist(unittest.TestCase):
 
 class TestHwStatusEnodataResilience(unittest.TestCase):
     def test_read_text_handles_sysfs_enodata_and_type_error(self) -> None:
-        import importlib.machinery
-        import importlib.util
-
-        hw_path = REPO_ROOT / "rootfs" / "overlay" / "usr" / "local" / "bin" / "hw-status"
-        loader = importlib.machinery.SourceFileLoader("headless_hw_status_enodata", str(hw_path))
-        spec = importlib.util.spec_from_loader(loader.name, loader)
-        assert spec is not None
-        mod = importlib.util.module_from_spec(spec)
-        loader.exec_module(mod)
+        mod = load_script_module(
+            REPO_ROOT / "rootfs" / "overlay" / "usr" / "local" / "bin" / "hw-status",
+            "headless_hw_status_enodata",
+        )
 
         with mock.patch.object(Path, "read_bytes", side_effect=TypeError("can't concat NoneType to bytes")):
             self.assertIsNone(mod._read_text(Path("/sys/class/power_supply/qcom-battmgr-bat/capacity")))
@@ -1237,14 +1101,29 @@ class TestFlashUserdataPreflight(unittest.TestCase):
             (tree / "etc" / "headless-phone").mkdir(parents=True)
             (tree / "etc" / "headless-phone" / "device").write_text("flame\n", encoding="utf-8")
             ext4_img = root / "rootfs-flame.ext4"
-            ext4_img.write_bytes(b"\x00" * (4 * 1024 * 1024))
-            mkfs = subprocess.run(
-                ["mkfs.ext4", "-q", "-F", "-b", "4096", "-d", str(tree), str(ext4_img)],
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            self.assertEqual(mkfs.returncode, 0, mkfs.stderr)
+            def _make_ext4(dest: Path) -> Path:
+                dest.write_bytes(b"\x00" * (4 * 1024 * 1024))
+                r = subprocess.run(
+                    ["mkfs.ext4", "-q", "-F", "-b", "4096", "-d", str(tree), str(dest)],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(r.returncode, 0, r.stderr)
+                return dest
+
+            def _wrap_sparse(raw_bytes: bytes, dest: Path) -> Path:
+                nb = len(raw_bytes) // 4096
+                sh = struct.pack("<IHHHHIIII", flash.SPARSE_HEADER_MAGIC, 1, 0, 28, 12, 4096, nb, 1, 0)
+                sc = struct.pack("<HHII", flash.SPARSE_CHUNK_RAW, 0, nb, 12 + len(raw_bytes))
+                dest.write_bytes(sh + sc + raw_bytes)
+                return dest
+
+            def _make_ext4_and_sparse(tag: str) -> tuple[Path, Path]:
+                raw_p = _make_ext4(root / f"bad-{tag}.ext4")
+                return raw_p, _wrap_sparse(raw_p.read_bytes(), root / f"bad-{tag}.simg")
+
+            _make_ext4(ext4_img)
             info = flash.validate_userdata_image(ext4_img, require_raw_ext4=True)
             self.assertEqual(info["format"], "ext4")
             self.assertEqual(info["device_marker"], "flame")
@@ -1253,11 +1132,7 @@ class TestFlashUserdataPreflight(unittest.TestCase):
 
             # Valid single-chunk sparse wrapping the same ext4 payload
             raw_bytes = ext4_img.read_bytes()
-            nblks = len(raw_bytes) // 4096
-            simg = root / "rootfs-flame.simg"
-            s_hdr = struct.pack("<IHHHHIIII", flash.SPARSE_HEADER_MAGIC, 1, 0, 28, 12, 4096, nblks, 1, 0)
-            s_chdr = struct.pack("<HHII", flash.SPARSE_CHUNK_RAW, 0, nblks, 12 + len(raw_bytes))
-            simg.write_bytes(s_hdr + s_chdr + raw_bytes)
+            simg = _wrap_sparse(raw_bytes, root / "rootfs-flame.simg")
             sinfo = flash.validate_userdata_image(simg)
             self.assertEqual(sinfo["format"], "sparse")
             self.assertEqual(sinfo["payload_size"], len(raw_bytes))
@@ -1268,37 +1143,12 @@ class TestFlashUserdataPreflight(unittest.TestCase):
 
             # Explicit /etc/headless-phone/factory-user = admin is read cleanly (v0.7.0+ layout)
             (tree / "etc" / "headless-phone" / "factory-user").write_text("admin\n", encoding="utf-8")
-            admin_ext4 = root / "rootfs-flame-admin.ext4"
-            admin_ext4.write_bytes(b"\x00" * (4 * 1024 * 1024))
-            mkfs_admin = subprocess.run(
-                ["mkfs.ext4", "-q", "-F", "-b", "4096", "-d", str(tree), str(admin_ext4)],
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            self.assertEqual(mkfs_admin.returncode, 0, mkfs_admin.stderr)
+            admin_ext4 = _make_ext4(root / "rootfs-flame-admin.ext4")
             self.assertEqual(flash.validate_userdata_image(admin_ext4)["factory_user"], "admin")
 
             # Oversized (>64 B), invalid-value ("Bad User" / "root"), and non-regular (symlink)
             # /etc/headless-phone/factory-user markers must fail closed on BOTH raw ext4 and sparse .simg
             # rather than silently falling back to legacy "pixel".
-            def _make_ext4_and_sparse(tag: str) -> tuple[Path, Path]:
-                raw_p = root / f"bad-{tag}.ext4"
-                raw_p.write_bytes(b"\x00" * (4 * 1024 * 1024))
-                r = subprocess.run(
-                    ["mkfs.ext4", "-q", "-F", "-b", "4096", "-d", str(tree), str(raw_p)],
-                    capture_output=True,
-                    text=True,
-                    check=False,
-                )
-                self.assertEqual(r.returncode, 0, r.stderr)
-                rb = raw_p.read_bytes()
-                nb = len(rb) // 4096
-                sp_p = root / f"bad-{tag}.simg"
-                sh = struct.pack("<IHHHHIIII", flash.SPARSE_HEADER_MAGIC, 1, 0, 28, 12, 4096, nb, 1, 0)
-                sc = struct.pack("<HHII", flash.SPARSE_CHUNK_RAW, 0, nb, 12 + len(rb))
-                sp_p.write_bytes(sh + sc + rb)
-                return raw_p, sp_p
 
             marker_path = tree / "etc" / "headless-phone" / "factory-user"
             for tag, content, err_re in (
@@ -1345,13 +1195,7 @@ class TestFlashUserdataPreflight(unittest.TestCase):
             self.assertEqual(corrupt_dir_raw[fuser_name_pos - 2], len(b"factory-user"))
             struct.pack_into("<H", corrupt_dir_raw, fuser_name_pos - 4, 0)
             corrupt_raw_path.write_bytes(bytes(corrupt_dir_raw))
-            corrupt_simg_path = root / "corrupt-dir.simg"
-            c_nb = len(corrupt_dir_raw) // 4096
-            corrupt_simg_path.write_bytes(
-                struct.pack("<IHHHHIIII", flash.SPARSE_HEADER_MAGIC, 1, 0, 28, 12, 4096, c_nb, 1, 0)
-                + struct.pack("<HHII", flash.SPARSE_CHUNK_RAW, 0, c_nb, 12 + len(corrupt_dir_raw))
-                + bytes(corrupt_dir_raw)
-            )
+            corrupt_simg_path = _wrap_sparse(bytes(corrupt_dir_raw), root / "corrupt-dir.simg")
             # Confirm `device` entry is still readable while `factory-user` fails closed as unreadable
             self.assertEqual(
                 flash._read_ext4_small_file_from_reader(
@@ -1364,6 +1208,28 @@ class TestFlashUserdataPreflight(unittest.TestCase):
             for candidate in (corrupt_raw_path, corrupt_simg_path):
                 with self.assertRaisesRegex(SystemExit, r"factory-user.*unreadable"):
                     flash.validate_userdata_image(candidate)
+
+    def test_resolve_boot_plan_legacy_bundle_honors_keep_stock_partitions_bug216(self) -> None:
+        """BUG216: legacy bundle without boot-manifest.json honors keep_stock_partitions={'vendor_boot'}."""
+        from tests._helpers import build_boot_shim_kernel
+
+        with tempfile.TemporaryDirectory() as td:
+            bdir = Path(td)
+            # Kernel-only Header v4 boot.img (valid BOOT_SHIM) + matching ramdisk-only Header v4 init_boot.img
+            page = 4096
+            ramdisk = b"R" * 4096
+            kernel = build_boot_shim_kernel("headless.root_part=userdata", embedded_initrd=ramdisk)
+            boot_hdr = struct.pack("<8sIIII16sI1536sI", b"ANDROID!", len(kernel), 0, 0, 1584, b"\x00" * 16, 4, b"", 0)
+            (bdir / "boot.img").write_bytes(boot_hdr + b"\x00" * (page - len(boot_hdr)) + kernel)
+            ib_hdr = struct.pack("<8sIIII16sI1536sI", b"ANDROID!", 0, len(ramdisk), 0, 1584, b"\x00" * 16, 4, b"", 0)
+            (bdir / "init_boot.img").write_bytes(ib_hdr + b"\x00" * (page - len(ib_hdr)) + ramdisk)
+
+            with self.assertRaisesRegex(SystemExit, "missing required vendor boot image"):
+                flash.resolve_boot_plan(bdir)
+
+            plan, meta = flash.resolve_boot_plan(bdir, keep_stock_partitions={"vendor_boot"})
+            self.assertEqual([p for p, _ in plan], ["boot", "init_boot"])
+            self.assertEqual(meta["header_version"], 4)
 
 
 if __name__ == "__main__":

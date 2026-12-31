@@ -56,6 +56,7 @@ import stat
 import struct
 import subprocess
 import sys
+import threading
 from datetime import datetime, timezone
 from typing import Any, Callable, Iterator, Mapping, Sequence
 
@@ -246,10 +247,9 @@ def _fsync_dir(dir_path: pathlib.Path, *, strict: bool = False) -> None:
             raise BootCtlError(f"failed to fsync directory {dir_path}: {exc}") from exc
 
 
-def _atomic_write_json(path: pathlib.Path, data: Mapping[str, Any]) -> None:
+def _atomic_write_bytes(path: pathlib.Path, payload: bytes, *, strict_dir_fsync: bool = True) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.parent / f".{path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp"
-    payload = (json.dumps(data, indent=2, sort_keys=True) + "\n").encode("utf-8")
     try:
         with tmp.open("wb") as fp:
             fp.write(payload)
@@ -257,11 +257,16 @@ def _atomic_write_json(path: pathlib.Path, data: Mapping[str, Any]) -> None:
             os.fsync(fp.fileno())
         os.chmod(tmp, 0o644)
         os.replace(tmp, path)
-        _fsync_dir(path.parent, strict=True)
+        _fsync_dir(path.parent, strict=strict_dir_fsync)
     except Exception:
         with contextlib.suppress(OSError):
             tmp.unlink()
         raise
+
+
+def _atomic_write_json(path: pathlib.Path, data: Mapping[str, Any]) -> None:
+    payload = (json.dumps(data, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    _atomic_write_bytes(path, payload, strict_dir_fsync=True)
 
 
 def _read_json(path: pathlib.Path, *, strict: bool = False) -> dict[str, Any] | None:
@@ -368,6 +373,7 @@ def read_device_info(ctx: BootContext) -> dict[str, str]:
 
     rootfs_part = conf.get("ROOTFS_PARTITION", "").strip() or "userdata"
     rootfs_label = conf.get("ROOTFS_LABEL", "").strip() or "headless-root"
+    boot_shim = conf.get("BOOT_SHIM", "").strip()
 
     return {
         "codename": codename,
@@ -382,6 +388,7 @@ def read_device_info(ctx: BootContext) -> dict[str, str]:
         "requires_vendor_boot_modules": req_vmods_val,
         "rootfs_partition": rootfs_part,
         "rootfs_label": rootfs_label,
+        "boot_shim": boot_shim,
     }
 
 
@@ -533,13 +540,17 @@ def _critical_write_lock(ctx: BootContext, *, dry_run: bool = False) -> Iterator
             raise BootCtlError(
                 f"refusing critical boot write: emergency low-battery poweroff is pending ({sentinel_path})"
             )
-    except BootCtlError:
+    except BaseException as exc:
         if fd is not None:
             if fcntl is not None:
                 with contextlib.suppress(OSError):
                     fcntl.flock(fd, fcntl.LOCK_UN)
             with contextlib.suppress(OSError):
                 os.close(fd)
+        if isinstance(exc, OSError):
+            raise BootCtlError(
+                f"refusing critical boot write: unable to acquire {lock_path}: {exc}"
+            ) from exc
         raise
 
     try:
@@ -556,7 +567,7 @@ def _critical_write_lock(ctx: BootContext, *, dry_run: bool = False) -> Iterator
 @contextlib.contextmanager
 def _defer_termination_signals() -> Iterator[None]:
     """Defer SIGINT/SIGTERM/SIGHUP across atomic partition & slot-switch commits."""
-    if os.name != "posix":
+    if os.name != "posix" or threading.current_thread() is not threading.main_thread():
         yield
         return
     caught: list[int] = []
@@ -570,8 +581,11 @@ def _defer_termination_signals() -> Iterator[None]:
         if sig is None:
             continue
         try:
-            prev_handlers[sig] = signal.getsignal(sig)
+            prev = signal.getsignal(sig)
+            if prev == signal.SIG_IGN:
+                continue
             signal.signal(sig, _handler)
+            prev_handlers[sig] = prev
         except (ValueError, OSError):
             pass
     try:
@@ -590,23 +604,40 @@ def _defer_termination_signals() -> Iterator[None]:
 
 
 def _find_battery_sysfs_dirs(ctx: BootContext) -> list[pathlib.Path]:
+    """Return candidate battery power_supply directories in priority order."""
     ps_dir = ctx.sysfs_dir / "class" / "power_supply"
-    if not ps_dir.is_dir():
-        return []
-    preferred: list[pathlib.Path] = []
-    others: list[pathlib.Path] = []
-    for entry in sorted(ps_dir.iterdir()):
-        if not entry.is_dir():
+    out: list[pathlib.Path] = []
+    seen: set[str] = set()
+    try:
+        if not ps_dir.is_dir():
+            return out
+        for preferred in ("battery", "dual_battery", "dualbatt"):
+            direct = ps_dir / preferred
+            if direct.is_dir():
+                out.append(direct)
+                seen.add(direct.name)
+        entries = sorted(ps_dir.iterdir())
+    except OSError:
+        return out
+
+    maxfg_fallback: list[pathlib.Path] = []
+    for entry in entries:
+        if entry.name in seen:
+            continue
+        try:
+            if not entry.is_dir():
+                continue
+        except OSError:
             continue
         ptype = (_read_text(entry / "type") or "").strip().lower()
-        if ptype != "battery":
-            continue
-        name = entry.name.lower()
-        if name in ("battery", "bms", "maxfg", "max1720x_battery", "fg"):
-            preferred.append(entry)
-        else:
-            others.append(entry)
-    return preferred + others
+        if ptype == "battery":
+            out.append(entry)
+            seen.add(entry.name)
+        elif entry.name.lower().startswith("maxfg"):
+            maxfg_fallback.append(entry)
+            seen.add(entry.name)
+    out.extend(maxfg_fallback)
+    return out
 
 
 def _probe_int(path: pathlib.Path) -> int | None:
@@ -617,6 +648,27 @@ def _probe_int(path: pathlib.Path) -> int | None:
         return int(raw.split()[0], 10)
     except ValueError:
         return None
+
+
+def _probe_battery_present(bat_dir: pathlib.Path) -> int | None:
+    """Return 1/0 if present is valid, None if absent, or -1 if unreadable/invalid."""
+    present_path = bat_dir / "present"
+    try:
+        if not present_path.exists():
+            return None
+    except OSError:
+        return -1
+    val = _probe_int(present_path)
+    if val is None or val not in (0, 1):
+        return -1
+    return val
+
+
+def _probe_battery_capacity(bat_dir: pathlib.Path) -> int | None:
+    val = _probe_int(bat_dir / "capacity")
+    if val is None or not (0 <= val <= 100):
+        return None
+    return val
 
 
 def _probe_voltage_uv(bat_dir: pathlib.Path) -> int | None:
@@ -633,49 +685,90 @@ def check_battery_gate(
     min_battery: int = DEFAULT_MIN_BATTERY,
     min_voltage_uv: int = DEFAULT_MIN_VOLTAGE_UV,
 ) -> dict[str, Any]:
-    """Read battery SoC & voltage; fail closed if telemetry is missing or below threshold."""
+    """Read battery SoC & voltage with dual-battery/maxfg backfill; fail closed on invalid/low readings."""
     dirs = _find_battery_sysfs_dirs(ctx)
     if not dirs:
         return {
-            "ok": False,
+            "ok": True,
             "present": None,
             "capacity": None,
             "voltage_uv": None,
             "status": None,
             "source": None,
-            "reason": "no Battery power_supply node found in sysfs",
+            "reason": "no battery power_supply detected (batteryless)",
         }
+
+    probed: list[tuple[pathlib.Path, int | None]] = [
+        (cand, _probe_battery_present(cand)) for cand in dirs
+    ]
+    present_by_dir = dict(probed)
+
     chosen: pathlib.Path | None = None
-    cap: int | None = None
-    volt: int | None = None
-    present: int | None = None
-    status: str | None = None
-    for d in dirs:
-        p = _probe_int(d / "present")
-        if p == 0:
-            continue
-        c = _probe_int(d / "capacity")
-        v = _probe_voltage_uv(d)
-        if c is not None or v is not None:
-            chosen = d
-            present = p
-            cap = c
-            volt = v
-            status = _read_text(d / "status")
-            break
+    for cand, pres in probed:
+        if pres in (None, 1):
+            if _probe_battery_capacity(cand) is not None or _probe_voltage_uv(cand) is not None:
+                chosen = cand
+                break
     if chosen is None:
+        # Prefer any supply not explicitly reporting present == 0 so an unreadable
+        # present=-1 or present=1 supply with invalid readings fails closed.
+        for cand, pres in probed:
+            if pres != 0:
+                chosen = cand
+                break
+        if chosen is None:
+            chosen = dirs[0]
+
+    status = _read_text(chosen / "status")
+    present_probe = present_by_dir[chosen]
+    if present_probe == -1:
         return {
             "ok": False,
+            "present": None,
+            "capacity": None,
+            "voltage_uv": None,
+            "status": status,
+            "source": chosen.name,
+            "reason": f"battery present attribute unreadable or invalid ({chosen / 'present'})",
+        }
+    if present_probe == 0 and all(pres == 0 for _, pres in probed):
+        return {
+            "ok": True,
             "present": 0,
             "capacity": None,
             "voltage_uv": None,
-            "status": None,
-            "source": dirs[0].name,
-            "reason": "battery reports present=0 or unreadable capacity/voltage",
+            "status": status,
+            "source": chosen.name,
+            "reason": "battery present=0 (batteryless/bypassed)",
         }
+
+    cap_raw = _read_text(chosen / "capacity")
+    cap = _probe_battery_capacity(chosen)
+    volt = _probe_voltage_uv(chosen)
+
+    # Backfill missing/invalid capacity or voltage from secondary supplies (e.g. dual-battery/maxfg
+    # on foldable devices during transient -ENODATA) without overriding valid primary readings.
+    if cap is None or volt is None or status is None:
+        for alt in dirs:
+            if alt == chosen or present_by_dir[alt] not in (None, 1):
+                continue
+            if cap is None:
+                fb_cap = _probe_battery_capacity(alt)
+                if fb_cap is not None:
+                    cap = fb_cap
+                    cap_raw = str(fb_cap)
+            if volt is None:
+                fb_volt = _probe_voltage_uv(alt)
+                if fb_volt is not None:
+                    volt = fb_volt
+            if status is None:
+                status = _read_text(alt / "status")
+            if cap is not None and volt is not None and status is not None:
+                break
+
     reasons: list[str] = []
     if cap is None:
-        reasons.append(f"battery capacity unreadable ({chosen.name})")
+        reasons.append(f"battery capacity unreadable or out of range ({chosen.name}, raw={cap_raw!r})")
     elif cap < min_battery:
         reasons.append(f"battery capacity {cap}% < minimum {min_battery}%")
     if volt is None:
@@ -684,7 +777,7 @@ def check_battery_gate(
         reasons.append(f"battery voltage {volt / 1_000_000:.3f}V < minimum {min_voltage_uv / 1_000_000:.3f}V")
     return {
         "ok": len(reasons) == 0,
-        "present": present,
+        "present": present_probe if present_probe is not None else 1,
         "capacity": cap,
         "voltage_uv": volt,
         "status": status,
@@ -746,6 +839,8 @@ def parse_sha256sums(text: str) -> dict[str, str]:
             name = name[2:]
         if not name or "/" in name or "\\" in name or name in (".", ".."):
             raise BootCtlError(f"unsafe filename in SHA256SUMS.txt: {name!r}")
+        if name in sums and sums[name] != digest:
+            raise BootCtlError(f"conflicting duplicate checksum entry in SHA256SUMS.txt: {name!r}")
         sums[name] = digest
     if not sums:
         raise BootCtlError("SHA256SUMS.txt is empty")
@@ -1316,77 +1411,18 @@ def _validate_boot_images(
     plan: list[tuple[str, pathlib.Path]],
     *,
     expected_hdr_ver: int | None,
+    keeps_stock_vendor_boot: bool = False,
+    require_boot_shim: bool = False,
 ) -> dict[str, dict[str, Any]]:
-    by_part = {part: fpath for part, fpath in plan}
-    if "boot" not in by_part:
-        raise BootCtlError("boot directory must include a 'boot' partition image")
-    parsed: dict[str, dict[str, Any]] = {}
-    for part, fpath in plan:
-        try:
-            info = bootimg.parse_boot_image_file(fpath)
-        except (ValueError, struct.error, OSError) as exc:
-            raise BootCtlError(f"invalid boot image {fpath.name} ({part}): {exc}") from exc
-        if part == "boot":
-            if info.get("format") != "boot":
-                raise BootCtlError(f"{fpath.name} is not an ANDROID! boot image")
-            if int(info.get("kernel_size") or 0) <= 0:
-                raise BootCtlError(f"{fpath.name} has kernel_size=0")
-        elif part == "init_boot":
-            if info.get("format") != "boot" or info.get("header_version") != 4:
-                raise BootCtlError(f"{fpath.name} must be an ANDROID! Header v4 init_boot image")
-            if int(info.get("kernel_size") or 0) != 0 or int(info.get("ramdisk_size") or 0) <= 0:
-                raise BootCtlError(f"{fpath.name} must be ramdisk-only (kernel_size=0, ramdisk_size>0)")
-        elif part in ("vendor_boot", "vendor_kernel_boot"):
-            if info.get("format") != "vendor_boot":
-                raise BootCtlError(f"{fpath.name} is not a valid VNDRBOOT image")
-        elif part == "dtbo":
-            if info.get("format") != "dtbo":
-                raise BootCtlError(f"{fpath.name} is not a valid DTBO image")
-            if int(info.get("entry_count") or 0) <= 0:
-                raise BootCtlError(f"{fpath.name} contains 0 DTBO overlay entries")
-            if not info.get("all_entries_valid_fdt"):
-                raise BootCtlError(f"{fpath.name} contains an invalid FDT overlay entry (expected 0xd00dfeed)")
-        parsed[part] = info
-
-    boot_hdr = int(parsed["boot"]["header_version"])
-    if expected_hdr_ver is not None and boot_hdr != expected_hdr_ver:
-        raise BootCtlError(
-            f"boot-manifest.json declares boot_header_version={expected_hdr_ver}, "
-            f"but boot.img is header_version={boot_hdr}"
+    try:
+        return bootimg.validate_boot_image_set(
+            plan,
+            expected_hdr_ver=expected_hdr_ver,
+            keeps_stock_vendor_boot=keeps_stock_vendor_boot,
+            require_boot_shim=require_boot_shim,
         )
-    if "init_boot" in parsed and boot_hdr != 4:
-        raise BootCtlError(f"init_boot requires boot header_version=4 (got {boot_hdr})")
-    if "vendor_kernel_boot" in parsed and boot_hdr != 4:
-        raise BootCtlError(f"vendor_kernel_boot requires boot header_version=4 (got {boot_hdr})")
-    for vpart in ("vendor_boot", "vendor_kernel_boot"):
-        if vpart in parsed and int(parsed[vpart]["header_version"]) != boot_hdr:
-            raise BootCtlError(f"{vpart} header_version does not match boot header_version={boot_hdr}")
-
-    boot_rd_size = int(parsed["boot"].get("ramdisk_size") or 0)
-    if boot_hdr < 3:
-        if boot_rd_size <= 0:
-            raise BootCtlError(f"Header v{boot_hdr} boot.img has ramdisk_size=0")
-        if boot_hdr == 2 and int(parsed["boot"].get("dtb_size") or 0) <= 0:
-            raise BootCtlError("Header v2 boot.img has dtb_size=0")
-    else:
-        if "vendor_boot" not in parsed and "vendor_kernel_boot" not in parsed:
-            raise BootCtlError(f"Header v{boot_hdr} boot directory missing vendor_boot/vendor_kernel_boot")
-        dtb_part = (
-            "vendor_kernel_boot"
-            if "vendor_kernel_boot" in parsed
-            else ("vendor_boot" if "vendor_boot" in parsed else None)
-        )
-        if dtb_part is not None:
-            if int(parsed[dtb_part].get("dtb_size") or 0) <= 0 or not parsed[dtb_part].get("dtb_valid"):
-                raise BootCtlError(
-                    f"{by_part[dtb_part].name} is missing a valid base FDT DTB "
-                    f"(dtb_size={parsed[dtb_part].get('dtb_size', 0)})"
-                )
-        if boot_rd_size == 0 and "init_boot" not in parsed:
-            raise BootCtlError(f"kernel-only Header v{boot_hdr} boot.img requires init_boot.img")
-        if boot_rd_size > 0 and "init_boot" in parsed:
-            raise BootCtlError("boot.img carries a ramdisk alongside init_boot.img")
-    return parsed
+    except (ValueError, struct.error, OSError) as exc:
+        raise BootCtlError(str(exc)) from exc
 
 
 def inspect_boot_dir(
@@ -1490,17 +1526,31 @@ def inspect_boot_dir(
                 f"boot directory for {installed_device!r} contains unexpected partition(s): {', '.join(extra)}"
             )
 
-    parsed_images = _validate_boot_images(plan, expected_hdr_ver=expected_hdr_ver)
+    trusted_parts = {p for p in req_parts_raw.split(",") if p}
+    keeps_stock_vendor_boot = bool(trusted_parts) and not (trusted_parts & {"vendor_boot", "vendor_kernel_boot"})
+    parsed_images = _validate_boot_images(
+        plan,
+        expected_hdr_ver=expected_hdr_ver,
+        keeps_stock_vendor_boot=keeps_stock_vendor_boot,
+        require_boot_shim=bool(dev_info.get("boot_shim")),
+    )
     plan_by_part = dict(plan)
-    req_dtb_syms = [tok for tok in dev_info.get("required_dtb_symbols", "").split() if tok]
-    dtb_holder = (
-        "vendor_kernel_boot"
-        if "vendor_kernel_boot" in plan_by_part
-        else (
-            "vendor_boot"
-            if "vendor_boot" in plan_by_part
-            else ("boot" if int(parsed_images.get("boot", {}).get("header_version") or 0) == 2 else None)
+    boot_hdr_ver = int(parsed_images.get("boot", {}).get("header_version") or 0)
+    requires_boot_shim = bool(dev_info.get("boot_shim")) or (boot_hdr_ver >= 3 and keeps_stock_vendor_boot)
+    try:
+        shim_info = bootimg.parse_boot_shim_payload(plan_by_part["boot"], parsed_images["boot"])
+    except (ValueError, struct.error, OSError) as exc:
+        raise BootCtlError(f"BOOT_SHIM payload validation failed: {exc}") from exc
+    if requires_boot_shim and shim_info is None:
+        raise BootCtlError(
+            f"boot.img for {installed_device!r} is missing required BOOT_SHIM descriptor at "
+            f"+0x{bootimg.BOOT_SHIM_DESC_OFFSET:x}"
         )
+
+    req_dtb_syms = [tok for tok in dev_info.get("required_dtb_symbols", "").split() if tok]
+    dtb_holder = bootimg.select_dtb_holder(
+        plan_by_part,
+        boot_header_version=boot_hdr_ver,
     )
     if dtb_holder is not None and (req_dtb_syms or "dtbo" in plan_by_part):
         try:
@@ -1512,7 +1562,7 @@ def inspect_boot_dir(
         except (ValueError, struct.error, OSError) as exc:
             raise BootCtlError(f"DTB/DTBO validation failed: {exc}") from exc
 
-    combined_cmdline = " ".join(
+    cmd_parts = [
         str(
             parsed_images[p]["raw_cmdline"]
             if parsed_images[p].get("raw_cmdline") is not None
@@ -1520,7 +1570,10 @@ def inspect_boot_dir(
         )
         for p in ("boot", "vendor_boot", "vendor_kernel_boot")
         if p in parsed_images
-    ).strip(" \t\n")
+    ]
+    if shim_info is not None and shim_info.get("cmdline"):
+        cmd_parts.append(str(shim_info["cmdline"]))
+    combined_cmdline = " ".join(cmd_parts).strip(" \t\n")
     is_shell_mode = (manifest_shell_mode == 1) or bootimg.has_shell_mode_flag(combined_cmdline)
     if is_shell_mode and not allow_shell_mode:
         raise BootCtlError(
@@ -1657,6 +1710,7 @@ def inspect_boot_dir(
     # applying the generic ramdisk (which Linux unpacks last across all boot header versions).
     vendor_has_stage1_evidence = bool(merged_modules_boot_raw and (merged_modules_dep_raw.get(new_kver) or b""))
 
+    init_boot_raw_rd: bytes | None = None
     for gpart in ("boot", "init_boot"):
         gpath = plan_by_part.get(gpart)
         ginfo = parsed_images.get(gpart) or {}
@@ -1672,7 +1726,36 @@ def inspect_boot_dir(
                 f"{gpart} generic ramdisk failed strict CPIO inspection: "
                 f"{grd_info.get('error') or 'non-canonical or unsafe archive path'}"
             )
+        if gpart == "init_boot":
+            init_boot_raw_rd = raw_grd
         _merge_stage1_state(grd_info.get("stage1_state") or {})
+
+    if shim_info is not None:
+        shim_rd = shim_info.get("initrd_bytes")
+        if not isinstance(shim_rd, bytes) or not shim_rd.strip(b"\x00"):
+            raise BootCtlError("BOOT_SHIM embedded initrd in boot.img is missing or zeroed")
+        shim_rd_info = bootimg.inspect_initramfs(shim_rd)
+        if not shim_rd_info.get("valid_strict") or shim_rd_info.get("error"):
+            raise BootCtlError(
+                f"BOOT_SHIM embedded initrd failed strict CPIO inspection: "
+                f"{shim_rd_info.get('error') or 'non-canonical or unsafe archive path'}"
+            )
+        if not shim_rd_info.get("is_headless_init"):
+            raise BootCtlError(
+                f"BOOT_SHIM embedded initrd failed headless-phone /init verification "
+                f"(init_kind={shim_rd_info.get('init_kind')!r})"
+            )
+        ramdisk_kvers.update(shim_rd_info.get("module_kvers") or [])
+        _merge_stage1_state(shim_rd_info.get("stage1_state") or {})
+        if init_boot_raw_rd is not None:
+            if len(shim_rd) >= len(init_boot_raw_rd):
+                rd_equiv = shim_rd.startswith(init_boot_raw_rd) and not shim_rd[len(init_boot_raw_rd) :].strip(b"\x00")
+            else:
+                rd_equiv = init_boot_raw_rd.startswith(shim_rd) and not init_boot_raw_rd[len(shim_rd) :].strip(b"\x00")
+            if not rd_equiv:
+                raise BootCtlError(
+                    "BOOT_SHIM embedded initrd in boot.img does not match init_boot.img generic ramdisk"
+                )
 
     # Validate effective ext4 root volume label (matches initramfs/init precedence:
     # default "headless-root" -> /etc/headless-root-label first LF line if non-empty -> headless.root_label= cmdline).
@@ -2345,6 +2428,7 @@ def _maybe_clear_stale_pending(
                 except (OSError, BootCtlError) as exc:
                     if strict:
                         raise BootCtlError(f"failed to reconcile stale rollback pending-update.json: {exc}") from exc
+                    _warn(f"failed to reconcile stale rollback pending-update.json: {exc}")
                     return pending
                 if reconciled_last_out is not None:
                     reconciled_last_out.append(new_last)
@@ -2370,6 +2454,7 @@ def _maybe_clear_stale_pending(
                 except (OSError, BootCtlError) as exc:
                     if strict:
                         raise BootCtlError(f"failed to reconcile stale pending-update.json: {exc}") from exc
+                    _warn(f"failed to reconcile stale pending-update.json: {exc}")
                     # Keep pending-update.json intact so rollback still sees the switched transition.
                     return pending
                 if reconciled_last_out is not None:
@@ -2403,6 +2488,7 @@ def _maybe_clear_stale_pending(
                 except (OSError, BootCtlError) as exc:
                     if strict:
                         raise BootCtlError(f"failed to reconcile bootloader fallback pending-update.json: {exc}") from exc
+                    _warn(f"failed to reconcile bootloader fallback pending-update.json: {exc}")
                     return pending
                 if reconciled_last_out is not None:
                     reconciled_last_out.append(new_last)
@@ -2417,10 +2503,11 @@ def _maybe_clear_stale_pending(
             try:
                 _fsync_dir(ctx.state_dir, strict=True)
                 pending_path.unlink(missing_ok=True)
-                _fsync_dir(ctx.state_dir, strict=strict)
+                _fsync_dir(ctx.state_dir, strict=True)
             except (OSError, BootCtlError) as exc:
                 if strict:
                     raise BootCtlError(f"failed to retire stale pending-update.json: {exc}") from exc
+                _warn(f"failed to retire stale pending-update.json: {exc}")
                 return pending
         return None
     return pending
@@ -2567,21 +2654,38 @@ def sync_apt_autoremove_pins(ctx: BootContext) -> pathlib.Path | None:
     lines.extend(["  };", "};", ""])
 
     dest = ctx.root_dir / APT_AUTOREMOVE_PIN_REL
-    tmp = dest.parent / f".{dest.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp"
     payload = "\n".join(lines).encode("utf-8")
-    try:
-        with tmp.open("wb") as fp:
-            fp.write(payload)
-            fp.flush()
-            os.fsync(fp.fileno())
-        os.chmod(tmp, 0o644)
-        os.replace(tmp, dest)
-        _fsync_dir(dest.parent, strict=False)
-    except Exception:
-        with contextlib.suppress(OSError):
-            tmp.unlink()
-        raise
+    _atomic_write_bytes(dest, payload, strict_dir_fsync=False)
     return dest
+
+
+def _resolve_bootchain_digests_if_needed(
+    ctx: BootContext,
+    bc_cfg: Mapping[str, str],
+    *,
+    bootloader: str | None,
+    bl_status: str,
+    active_slot: str | None,
+    boot_device: str,
+) -> tuple[str, str, str | None, str | None]:
+    allow_abl = bc_cfg.get("BOOTCTRL_ALLOW_ABL_SHA256", "")
+    allow_xbl = bc_cfg.get("BOOTCTRL_ALLOW_XBL_SHA256", "")
+    abl_sha256: str | None = None
+    xbl_sha256: str | None = None
+    if bootloader is None and bl_status == "absent" and allow_abl.strip() and allow_xbl.strip() and active_slot:
+        abl_sha256, xbl_sha256, _ = read_active_bootchain_digests(ctx, active_slot, boot_device)
+    return allow_abl, allow_xbl, abl_sha256, xbl_sha256
+
+
+def _get_partition_size(dev_path: pathlib.Path, *, require_blkdev: bool) -> int:
+    fd = os.open(str(dev_path), os.O_RDONLY | getattr(os, "O_BINARY", 0))
+    try:
+        st = os.fstat(fd)
+        if require_blkdev and not stat.S_ISBLK(st.st_mode):
+            raise BootCtlError(f"{dev_path} is not a block device")
+        return bootctrl.get_block_device_size(fd)
+    finally:
+        os.close(fd)
 
 
 # ---------------------------------------------------------------------------
@@ -2608,12 +2712,14 @@ def cmd_status(ctx: BootContext, args: argparse.Namespace) -> int:
     pending_flash = _read_json(ctx.state_dir / PENDING_FLASH_FILE)
     last_upd = _read_json(ctx.state_dir / "last-update.json")
 
-    allow_abl = bc_cfg.get("BOOTCTRL_ALLOW_ABL_SHA256", "")
-    allow_xbl = bc_cfg.get("BOOTCTRL_ALLOW_XBL_SHA256", "")
-    abl_sha256: str | None = None
-    xbl_sha256: str | None = None
-    if bootloader is None and bl_status == "absent" and allow_abl.strip() and allow_xbl.strip() and active_slot:
-        abl_sha256, xbl_sha256, _ = read_active_bootchain_digests(ctx, active_slot, boot_device)
+    _, _, abl_sha256, xbl_sha256 = _resolve_bootchain_digests_if_needed(
+        ctx,
+        bc_cfg,
+        bootloader=bootloader,
+        bl_status=bl_status,
+        active_slot=active_slot,
+        boot_device=boot_device,
+    )
 
     policy_preview = decide_slot_policy(
         requested_policy="auto",
@@ -2767,21 +2873,9 @@ def _parse_pending_flash_identity(
     pf_val_hashes: dict[str, str] | None = None
     if "validated_hashes" in pending_flash:
         raw_vh = pending_flash["validated_hashes"]
-        if not isinstance(raw_vh, dict) or not raw_vh:
+        pf_val_hashes = _norm_boot_sha_dict(raw_vh)
+        if pf_val_hashes is None:
             raise BootCtlError(f"invalid validated_hashes in {PENDING_FLASH_FILE}: {raw_vh!r}")
-        norm_vh: dict[str, str] = {}
-        for p_name, p_sha in raw_vh.items():
-            if (
-                not isinstance(p_name, str)
-                or p_name not in ALLOWED_BOOT_PARTITIONS
-                or not isinstance(p_sha, str)
-                or not SHA256_HEX_RE.fullmatch(p_sha)
-            ):
-                raise BootCtlError(
-                    f"invalid validated_hashes entry in {PENDING_FLASH_FILE}: {p_name!r}={p_sha!r}"
-                )
-            norm_vh[p_name] = p_sha.lower()
-        pf_val_hashes = norm_vh
     return pf_val_kver, pf_val_hashes
 
 
@@ -3022,10 +3116,9 @@ def _retire_matching_pending_flash(
     ctx: BootContext,
     *,
     use_pending: bool,
-    boot_dir_path: pathlib.Path,
     new_kver: str,
-    actual_hashes: Mapping[str, str] | None = None,
-    resolved_boot_dir: pathlib.Path | None = None,
+    actual_hashes: Mapping[str, str],
+    resolved_boot_dir: pathlib.Path,
 ) -> None:
     """Unlink pending-flash.json only when it matches the completed flash (caller must hold update.lock)."""
     pf_path = ctx.state_dir / PENDING_FLASH_FILE
@@ -3046,13 +3139,12 @@ def _retire_matching_pending_flash(
     matches = False
     if pf_boot_dir:
         with contextlib.suppress(OSError, RuntimeError):
-            target_resolved = resolved_boot_dir if resolved_boot_dir is not None else boot_dir_path.resolve()
-            matches = pathlib.Path(pf_boot_dir).resolve() == target_resolved
+            matches = pathlib.Path(pf_boot_dir).resolve() == resolved_boot_dir
     elif pf_kver:
         matches = pf_kver == new_kver
     if matches and pf_val_kver is not None and pf_val_kver != new_kver:
         matches = False
-    if matches and pf_val_hashes is not None and actual_hashes is not None and pf_val_hashes != dict(actual_hashes):
+    if matches and pf_val_hashes is not None and pf_val_hashes != dict(actual_hashes):
         matches = False
     if matches:
         with contextlib.suppress(OSError, BootCtlError):
@@ -3347,7 +3439,6 @@ def cmd_flash(
                         _retire_matching_pending_flash(
                             ctx,
                             use_pending=use_pending,
-                            boot_dir_path=boot_dir_path,
                             new_kver=boot_plan["new_kver"],
                             actual_hashes=actual_hashes,
                             resolved_boot_dir=pathlib.Path(boot_plan["resolved_boot_dir"]),
@@ -3390,12 +3481,14 @@ def cmd_flash(
             )
 
             bootloader, bl_status = read_running_bootloader_detailed(ctx)
-            allow_abl = bc_cfg.get("BOOTCTRL_ALLOW_ABL_SHA256", "")
-            allow_xbl = bc_cfg.get("BOOTCTRL_ALLOW_XBL_SHA256", "")
-            abl_sha256: str | None = None
-            xbl_sha256: str | None = None
-            if bootloader is None and bl_status == "absent" and allow_abl.strip() and allow_xbl.strip() and active_slot:
-                abl_sha256, xbl_sha256, _ = read_active_bootchain_digests(ctx, active_slot, boot_device)
+            allow_abl, allow_xbl, abl_sha256, xbl_sha256 = _resolve_bootchain_digests_if_needed(
+                ctx,
+                bc_cfg,
+                bootloader=bootloader,
+                bl_status=bl_status,
+                active_slot=active_slot,
+                boot_device=boot_device,
+            )
 
             inactive_info = inspect_slot_state(ctx, inactive_slot, boot_device) if inactive_slot else None
             vbmeta_inactive = inspect_vbmeta_slot(ctx, inactive_slot, boot_device) if inactive_slot else None
@@ -3441,6 +3534,7 @@ def cmd_flash(
             # Resolve and validate every target partition size + AVB hash footer BEFORE any write.
             require_avb_footer = dev_info.get("avb_hash_footer") == "1"
             req_dtb_syms = [tok for tok in dev_info.get("required_dtb_symbols", "").split() if tok]
+            has_vkb = any(i["partition"] == "vendor_kernel_boot" for i in boot_plan["images"])
             avb_orig_sizes: dict[str, int] = {}
             part_targets: list[dict[str, Any]] = []
             for img in boot_plan["images"]:
@@ -3448,22 +3542,19 @@ def cmd_flash(
                 dev_path = resolve_partition(ctx, partname, boot_device)
                 if dev_path is None:
                     raise BootCtlError(f"target partition PARTNAME={partname} not found")
-                fd = os.open(str(dev_path), os.O_RDONLY | getattr(os, "O_BINARY", 0))
-                try:
-                    st = os.fstat(fd)
-                    if ctx.require_blkdev and not stat.S_ISBLK(st.st_mode):
-                        raise BootCtlError(f"{dev_path} is not a block device")
-                    part_size = bootctrl.get_block_device_size(fd)
-                finally:
-                    os.close(fd)
+                part_size = _get_partition_size(dev_path, require_blkdev=ctx.require_blkdev)
                 if img["size"] > part_size:
                     raise BootCtlError(f"{img['file']} ({img['size']} bytes) exceeds {partname} ({part_size} bytes)")
                 if require_avb_footer:
                     try:
-                        avb_info = bootimg.verify_avb_hash_footer(
+                        avb_info = bootimg.verify_avb_bounded_image(
                             img["path"],
                             expected_partition=img["partition"],
                             expected_partition_size=part_size,
+                            require_dtb=(
+                                img["partition"] == "vendor_kernel_boot"
+                                or (img["partition"] == "vendor_boot" and not has_vkb)
+                            ),
                         )
                         avb_orig_sizes[img["partition"]] = int(avb_info["original_image_size"])
                     except (ValueError, struct.error, OSError) as exc:
@@ -3482,15 +3573,7 @@ def cmd_flash(
 
             imgs_by_part = {i["partition"]: i["path"] for i in boot_plan["images"]}
             boot_hdr_ver = int((boot_plan.get("parsed_images") or {}).get("boot", {}).get("header_version") or 0)
-            apply_dtb_holder = (
-                "vendor_kernel_boot"
-                if "vendor_kernel_boot" in imgs_by_part
-                else (
-                    "vendor_boot"
-                    if "vendor_boot" in imgs_by_part
-                    else ("boot" if boot_hdr_ver == 2 and "boot" in imgs_by_part else None)
-                )
-            )
+            apply_dtb_holder = bootimg.select_dtb_holder(imgs_by_part, boot_header_version=boot_hdr_ver)
             if apply_dtb_holder is not None and (req_dtb_syms or "dtbo" in imgs_by_part):
                 try:
                     bootimg.verify_dtb_and_overlays(
@@ -4164,12 +4247,14 @@ def cmd_rollback(ctx: BootContext, args: argparse.Namespace) -> int:
                     )
 
             bootloader, bl_status = read_running_bootloader_detailed(ctx)
-            allow_abl = bc_cfg.get("BOOTCTRL_ALLOW_ABL_SHA256", "")
-            allow_xbl = bc_cfg.get("BOOTCTRL_ALLOW_XBL_SHA256", "")
-            abl_sha256: str | None = None
-            xbl_sha256: str | None = None
-            if bootloader is None and bl_status == "absent" and allow_abl.strip() and allow_xbl.strip() and active_slot:
-                abl_sha256, xbl_sha256, _ = read_active_bootchain_digests(ctx, active_slot, boot_device)
+            allow_abl, allow_xbl, abl_sha256, xbl_sha256 = _resolve_bootchain_digests_if_needed(
+                ctx,
+                bc_cfg,
+                bootloader=bootloader,
+                bl_status=bl_status,
+                active_slot=active_slot,
+                boot_device=boot_device,
+            )
 
             if not current_boot_id:
                 raise BootCtlError(
@@ -4372,8 +4457,6 @@ def cmd_rollback(ctx: BootContext, args: argparse.Namespace) -> int:
         backups = list_backups(ctx, errors=backup_errs)
         chosen: dict[str, Any] | None = None
         if args.backup is not None:
-            if not BACKUP_ID_RE.fullmatch(args.backup):
-                raise BootCtlError(f"invalid --backup id: {args.backup!r}")
             for b in backups:
                 if pathlib.Path(b["path"]).name == args.backup:
                     chosen = b
@@ -4487,19 +4570,13 @@ def cmd_rollback(ctx: BootContext, args: argparse.Namespace) -> int:
             )
 
         require_avb_footer = dev_info.get("avb_hash_footer") == "1"
+        has_vkb_rb = any(entry[0] == "vendor_kernel_boot" for entry in validated_entries)
         restore_plan: list[tuple[str, pathlib.Path, pathlib.Path, str]] = []
         for part, derived_partname, bfile, want_sz, want_sha in validated_entries:
             dev_path = resolve_partition(ctx, derived_partname, boot_device)
             if dev_path is None:
                 raise BootCtlError(f"rollback target partition PARTNAME={derived_partname} not found")
-            fd = os.open(str(dev_path), os.O_RDONLY | getattr(os, "O_BINARY", 0))
-            try:
-                st = os.fstat(fd)
-                if ctx.require_blkdev and not stat.S_ISBLK(st.st_mode):
-                    raise BootCtlError(f"{dev_path} is not a block device")
-                part_size = bootctrl.get_block_device_size(fd)
-            finally:
-                os.close(fd)
+            part_size = _get_partition_size(dev_path, require_blkdev=ctx.require_blkdev)
             if want_sz != part_size:
                 raise BootCtlError(
                     f"backup image {bfile.name} ({want_sz} bytes) does not match live "
@@ -4507,10 +4584,11 @@ def cmd_rollback(ctx: BootContext, args: argparse.Namespace) -> int:
                 )
             if require_avb_footer:
                 try:
-                    bootimg.verify_avb_hash_footer(
+                    bootimg.verify_avb_bounded_image(
                         bfile,
                         expected_partition=part,
                         expected_partition_size=part_size,
+                        require_dtb=(part == "vendor_kernel_boot" or (part == "vendor_boot" and not has_vkb_rb)),
                     )
                 except (ValueError, struct.error, OSError) as exc:
                     raise BootCtlError(f"AVB hash footer check failed for backup {derived_partname}: {exc}") from exc
@@ -4718,6 +4796,45 @@ def cmd_sync_apt_pins(ctx: BootContext, args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_reconcile_pending(ctx: BootContext, args: argparse.Namespace) -> int:
+    """Reconcile a completed or fallen-back native A/B pending-update.json (invoked by mark-boot-ok)."""
+    require_root_if_needed(ctx, dry_run=False)
+    pending_path = ctx.state_dir / "pending-update.json"
+    if not pending_path.is_file():
+        if args.json:
+            _safe_print(json.dumps({"reconciled": False, "promoted": False}, indent=2))
+        return 0
+    with update_lock(ctx, dry_run=False):
+        bc_cfg = read_bootctrl_conf(ctx)
+        slot_arg = getattr(args, "slot", None)
+        if slot_arg is not None:
+            try:
+                active_slot: str | None = bootctrl.slot_to_name(bootctrl.normalize_slot(slot_arg))
+            except ValueError as exc:
+                raise BootCtlError(f"invalid --slot: {slot_arg!r}") from exc
+        else:
+            suffix = read_active_slot_suffix(ctx)
+            active_slot = ("a" if suffix == "_a" else "b") if suffix in ("_a", "_b") else None
+        bc_state = inspect_bootctrl_state(ctx, bc_cfg)
+        reconciled_last: list[dict[str, Any]] = []
+        remaining = _maybe_clear_stale_pending(
+            ctx,
+            active_slot,
+            bc_state,
+            dry_run=False,
+            strict=False,
+            reconciled_last_out=reconciled_last,
+        )
+    if args.json:
+        _safe_print(
+            json.dumps(
+                {"reconciled": remaining is None, "promoted": bool(reconciled_last)},
+                indent=2,
+            )
+        )
+    return 0
+
+
 def cmd_cleanup(ctx: BootContext, args: argparse.Namespace) -> int:
     require_root_if_needed(ctx, dry_run=args.dry_run)
     if args.keep_backups < 0:
@@ -4864,6 +4981,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_pin = sub.add_parser("sync-apt-pins", help="Refresh /etc/apt/apt.conf.d/01autoremove-headless-kernels")
     p_pin.add_argument("--json", action="store_true", dest="sub_json")
 
+    p_rec = sub.add_parser("reconcile-pending", help="Reconcile completed or fallen-back A/B pending-update.json")
+    p_rec.add_argument("--slot", default=None, help="Override booted A/B slot (a | b)")
+    p_rec.add_argument("--json", action="store_true", dest="sub_json")
+
     p_cl = sub.add_parser("cleanup", help="Prune old same-slot raw partition backups")
     p_cl.add_argument("--keep-backups", type=int, default=DEFAULT_KEEP_BACKUPS)
     p_cl.add_argument("--dry-run", action="store_true")
@@ -4892,6 +5013,8 @@ def main(argv: list[str] | None = None, *, ctx: BootContext | None = None) -> in
             return cmd_check_removable_hook(run_ctx, args)
         if args.command == "sync-apt-pins":
             return cmd_sync_apt_pins(run_ctx, args)
+        if args.command == "reconcile-pending":
+            return cmd_reconcile_pending(run_ctx, args)
         if args.command == "cleanup":
             return cmd_cleanup(run_ctx, args)
         raise BootCtlError(f"unknown subcommand: {args.command}")

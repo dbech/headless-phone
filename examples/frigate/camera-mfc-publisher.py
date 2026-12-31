@@ -18,20 +18,15 @@ Examples:
     --stream 0=rtsp://127.0.0.1:8554/pixel_rear \\
     --stream 1=rtsp://127.0.0.1:8554/pixel_front
 
-  # Single camera (legacy shorthand):
-  camera-mfc-publisher.py --camera 1 --rtsp-url rtsp://127.0.0.1:8554/pixel_front
-
 License: AGPL-3.0-only
 """
 
 from __future__ import annotations
 
 import argparse
-from decimal import Decimal, InvalidOperation
 import math
 import os
 import pathlib
-import re
 import shutil
 import signal
 import socket
@@ -40,6 +35,12 @@ import sys
 import time
 import urllib.parse
 from typing import Any
+
+_THIS_DIR = str(pathlib.Path(__file__).resolve().parent)
+if _THIS_DIR not in sys.path:
+    sys.path.insert(0, _THIS_DIR)
+
+import frigate_config as _frigate_config
 
 
 def _resolve_cli(name: str) -> pathlib.Path:
@@ -52,9 +53,11 @@ def _resolve_cli(name: str) -> pathlib.Path:
 
 DEFAULT_CAMERA_CLI = _resolve_cli("camera-ctl")
 DEFAULT_MFC_CLI = _resolve_cli("mfc-encode")
-DEFAULT_RTSP_URL = "rtsp://127.0.0.1:8554/pixel_cam"
-MAX_CONCURRENT_STREAMS = 2
-_CAM_SPEC_RE = re.compile(r"^(0|[1-9][0-9]*)(?:\.(0|[1-9][0-9]*))?$")
+MAX_CONCURRENT_STREAMS = _frigate_config.MAX_CONCURRENT_CAMERAS
+parse_camera_spec = _frigate_config.parse_camera_spec
+_format_focus_diopter = _frigate_config.format_focus_diopter
+_parse_focus_distance_value = _frigate_config.parse_focus_distance_value
+_format_focus_map = _frigate_config.format_focus_map
 
 
 def parse_rtsp_host_port(rtsp_url: str) -> tuple[str, int]:
@@ -66,20 +69,6 @@ def parse_rtsp_host_port(rtsp_url: str) -> tuple[str, int]:
     if not (1 <= port <= 65535):
         raise ValueError(f"invalid RTSP port {port}")
     return parsed.hostname, port
-
-
-def parse_camera_spec(raw: str | int) -> tuple[int, int | None, str]:
-    """Parse camera spec '<logical>' or '<logical>.<physical>'."""
-    text = str(raw).strip()
-    m = _CAM_SPEC_RE.match(text)
-    if not m:
-        raise ValueError(f"invalid camera spec {raw!r} (expected N or N.P, e.g. '0', '1', '0.3', '0.4')")
-    logical = int(m.group(1))
-    phys = int(m.group(2)) if m.group(2) is not None else None
-    if logical > 0xFFFFFFFF or (phys is not None and phys > 0xFFFFFFFF):
-        raise ValueError(f"camera ID out of range in {raw!r}")
-    canon = f"{logical}.{phys}" if phys is not None else str(logical)
-    return logical, phys, canon
 
 
 def parse_stream_target(raw: str) -> tuple[str, str]:
@@ -114,20 +103,7 @@ def validate_stream_targets(targets: list[tuple[str, str]]) -> list[tuple[str, s
         raise ValueError(f"duplicate RTSP destination URL in stream targets: {urls}")
     for url in urls:
         parse_rtsp_host_port(url)
-
-    if len(parsed) == 2:
-        (l0, p0, c0), (l1, p1, c1) = parsed[0][0], parsed[1][0]
-        if l0 == l1:
-            if p0 is None or p1 is None:
-                raise ValueError(
-                    f"concurrent streams on logical camera {l0} require physical sub-IDs "
-                    f"(e.g. '{l0}.3' and '{l0}.4'), got {c0!r} and {c1!r}"
-                )
-        elif p0 is not None or p1 is not None:
-            raise ValueError(
-                f"concurrent streams across different logical cameras ({l0} and {l1}) cannot "
-                f"use physical sub-IDs (use '{l0}' and '{l1}'), got {c0!r} and {c1!r}"
-            )
+    _frigate_config.validate_camera_topology([p[0] for p in parsed])
     return [(p[0][2], p[1]) for p in parsed]
 
 
@@ -179,79 +155,6 @@ def _build_encode_publish_pair(
         rtsp_url,
     ]
     return mfc_cmd, ff_cmd
-
-
-def _parse_single_focus_diopter(raw: str) -> float:
-    """Parse a single non-negative diopter value via Decimal to prevent underflow to 0."""
-    text = raw.strip()
-    if not text or "_" in text:
-        raise ValueError(f"invalid focus_distance: {raw!r}")
-    try:
-        dec = Decimal(text)
-    except InvalidOperation as exc:
-        raise ValueError(f"invalid focus_distance: {raw!r}") from exc
-    if not dec.is_finite() or dec < 0 or dec > Decimal("15"):
-        raise ValueError(f"focus_distance must be 0 or 0.000001..15.0 diopters, got {raw!r}")
-    if dec.is_zero():
-        return 0.0
-    if dec < Decimal("1e-6"):
-        raise ValueError(
-            f"positive focus_distance must be >= 0.000001 diopters (use 0 for infinity), got {raw!r}"
-        )
-    return float(dec)
-
-
-def _format_focus_diopter(val: float) -> str:
-    if val == 0.0:
-        return "0"
-    return f"{val:.6f}".rstrip("0").rstrip(".")
-
-
-def _parse_focus_distance_value(raw: str) -> tuple[str, float | list[tuple[str, float | None]]]:
-    """Parse scalar diopter, 'auto', or per-camera 'SPEC=D|auto,...' mapping."""
-    text = raw.strip()
-    if not text:
-        raise ValueError(f"invalid focus_distance: {raw!r}")
-    if "=" not in text and "," not in text:
-        if text.lower() == "auto":
-            return ("auto", [])
-        return ("scalar", _parse_single_focus_diopter(text))
-
-    entries: list[tuple[str, float | None]] = []
-    seen_specs: set[str] = set()
-    parts = text.split(",")
-    if len(parts) > MAX_CONCURRENT_STREAMS:
-        raise ValueError(
-            f"at most {MAX_CONCURRENT_STREAMS} per-camera focus entries supported, got {raw!r}"
-        )
-    for part in parts:
-        item = part.strip()
-        if not item or "=" not in item:
-            raise ValueError(
-                f"invalid per-camera focus entry {part!r} in {raw!r} (expected SPEC=D|auto, e.g. '0.4=0.5,0.2=auto')"
-            )
-        cam_raw, val_raw = item.split("=", 1)
-        if "=" in val_raw:
-            raise ValueError(f"invalid per-camera focus entry {part!r} in {raw!r}")
-        _, _, canon_spec = parse_camera_spec(cam_raw)
-        if canon_spec in seen_specs:
-            raise ValueError(f"duplicate camera spec {canon_spec!r} in focus_distance {raw!r}")
-        seen_specs.add(canon_spec)
-        val_text = val_raw.strip()
-        if not val_text:
-            raise ValueError(f"missing focus value for camera {canon_spec!r} in {raw!r}")
-        if val_text.lower() == "auto":
-            entries.append((canon_spec, None))
-        else:
-            entries.append((canon_spec, _parse_single_focus_diopter(val_text)))
-    return ("map", entries)
-
-
-def _format_focus_map(entries: list[tuple[str, float | None]]) -> str:
-    return ",".join(
-        f"{spec}=auto" if val is None else f"{spec}={_format_focus_diopter(val)}"
-        for spec, val in entries
-    )
 
 
 def parse_focus_distance(raw: str) -> float | str:
@@ -487,7 +390,7 @@ def _terminate_procs(procs: list[subprocess.Popen[Any]]) -> None:
                 try:
                     p.kill()
                     p.wait(timeout=2.0)
-                except OSError:
+                except (OSError, subprocess.TimeoutExpired):
                     pass
 
 
@@ -504,11 +407,15 @@ def run_once(
     try:
         p_cam = subprocess.Popen(cam_cmd, stdout=subprocess.PIPE, stderr=None)
         assert p_cam.stdout is not None
-        p_mfc = subprocess.Popen(mfc_cmd, stdin=p_cam.stdout, stdout=subprocess.PIPE, stderr=None)
-        p_cam.stdout.close()
+        try:
+            p_mfc = subprocess.Popen(mfc_cmd, stdin=p_cam.stdout, stdout=subprocess.PIPE, stderr=None)
+        finally:
+            p_cam.stdout.close()
         assert p_mfc.stdout is not None
-        p_ff = subprocess.Popen(ff_cmd, stdin=p_mfc.stdout, stdout=subprocess.DEVNULL, stderr=None)
-        p_mfc.stdout.close()
+        try:
+            p_ff = subprocess.Popen(ff_cmd, stdin=p_mfc.stdout, stdout=subprocess.DEVNULL, stderr=None)
+        finally:
+            p_mfc.stdout.close()
 
         procs = [p_cam, p_mfc, p_ff]
         while not stop_flag[0]:
@@ -591,7 +498,6 @@ def run_once_multi(
             r_fd, w_fd = os.pipe()
             open_fds.add(r_fd)
             open_fds.add(w_fd)
-            os.set_inheritable(w_fd, True)
             read_fds.append(r_fd)
             write_fds.append(w_fd)
             streams_with_fds.append((spec, w_fd, url))
@@ -629,9 +535,11 @@ def run_once_multi(
             mfc_procs.append(p_mfc)
             _close_fd(r_fd)
             assert p_mfc.stdout is not None
-            p_ff = subprocess.Popen(ff_cmd, stdin=p_mfc.stdout, stdout=subprocess.DEVNULL, stderr=None)
+            try:
+                p_ff = subprocess.Popen(ff_cmd, stdin=p_mfc.stdout, stdout=subprocess.DEVNULL, stderr=None)
+            finally:
+                p_mfc.stdout.close()
             ff_procs.append(p_ff)
-            p_mfc.stdout.close()
 
         all_procs: list[subprocess.Popen[Any]] = [p_cam, *mfc_procs, *ff_procs]
         while not stop_flag[0]:
@@ -665,11 +573,6 @@ def build_parser() -> argparse.ArgumentParser:
         default=[],
         help="Repeatable '<spec>=<rtsp_url>' (1-2 streams, e.g. '0.3=rtsp://127.0.0.1:8554/pixel_ultrawide').",
     )
-    p.add_argument(
-        "--camera",
-        default=None,
-        help="Single-camera shorthand spec N or N.P (used with --rtsp-url when --stream is omitted).",
-    )
     p.add_argument("--width", type=int, default=1600, help="Frame width (default: 1600).")
     p.add_argument("--height", type=int, default=1200, help="Frame height (default: 1200).")
     p.add_argument("--fps", type=int, default=10, help="Target FPS 1..60 (default: 10).")
@@ -702,7 +605,6 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Manual focus in diopters (0 or 0.000001..15.0), 'auto', or per-camera 'SPEC=D|auto,...' (e.g. '0.4=0.5,0.2=auto').",
     )
-    p.add_argument("--rtsp-url", default=DEFAULT_RTSP_URL, help=f"Destination RTSP URL for --camera mode (default: {DEFAULT_RTSP_URL}).")
     p.add_argument("--camera-cli", type=pathlib.Path, default=DEFAULT_CAMERA_CLI)
     p.add_argument("--mfc-cli", type=pathlib.Path, default=DEFAULT_MFC_CLI)
     p.add_argument("--once", action="store_true", help="Run once and exit without retry loop.")
@@ -710,16 +612,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def resolve_cli_targets(args: argparse.Namespace) -> list[tuple[str, str]]:
-    if args.stream and args.camera is not None:
-        raise ValueError("cannot combine --stream with --camera")
-    if args.stream:
-        raw_targets = [parse_stream_target(item) for item in args.stream]
-    else:
-        cam = "0" if args.camera is None else str(args.camera)
-        _, _, canon = parse_camera_spec(cam)
-        parse_rtsp_host_port(args.rtsp_url)
-        raw_targets = [(canon, args.rtsp_url)]
-    return validate_stream_targets(raw_targets)
+    return validate_stream_targets([parse_stream_target(item) for item in args.stream])
 
 
 def main(argv: list[str] | None = None) -> int:

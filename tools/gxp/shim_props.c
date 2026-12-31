@@ -8,44 +8,23 @@
  * License: AGPL-3.0-only
  */
 
-#include <stddef.h>
+#include "../_bionic_common.h"
 
-extern char *getenv(const char *name);
-
-static int str_eq(const char *a, const char *b) {
-    if (!a || !b) return 0;
-    while (*a && *b) {
-        if (*a != *b) return 0;
-        ++a;
-        ++b;
+static const char *gxp_lookup_prop(const char *name) {
+    if (!name) return NULL;
+    if (strcmp(name, "vendor.gxp.force_disable_tachyon") == 0) {
+        return "1";
     }
-    return *a == '\0' && *b == '\0';
-}
-
-static int copy_prop(char *dst, const char *src) {
-    int n = 0;
-    while (src[n] && n < 91) {
-        dst[n] = src[n];
-        ++n;
+    if (strcmp(name, "vendor.gxp.force_enable_tachyon") == 0) {
+        return "0";
     }
-    dst[n] = '\0';
-    return n;
-}
-
-int __system_property_get(const char *name, char *value) {
-    if (!value) return 0;
-    if (str_eq(name, "vendor.gxp.force_disable_tachyon")) {
-        return copy_prop(value, "1");
-    }
-    if (str_eq(name, "vendor.gxp.force_enable_tachyon")) {
-        return copy_prop(value, "0");
-    }
-    if (str_eq(name, "vendor.gxp.vloglevel")) {
+    if (strcmp(name, "vendor.gxp.vloglevel") == 0) {
         const char *lvl = getenv("HEADLESS_GXP_VLOG_LEVEL");
         if (lvl && lvl[0]) {
-            return copy_prop(value, lvl);
+            return lvl;
         }
     }
-    value[0] = '\0';
-    return 0;
+    return NULL;
 }
+
+BIONIC_DEFINE_SYSTEM_PROPS(gxp_lookup_prop)

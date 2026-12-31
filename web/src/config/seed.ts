@@ -8,29 +8,31 @@ import { DEFAULT_DISTRO, getDistroMetadata, isTensorFrigateSoc, type Distro } fr
 import { sha256 } from "@noble/hashes/sha2.js";
 import { bytesToHex } from "@noble/hashes/utils.js";
 import {
+  assertKismetOperatorUser,
+  buildKismetOperatorGroupGuardLines,
   buildKismetSetupArgs,
   DEFAULT_CHARGE_START,
   DEFAULT_CHARGE_STOP,
   expectedFactoryUserForRelease,
   FACTORY_USER,
   isPossibleFactoryUser,
+  KISMET_LEGACY_CHMOD_GUARD_LINES,
+  KISMET_LEGACY_PRE_GUARD_LINES,
   LEGACY_FACTORY_USER,
   WIFI_AP_BAND_CONFIG,
   parseApIpv4Cidr,
   resolveChargeThresholds,
   resolveTargetUsername,
   validateHeadlessConfig,
+  yamlScalar,
   type HeadlessConfig,
+  type HeadlessConfigOptions,
 } from "./schema";
 
 export interface NoCloudSeedFiles {
   "meta-data": string;
   "user-data": string;
   "network-config"?: string;
-}
-
-function yamlScalar(val: string): string {
-  return JSON.stringify(val);
 }
 
 function generateInstanceId(): string {
@@ -55,20 +57,27 @@ function indentBlock(text: string, spaces: number): string {
     .join("\n");
 }
 
-function buildFrigateBootstrapScript(cfg: HeadlessConfig, deviceSoc?: string): string {
-  const f = cfg.frigate;
-  const ref = f.pinnedRef.trim();
-  const expectedSha = f.pinnedArchiveSha256.trim().toLowerCase();
-  const isTensor = !deviceSoc || isTensorFrigateSoc(deviceSoc);
-
-  if (!isTensor) {
-    return [
+function buildBootstrapScript(opts: {
+  name: string;
+  headerComments: string[];
+  tmpTemplate: string;
+  ref: string;
+  expectedSha: string;
+  preDownloadChecks?: string[];
+  customTrapLines?: string[];
+  postExtractChecks?: string[];
+  lockedBody: string[];
+  postLockChecks?: string[];
+}): string {
+  const { name, ref, expectedSha } = opts;
+  const stamp = `/var/lib/headless-phone/${name}-done`;
+  return (
+    [
       "#!/usr/bin/env bash",
-      "# Non-blocking first-boot bootstrap for the optional Frigate NVR example (external RTSP).",
-      "# Pulls upstream MIT ghcr.io/blakeblackshear/frigate:stable on-device after SSH is up.",
+      ...opts.headerComments,
       "set -euo pipefail",
       "",
-      'STAMP="/var/lib/headless-phone/frigate-bootstrap-done"',
+      `STAMP="${stamp}"`,
       'if [[ -f "${STAMP}" ]]; then exit 0; fi',
       "",
       "# Bounded wait for DNS + HTTPS reachability (max 120s) without blocking multi-user.target.",
@@ -81,41 +90,25 @@ function buildFrigateBootstrapScript(cfg: HeadlessConfig, deviceSoc?: string): s
       "  sleep 5",
       "done",
       'if [[ "${READY}" != "1" ]]; then',
-      '  echo "[frigate-bootstrap] network unreachable after 120s; will retry on next boot" >&2',
+      `  echo "[${name}] network unreachable after 120s; will retry on next boot" >&2`,
       "  exit 1",
       "fi",
       "",
-      "# Verify Docker Compose exists before downloading anything.",
-      "if ! docker compose version >/dev/null 2>&1; then",
-      '  echo "[frigate-bootstrap] ERROR: docker compose plugin not available" >&2',
-      "  exit 1",
-      "fi",
-      "",
-      'TMP_DIR="$(mktemp -d /tmp/headless-frigate-src-XXXXXX)"',
-      'trap \'rm -rf "${TMP_DIR}"\' EXIT',
+      ...(opts.preDownloadChecks?.length ? [...opts.preDownloadChecks, ""] : []),
+      `TMP_DIR="$(mktemp -d ${opts.tmpTemplate})"`,
+      ...(opts.customTrapLines ?? ['trap \'rm -rf "${TMP_DIR}"\' EXIT']),
       `ARCHIVE_URL="https://github.com/dbech/headless-phone/archive/${ref}.tar.gz"`,
       `EXPECTED_SHA256="${expectedSha}"`,
       "",
       'curl -fsSL --retry 3 --connect-timeout 10 --max-time 120 "${ARCHIVE_URL}" -o "${TMP_DIR}/repo.tar.gz"',
-      'GOT_SHA256="$(sha256sum "${TMP_DIR}/repo.tar.gz" | awk \'{print $1}\')"',
-      'if [[ "${GOT_SHA256}" != "${EXPECTED_SHA256}" ]]; then',
-      '  echo "[frigate-bootstrap] ERROR: SHA-256 mismatch (got ${GOT_SHA256}, want ${EXPECTED_SHA256})" >&2',
-      "  exit 1",
-      "fi",
+      'printf \'%s  %s\\n\' "${EXPECTED_SHA256}" "${TMP_DIR}/repo.tar.gz" | sha256sum -c -',
       "",
       'tar -xzf "${TMP_DIR}/repo.tar.gz" -C "${TMP_DIR}" --strip-components=1',
-      'if [[ ! -f "${TMP_DIR}/examples/frigate/setup.sh" ]]; then',
-      `  echo "[frigate-bootstrap] ERROR: pinned archive '${ref}' does not contain examples/frigate/setup.sh" >&2`,
-      "  exit 1",
-      "fi",
-      'if ! grep -q -- "--hwaccel" "${TMP_DIR}/examples/frigate/setup.sh"; then',
-      `  echo "[frigate-bootstrap] ERROR: pinned archive '${ref}' predates Qualcomm Venus 5.4 (--hwaccel auto) Frigate support" >&2`,
-      "  exit 1",
-      "fi",
+      ...(opts.postExtractChecks ?? []),
       "# Serialize package/systemd mutations across optional bootstrap jobs with a bounded lock wait.",
       "exec 9>/run/headless-phone-bootstrap.lock",
       "if ! flock -w 600 9; then",
-      '  echo "[frigate-bootstrap] ERROR: timed out waiting for bootstrap lock; will retry on next boot" >&2',
+      `  echo "[${name}] ERROR: timed out waiting for bootstrap lock; will retry on next boot" >&2`,
       "  exit 1",
       "fi",
       'if [[ -f "${STAMP}" ]]; then',
@@ -123,156 +116,105 @@ function buildFrigateBootstrapScript(cfg: HeadlessConfig, deviceSoc?: string): s
       "  exec 9>&-",
       "  exit 0",
       "fi",
-      "# setup.sh defaults to --hwaccel auto (enables Qualcomm Venus h264_v4l2m2m when present) and stays idempotent on retry.",
-      'bash "${TMP_DIR}/examples/frigate/setup.sh" --no-camera',
+      ...opts.lockedBody,
       "flock -u 9",
       "exec 9>&-",
       "",
-      "# Health-check Frigate HTTP readiness.",
-      "FRIGATE_READY=0",
-      "for _ in $(seq 1 30); do",
-      '  if docker exec frigate curl -fsS --max-time 3 http://127.0.0.1:5000/api/version >/dev/null 2>&1; then',
-      "    FRIGATE_READY=1",
-      "    break",
-      "  fi",
-      "  sleep 2",
-      "done",
-      'if [[ "${FRIGATE_READY}" != "1" ]]; then',
-      '  echo "[frigate-bootstrap] ERROR: Frigate HTTP API did not become ready within 60s" >&2',
-      "  exit 1",
-      "fi",
-      "mkdir -p /var/lib/headless-phone",
-      'touch "${STAMP}"',
-      "systemctl disable frigate-bootstrap.timer 2>/dev/null || true",
-      'echo "[frigate-bootstrap] completed and verified"',
-    ].join("\n") + "\n";
-  }
+      ...(opts.postLockChecks ?? []),
+      "install -d -m 0755 /var/lib/headless-phone",
+      'touch "$STAMP"',
+      `systemctl disable ${name}.timer 2>/dev/null || true`,
+      `echo "[${name}] completed and verified"`,
+    ].join("\n") + "\n"
+  );
+}
 
-  const cameraArgs =
-    f.cameraMode === "external-only"
-      ? "--no-camera"
-      : `--cameras ${f.cameras} --width ${f.width} --height ${f.height} --fps ${f.fps} --bitrate ${f.bitrate}`;
+function buildBootstrapServiceUnit(opts: {
+  name: string;
+  description: string;
+  after: string;
+  type: "simple" | "oneshot";
+  logPath?: string;
+}): string {
+  return (
+    [
+      "[Unit]",
+      `Description=${opts.description}`,
+      `After=${opts.after}`,
+      "Wants=network-online.target",
+      `ConditionPathExists=!/var/lib/headless-phone/${opts.name}-done`,
+      "",
+      "[Service]",
+      `Type=${opts.type}`,
+      `ExecStart=/usr/local/sbin/${opts.name}`,
+      ...(opts.logPath ? [`StandardOutput=append:${opts.logPath}`, "StandardError=inherit", "Restart=no"] : []),
+    ].join("\n") + "\n"
+  );
+}
 
+function buildBootstrapTimerUnit(name: string, description: string): string {
+  return (
+    [
+      "[Unit]",
+      `Description=${description}`,
+      `ConditionPathExists=!/var/lib/headless-phone/${name}-done`,
+      "",
+      "[Timer]",
+      "OnBootSec=10s",
+      "AccuracySec=2s",
+      `Unit=${name}.service`,
+      "",
+      "[Install]",
+      "WantedBy=timers.target",
+    ].join("\n") + "\n"
+  );
+}
+
+function buildBootstrapWriteFiles(opts: {
+  name: string;
+  script: string;
+  serviceDescription: string;
+  serviceAfter: string;
+  serviceType: "simple" | "oneshot";
+  logPath?: string;
+  timerDescription: string;
+}): Array<{ path: string; permissions: string; owner: string; content: string }> {
   return [
-    "#!/usr/bin/env bash",
-    "# Non-blocking first-boot bootstrap for the optional Frigate NVR example.",
-    "# Pulls upstream MIT ghcr.io/blakeblackshear/frigate:stable on-device after SSH is up.",
-    "set -euo pipefail",
-    "",
-    'STAMP="/var/lib/headless-phone/frigate-bootstrap-done"',
-    'if [[ -f "${STAMP}" ]]; then exit 0; fi',
-    "",
-    "# Bounded wait for DNS + HTTPS reachability (max 120s) without blocking multi-user.target.",
-    "READY=0",
-    "for _ in $(seq 1 24); do",
-    '  if curl -fsSIL --connect-timeout 5 --max-time 10 "https://github.com" >/dev/null 2>&1; then',
-    "    READY=1",
-    "    break",
-    "  fi",
-    "  sleep 5",
-    "done",
-    'if [[ "${READY}" != "1" ]]; then',
-    '  echo "[frigate-bootstrap] network unreachable after 120s; will retry on next boot" >&2',
-    "  exit 1",
-    "fi",
-    "",
-    "# Verify required rootfs accelerators + Docker Compose exist before downloading anything.",
-    "if [[ ! -x /usr/bin/tpu-ctl && ! -x /usr/local/bin/tpu-ctl && ! -x /usr/local/bin/headless-tpu.py ]]; then",
-    '  echo "[frigate-bootstrap] ERROR: missing tpu-ctl in rootfs" >&2',
-    "  exit 1",
-    "fi",
-    "if [[ ! -x /usr/bin/mfc-encode && ! -x /usr/local/bin/mfc-encode && ! -x /usr/local/bin/headless-mfc-encode.py ]]; then",
-    '  echo "[frigate-bootstrap] ERROR: missing mfc-encode in rootfs" >&2',
-    "  exit 1",
-    "fi",
+    { path: `/usr/local/sbin/${opts.name}`, permissions: "0755", owner: "root:root", content: opts.script },
+    {
+      path: `/etc/systemd/system/${opts.name}.service`,
+      permissions: "0644",
+      owner: "root:root",
+      content: buildBootstrapServiceUnit({
+        name: opts.name,
+        description: opts.serviceDescription,
+        after: opts.serviceAfter,
+        type: opts.serviceType,
+        logPath: opts.logPath,
+      }),
+    },
+    {
+      path: `/etc/systemd/system/${opts.name}.timer`,
+      permissions: "0644",
+      owner: "root:root",
+      content: buildBootstrapTimerUnit(opts.name, opts.timerDescription),
+    },
+  ];
+}
+
+function buildFrigateBootstrapScript(cfg: HeadlessConfig, deviceSoc?: string): string {
+  const f = cfg.frigate;
+  const ref = f.pinnedRef.trim();
+  const expectedSha = f.pinnedArchiveSha256.trim().toLowerCase();
+  const isTensor = !deviceSoc || isTensorFrigateSoc(deviceSoc);
+
+  const dockerCheck = [
     "if ! docker compose version >/dev/null 2>&1; then",
     '  echo "[frigate-bootstrap] ERROR: docker compose plugin not available" >&2',
     "  exit 1",
     "fi",
-    "",
-    'TMP_DIR="$(mktemp -d /tmp/headless-frigate-src-XXXXXX)"',
-    'trap \'rm -rf "${TMP_DIR}"\' EXIT',
-    `ARCHIVE_URL="https://github.com/dbech/headless-phone/archive/${ref}.tar.gz"`,
-    `EXPECTED_SHA256="${expectedSha}"`,
-    "",
-    'curl -fsSL --retry 3 --connect-timeout 10 --max-time 120 "${ARCHIVE_URL}" -o "${TMP_DIR}/repo.tar.gz"',
-    'GOT_SHA256="$(sha256sum "${TMP_DIR}/repo.tar.gz" | awk \'{print $1}\')"',
-    'if [[ "${GOT_SHA256}" != "${EXPECTED_SHA256}" ]]; then',
-    '  echo "[frigate-bootstrap] ERROR: SHA-256 mismatch (got ${GOT_SHA256}, want ${EXPECTED_SHA256})" >&2',
-    "  exit 1",
-    "fi",
-    "",
-    'tar -xzf "${TMP_DIR}/repo.tar.gz" -C "${TMP_DIR}" --strip-components=1',
-    "# Verify pinned archive's setup.sh CLI naming matches the flashed rootfs before executing it.",
-    'if grep -q "/usr/local/bin/tpu-ctl" "${TMP_DIR}/examples/frigate/setup.sh" || grep -q "tpu-ctl" "${TMP_DIR}/examples/frigate/setup.sh"; then',
-    '  if [[ ( ! -x /usr/bin/tpu-ctl && ! -x /usr/local/bin/tpu-ctl ) || ( ! -x /usr/bin/mfc-encode && ! -x /usr/local/bin/mfc-encode ) ]]; then',
-    `    echo "[frigate-bootstrap] ERROR: pinned archive '${ref}' requires renamed CLIs (tpu-ctl, mfc-encode) not present in this rootfs" >&2`,
-    "    exit 1",
-    "  fi",
-    ...(f.cameraMode === "internal"
-      ? [
-          '  if [[ ! -x /usr/bin/camera-ctl && ! -x /usr/local/bin/camera-ctl ]]; then',
-          `    echo "[frigate-bootstrap] ERROR: pinned archive '${ref}' requires camera-ctl not present in this rootfs" >&2`,
-          "    exit 1",
-          "  fi",
-        ]
-      : []),
-    'elif grep -q "/usr/local/bin/headless-tpu.py" "${TMP_DIR}/examples/frigate/setup.sh"; then',
-    '  if [[ ! -x /usr/local/bin/headless-tpu.py || ! -x /usr/local/bin/headless-mfc-encode.py ]]; then',
-    `    echo "[frigate-bootstrap] ERROR: pinned archive '${ref}' requires legacy v0.2.x CLIs (headless-tpu.py, headless-mfc-encode.py) not present in this rootfs" >&2`,
-    "    exit 1",
-    "  fi",
-    ...(f.cameraMode === "internal"
-      ? [
-          '  if [[ ! -x /usr/local/bin/headless-camera.py ]]; then',
-          `    echo "[frigate-bootstrap] ERROR: pinned archive '${ref}' requires /usr/local/bin/headless-camera.py not present in this rootfs" >&2`,
-          "    exit 1",
-          "  fi",
-        ]
-      : []),
-    "fi",
-    "# On Tensor G5 (rango / WAVE6 VPU), verify both the rootfs and pinned archive include the rango backend.",
-    'if [[ -c /dev/vpu && ! -c /dev/video7 ]]; then',
-    ...(f.cameraMode === "internal"
-      ? [
-          '  if [[ ! -x /usr/lib/headless-phone/vpu/headless-vpu-worker && ! -x /usr/local/lib/headless-vpu/headless-vpu-worker ]]; then',
-          '    echo "[frigate-bootstrap] ERROR: Tensor G5 internal-camera Frigate requires headless-vpu-worker in this rootfs" >&2',
-          "    exit 1",
-          "  fi",
-          '  if ! grep -q "headless-vpu-worker" "${TMP_DIR}/examples/frigate/setup.sh"; then',
-          `    echo "[frigate-bootstrap] ERROR: pinned archive '${ref}' predates Tensor G5 WAVE6 VPU internal-camera Frigate support" >&2`,
-          "    exit 1",
-          "  fi",
-        ]
-      : []),
-    '  if [[ -c /dev/edgetpu-soc || -c /dev/buenos ]] && ! grep -q "/dev/edgetpu-soc" "${TMP_DIR}/examples/frigate/setup.sh"; then',
-    `    echo "[frigate-bootstrap] ERROR: pinned archive '${ref}' predates Tensor G5 Buenos Edge TPU Frigate support" >&2`,
-    "    exit 1",
-    "  fi",
-    "fi",
-    "# Serialize package/systemd mutations across optional bootstrap jobs with a bounded lock wait.",
-    "exec 9>/run/headless-phone-bootstrap.lock",
-    "if ! flock -w 600 9; then",
-    '  echo "[frigate-bootstrap] ERROR: timed out waiting for bootstrap lock; will retry on next boot" >&2',
-    "  exit 1",
-    "fi",
-    'if [[ -f "${STAMP}" ]]; then',
-    "  flock -u 9",
-    "  exec 9>&-",
-    "  exit 0",
-    "fi",
-    `bash "\${TMP_DIR}/examples/frigate/setup.sh" ${cameraArgs} --power-state ${f.powerState}`,
-    "flock -u 9",
-    "exec 9>&-",
-    "",
-    "# Health-check the detector actually selected by setup.sh, optional internal camera publisher, and Frigate HTTP readiness.",
-    'if [[ -f /var/lib/headless-frigate/config/config.yml ]] && grep -Eq "^[[:space:]]+type:[[:space:]]*zmq([[:space:]]|$)" /var/lib/headless-frigate/config/config.yml; then',
-    "  systemctl is-active --quiet frigate-tpu.service || systemctl is-active --quiet headless-frigate-tpu.service",
-    '  test -S /run/headless-frigate/zmq_detector',
-    "fi",
-    ...(f.cameraMode === "internal"
-      ? ["systemctl is-active --quiet frigate-camera.service || systemctl is-active --quiet headless-frigate-camera.service"]
-      : []),
+  ];
+  const httpHealthCheck = [
     "FRIGATE_READY=0",
     "for _ in $(seq 1 30); do",
     '  if docker exec frigate curl -fsS --max-time 3 http://127.0.0.1:5000/api/version >/dev/null 2>&1; then',
@@ -285,28 +227,125 @@ function buildFrigateBootstrapScript(cfg: HeadlessConfig, deviceSoc?: string): s
     '  echo "[frigate-bootstrap] ERROR: Frigate HTTP API did not become ready within 60s" >&2',
     "  exit 1",
     "fi",
-    "mkdir -p /var/lib/headless-phone",
-    'touch "${STAMP}"',
-    "systemctl disable frigate-bootstrap.timer 2>/dev/null || true",
-    'echo "[frigate-bootstrap] completed and verified"',
-  ].join("\n") + "\n";
-}
+  ];
 
-function buildFrigateServiceUnit(): string {
-  return [
-    "[Unit]",
-    "Description=Optional headless-phone Frigate NVR example first-boot setup",
-    "After=network-online.target ssh.service sshd.service docker.service mount-vendor.service headless-mount-vendor.service",
-    "Wants=network-online.target",
-    "ConditionPathExists=!/var/lib/headless-phone/frigate-bootstrap-done",
-    "",
-    "[Service]",
-    "Type=simple",
-    "ExecStart=/usr/local/sbin/frigate-bootstrap",
-    "StandardOutput=append:/var/log/frigate-bootstrap.log",
-    "StandardError=inherit",
-    "Restart=no",
-  ].join("\n") + "\n";
+  if (!isTensor) {
+    return buildBootstrapScript({
+      name: "frigate-bootstrap",
+      headerComments: [
+        "# Non-blocking first-boot bootstrap for the optional Frigate NVR example (external RTSP).",
+        "# Pulls upstream MIT ghcr.io/blakeblackshear/frigate:stable on-device after SSH is up.",
+      ],
+      tmpTemplate: "/tmp/headless-frigate-src-XXXXXX",
+      ref,
+      expectedSha,
+      preDownloadChecks: ["# Verify Docker Compose exists before downloading anything.", ...dockerCheck],
+      postExtractChecks: [
+        'if [[ ! -f "${TMP_DIR}/examples/frigate/setup.sh" ]]; then',
+        `  echo "[frigate-bootstrap] ERROR: pinned archive '${ref}' does not contain examples/frigate/setup.sh" >&2`,
+        "  exit 1",
+        "fi",
+        'if ! grep -q -- "--hwaccel" "${TMP_DIR}/examples/frigate/setup.sh"; then',
+        `  echo "[frigate-bootstrap] ERROR: pinned archive '${ref}' predates Qualcomm Venus 5.4 (--hwaccel auto) Frigate support" >&2`,
+        "  exit 1",
+        "fi",
+      ],
+      lockedBody: [
+        "# setup.sh defaults to --hwaccel auto (enables Qualcomm Venus h264_v4l2m2m when present) and stays idempotent on retry.",
+        'bash "${TMP_DIR}/examples/frigate/setup.sh" --no-camera',
+      ],
+      postLockChecks: ["# Health-check Frigate HTTP readiness.", ...httpHealthCheck],
+    });
+  }
+
+  const cameraArgs =
+    f.cameraMode === "external-only"
+      ? "--no-camera"
+      : `--cameras ${f.cameras} --width ${f.width} --height ${f.height} --fps ${f.fps} --bitrate ${f.bitrate}`;
+
+  return buildBootstrapScript({
+    name: "frigate-bootstrap",
+    headerComments: [
+      "# Non-blocking first-boot bootstrap for the optional Frigate NVR example.",
+      "# Pulls upstream MIT ghcr.io/blakeblackshear/frigate:stable on-device after SSH is up.",
+    ],
+    tmpTemplate: "/tmp/headless-frigate-src-XXXXXX",
+    ref,
+    expectedSha,
+    preDownloadChecks: [
+      "# Verify required rootfs accelerators + Docker Compose exist before downloading anything.",
+      "if [[ ! -x /usr/bin/tpu-ctl && ! -x /usr/local/bin/tpu-ctl && ! -x /usr/local/bin/headless-tpu.py ]]; then",
+      '  echo "[frigate-bootstrap] ERROR: missing tpu-ctl in rootfs" >&2',
+      "  exit 1",
+      "fi",
+      "if [[ ! -x /usr/bin/mfc-encode && ! -x /usr/local/bin/mfc-encode && ! -x /usr/local/bin/headless-mfc-encode.py ]]; then",
+      '  echo "[frigate-bootstrap] ERROR: missing mfc-encode in rootfs" >&2',
+      "  exit 1",
+      "fi",
+      ...dockerCheck,
+    ],
+    postExtractChecks: [
+      "# Verify pinned archive's setup.sh CLI naming matches the flashed rootfs before executing it.",
+      'if grep -q "/usr/local/bin/tpu-ctl" "${TMP_DIR}/examples/frigate/setup.sh" || grep -q "tpu-ctl" "${TMP_DIR}/examples/frigate/setup.sh"; then',
+      '  if [[ ( ! -x /usr/bin/tpu-ctl && ! -x /usr/local/bin/tpu-ctl ) || ( ! -x /usr/bin/mfc-encode && ! -x /usr/local/bin/mfc-encode ) ]]; then',
+      `    echo "[frigate-bootstrap] ERROR: pinned archive '${ref}' requires renamed CLIs (tpu-ctl, mfc-encode) not present in this rootfs" >&2`,
+      "    exit 1",
+      "  fi",
+      ...(f.cameraMode === "internal"
+        ? [
+            '  if [[ ! -x /usr/bin/camera-ctl && ! -x /usr/local/bin/camera-ctl ]]; then',
+            `    echo "[frigate-bootstrap] ERROR: pinned archive '${ref}' requires camera-ctl not present in this rootfs" >&2`,
+            "    exit 1",
+            "  fi",
+          ]
+        : []),
+      'elif grep -q "/usr/local/bin/headless-tpu.py" "${TMP_DIR}/examples/frigate/setup.sh"; then',
+      '  if [[ ! -x /usr/local/bin/headless-tpu.py || ! -x /usr/local/bin/headless-mfc-encode.py ]]; then',
+      `    echo "[frigate-bootstrap] ERROR: pinned archive '${ref}' requires legacy v0.2.x CLIs (headless-tpu.py, headless-mfc-encode.py) not present in this rootfs" >&2`,
+      "    exit 1",
+      "  fi",
+      ...(f.cameraMode === "internal"
+        ? [
+            '  if [[ ! -x /usr/local/bin/headless-camera.py ]]; then',
+            `    echo "[frigate-bootstrap] ERROR: pinned archive '${ref}' requires /usr/local/bin/headless-camera.py not present in this rootfs" >&2`,
+            "    exit 1",
+            "  fi",
+          ]
+        : []),
+      "fi",
+      "# On Tensor G5 (rango / WAVE6 VPU), verify both the rootfs and pinned archive include the rango backend.",
+      'if [[ -c /dev/vpu && ! -c /dev/video7 ]]; then',
+      ...(f.cameraMode === "internal"
+        ? [
+            '  if [[ ! -x /usr/lib/headless-phone/vpu/headless-vpu-worker && ! -x /usr/local/lib/headless-vpu/headless-vpu-worker ]]; then',
+            '    echo "[frigate-bootstrap] ERROR: Tensor G5 internal-camera Frigate requires headless-vpu-worker in this rootfs" >&2',
+            "    exit 1",
+            "  fi",
+            '  if ! grep -q "headless-vpu-worker" "${TMP_DIR}/examples/frigate/setup.sh"; then',
+            `    echo "[frigate-bootstrap] ERROR: pinned archive '${ref}' predates Tensor G5 WAVE6 VPU internal-camera Frigate support" >&2`,
+            "    exit 1",
+            "  fi",
+          ]
+        : []),
+      '  if [[ -c /dev/edgetpu-soc || -c /dev/buenos ]] && ! grep -q "/dev/edgetpu-soc" "${TMP_DIR}/examples/frigate/setup.sh"; then',
+      `    echo "[frigate-bootstrap] ERROR: pinned archive '${ref}' predates Tensor G5 Buenos Edge TPU Frigate support" >&2`,
+      "    exit 1",
+      "  fi",
+      "fi",
+    ],
+    lockedBody: [`bash "\${TMP_DIR}/examples/frigate/setup.sh" ${cameraArgs} --power-state ${f.powerState}`],
+    postLockChecks: [
+      "# Health-check the detector actually selected by setup.sh, optional internal camera publisher, and Frigate HTTP readiness.",
+      'if [[ -f /var/lib/headless-frigate/config/config.yml ]] && grep -Eq "^[[:space:]]+type:[[:space:]]*zmq([[:space:]]|$)" /var/lib/headless-frigate/config/config.yml; then',
+      "  systemctl is-active --quiet frigate-tpu.service || systemctl is-active --quiet headless-frigate-tpu.service",
+      '  test -S /run/headless-frigate/zmq_detector',
+      "fi",
+      ...(f.cameraMode === "internal"
+        ? ["systemctl is-active --quiet frigate-camera.service || systemctl is-active --quiet headless-frigate-camera.service"]
+        : []),
+      ...httpHealthCheck,
+    ],
+  });
 }
 
 function formatWpaSupplicantSsid(ssid: string): string {
@@ -420,182 +459,100 @@ function buildWifiApServiceUnit(country: string): string {
   return lines.join("\n") + "\n";
 }
 
-function buildFrigateTimerUnit(): string {
-  return [
-    "[Unit]",
-    "Description=Deferred non-blocking trigger for frigate-bootstrap.service",
-    "ConditionPathExists=!/var/lib/headless-phone/frigate-bootstrap-done",
-    "",
-    "[Timer]",
-    "OnBootSec=10s",
-    "AccuracySec=2s",
-    "Unit=frigate-bootstrap.service",
-    "",
-    "[Install]",
-    "WantedBy=timers.target",
-  ].join("\n") + "\n";
-}
-
 function buildKismetBootstrapScript(cfg: HeadlessConfig, knownFactoryUser: string | null = null): string {
   const k = cfg.kismet;
   const ref = k.pinnedRef.trim();
   const expectedSha = k.pinnedArchiveSha256.trim().toLowerCase();
   const expectedBind = k.webAccess === "lan" ? "0.0.0.0" : "127.0.0.1";
   const setupArgs = buildKismetSetupArgs(cfg).join(" ");
-  const operatorUser = resolveTargetUsername(cfg.username, knownFactoryUser);
-  if (!/^[a-z_][a-z0-9_-]{0,31}$/.test(operatorUser) || operatorUser === "root" || operatorUser === "kismet") {
-    throw new Error(`Invalid operator username for Kismet bootstrap: '${operatorUser}'`);
-  }
+  const operatorUser = assertKismetOperatorUser(cfg.username, knownFactoryUser, "Kismet bootstrap");
 
-  return [
-    "#!/usr/bin/env bash",
-    "# Non-blocking first-boot bootstrap for the optional Kismet RF Observer & WIDS example.",
-    "# Installs upstream GPL-2.0 Kismet from official Debian APT on-device after SSH is up.",
-    "set -euo pipefail",
-    "",
-    'STAMP="/var/lib/headless-phone/kismet-bootstrap-done"',
-    'if [[ -f "${STAMP}" ]]; then exit 0; fi',
-    "",
-    "# Bounded wait for DNS + HTTPS reachability (max 120s) without blocking multi-user.target.",
-    "READY=0",
-    "for _ in $(seq 1 24); do",
-    '  if curl -fsSIL --connect-timeout 5 --max-time 10 "https://github.com" >/dev/null 2>&1; then',
-    "    READY=1",
-    "    break",
-    "  fi",
-    "  sleep 5",
-    "done",
-    'if [[ "${READY}" != "1" ]]; then',
-    '  echo "[kismet-bootstrap] network unreachable after 120s; will retry on next boot" >&2',
-    "  exit 1",
-    "fi",
-    "",
-    'TMP_DIR="$(mktemp -d /tmp/headless-kismet-src-XXXXXX)"',
-    'KISMET_SETUP_RAN="0"',
-    'KISMET_BOOTSTRAP_VERIFIED="0"',
-    "cleanup_kismet_bootstrap() {",
-    '  if [[ "${KISMET_SETUP_RAN}" == "1" && "${KISMET_BOOTSTRAP_VERIFIED}" != "1" ]]; then',
-    k.wifiScan
-      ? "    for u in kismet-companion.service kismet-wifi-scan.service kismet-gnss.service kismet.service kismet-ap.service; do"
-      : "    for u in kismet-companion.service kismet-gnss.service kismet.service kismet-ap.service; do",
-    '      systemctl stop "$u" 2>/dev/null || true',
-    '      systemctl disable "$u" 2>/dev/null || true',
-    "    done",
-    "  fi",
-    '  rm -rf "${TMP_DIR}" 2>/dev/null || true',
-    "}",
-    "trap cleanup_kismet_bootstrap EXIT",
-    `ARCHIVE_URL="https://github.com/dbech/headless-phone/archive/${ref}.tar.gz"`,
-    `EXPECTED_SHA256="${expectedSha}"`,
-    "",
-    'curl -fsSL --retry 3 --connect-timeout 10 --max-time 120 "${ARCHIVE_URL}" -o "${TMP_DIR}/repo.tar.gz"',
-    'GOT_SHA256="$(sha256sum "${TMP_DIR}/repo.tar.gz" | awk \'{print $1}\')"',
-    'if [[ "${GOT_SHA256}" != "${EXPECTED_SHA256}" ]]; then',
-    '  echo "[kismet-bootstrap] ERROR: SHA-256 mismatch (got ${GOT_SHA256}, want ${EXPECTED_SHA256})" >&2',
-    "  exit 1",
-    "fi",
-    "",
-    'tar -xzf "${TMP_DIR}/repo.tar.gz" -C "${TMP_DIR}" --strip-components=1',
-    'if [[ ! -f "${TMP_DIR}/examples/kismet/setup.sh" ]]; then',
-    `  echo "[kismet-bootstrap] ERROR: pinned archive '${ref}' does not contain examples/kismet/setup.sh" >&2`,
-    "  exit 1",
-    "fi",
-    "# Serialize APT/systemd mutations across optional bootstrap jobs with a bounded lock wait.",
-    "exec 9>/run/headless-phone-bootstrap.lock",
-    "if ! flock -w 600 9; then",
-    '  echo "[kismet-bootstrap] ERROR: timed out waiting for bootstrap lock; will retry on next boot" >&2',
-    "  exit 1",
-    "fi",
-    'if [[ -f "${STAMP}" ]]; then',
-    "  flock -u 9",
-    "  exec 9>&-",
-    "  exit 0",
-    "fi",
-    "# Legacy v0.5.0/v0.6.0 setup.sh lacks the sudo check and calls useradd without -g; enforce both upfront.",
-    "if id kismet >/dev/null 2>&1 && id -nG kismet 2>/dev/null | grep -qw sudo; then",
-    `  echo "[kismet-bootstrap] ERROR: refusing to run kismet.service as sudo-privileged account 'kismet'" >&2`,
-    "  exit 1",
-    "fi",
-    "if ! id kismet >/dev/null 2>&1 && getent group kismet >/dev/null 2>&1; then",
-    "  useradd --system --home-dir /var/lib/headless-kismet --shell /usr/sbin/nologin -g kismet kismet",
-    "fi",
-    'KISMET_SETUP_RAN="1"',
-    `HEADLESS_OPERATOR_USER=${operatorUser} bash "\${TMP_DIR}/examples/kismet/setup.sh" ${setupArgs}`,
-    "# Ensure legacy pinned archives (v0.5.0/v0.6.0) also tighten .kismet and grant operator log access.",
-    "if [[ -d /var/lib/headless-kismet/.kismet && ! -L /var/lib/headless-kismet/.kismet ]]; then",
-    "  chmod 0700 /var/lib/headless-kismet/.kismet",
-    "fi",
-    `if id ${operatorUser} >/dev/null 2>&1 && getent group kismet >/dev/null 2>&1; then`,
-    `  usermod -aG kismet ${operatorUser}`,
-    "fi",
-    "flock -u 9",
-    "exec 9>&-",
-    "",
-    "# Health-check Kismet PID ownership of the exact bind address on port 2501, API response, and optional Wi-Fi scan submission before marking done.",
-    "KISMET_READY=0",
-    'KISMET_PID="0"',
-    "for _ in $(seq 1 30); do",
-    "  if ! systemctl is-active --quiet kismet.service; then",
-    '    echo "[kismet-bootstrap] ERROR: kismet.service is not active" >&2',
-    "    exit 1",
-    "  fi",
-    '  KISMET_PID="$(systemctl show -p MainPID --value kismet.service 2>/dev/null || echo 0)"',
-    `  if [[ "\${KISMET_PID}" =~ ^[1-9][0-9]*$ ]] && python3 -c 'import sys; sys.path.insert(0, "/usr/local/lib/headless-kismet"); import kismet_config as k; sys.exit(0 if k.verify_local_listener_pid("${expectedBind}", 2501, int(sys.argv[1]), exact_bind=True) else 1)' "\${KISMET_PID}"; then`,
-    '    HTTP_CODE="$(curl -sS --connect-timeout 3 --max-time 5 -o /dev/null -w \'%{http_code}\' "http://127.0.0.1:2501/system/status.json" || true)"',
-    '    if [[ "${HTTP_CODE}" == "200" || "${HTTP_CODE}" == "401" ]]; then',
-    "      KISMET_READY=1",
-    "      break",
-    "    fi",
-    "  fi",
-    "  sleep 2",
-    "done",
-    'if [[ "${KISMET_READY}" != "1" ]]; then',
-    `  echo "[kismet-bootstrap] ERROR: Kismet (MainPID=\${KISMET_PID}) did not own and serve ${expectedBind}:2501 within 60s" >&2`,
-    "  exit 1",
-    "fi",
-    ...(k.wifiScan
-      ? [
-          "systemctl is-active --quiet kismet-wifi-scan.service",
-          'python3 /usr/local/lib/headless-kismet/kismet_config.py check-token --kismet-url http://127.0.0.1:2501 --token-file /etc/headless-kismet/scanreport.key --role scanreport --expect-pid "${KISMET_PID}" --timeout 15',
-          "SCAN_OK=0",
-          "for _ in $(seq 1 3); do",
-          "  if python3 /usr/local/lib/headless-kismet/wifi-scan-bridge.py --iface wlan0 --kismet-url http://127.0.0.1:2501 --token-file /etc/headless-kismet/scanreport.key --once; then",
-          "    SCAN_OK=1",
-          "    break",
-          "  fi",
-          "  sleep 3",
-          "done",
-          'if [[ "${SCAN_OK}" != "1" ]]; then',
-          '  echo "[kismet-bootstrap] ERROR: internal wlan0 scan submission to Kismet failed" >&2',
-          "  exit 1",
-          "fi",
-          "systemctl is-active --quiet kismet-wifi-scan.service",
-        ]
-      : []),
-    "systemctl is-active --quiet kismet.service",
-    'KISMET_BOOTSTRAP_VERIFIED="1"',
-    "mkdir -p /var/lib/headless-phone",
-    'touch "${STAMP}"',
-    "systemctl disable kismet-bootstrap.timer 2>/dev/null || true",
-    'echo "[kismet-bootstrap] completed and verified"',
-  ].join("\n") + "\n";
-}
-
-function buildKismetServiceUnit(): string {
-  return [
-    "[Unit]",
-    "Description=Optional headless-phone Kismet RF Observer & WIDS example first-boot setup",
-    "After=network-online.target ssh.service sshd.service mount-vendor.service headless-mount-vendor.service",
-    "Wants=network-online.target",
-    "ConditionPathExists=!/var/lib/headless-phone/kismet-bootstrap-done",
-    "",
-    "[Service]",
-    "Type=simple",
-    "ExecStart=/usr/local/sbin/kismet-bootstrap",
-    "StandardOutput=append:/var/log/kismet-bootstrap.log",
-    "StandardError=inherit",
-    "Restart=no",
-  ].join("\n") + "\n";
+  return buildBootstrapScript({
+    name: "kismet-bootstrap",
+    headerComments: [
+      "# Non-blocking first-boot bootstrap for the optional Kismet RF Observer & WIDS example.",
+      "# Installs upstream GPL-2.0 Kismet from official Debian APT on-device after SSH is up.",
+    ],
+    tmpTemplate: "/tmp/headless-kismet-src-XXXXXX",
+    ref,
+    expectedSha,
+    customTrapLines: [
+      'KISMET_SETUP_RAN="0"',
+      'KISMET_BOOTSTRAP_VERIFIED="0"',
+      "cleanup_kismet_bootstrap() {",
+      '  if [[ "${KISMET_SETUP_RAN}" == "1" && "${KISMET_BOOTSTRAP_VERIFIED}" != "1" ]]; then',
+      k.wifiScan
+        ? "    for u in kismet-companion.service kismet-wifi-scan.service kismet-gnss.service kismet.service kismet-ap.service; do"
+        : "    for u in kismet-companion.service kismet-gnss.service kismet.service kismet-ap.service; do",
+      '      systemctl stop "$u" 2>/dev/null || true',
+      '      systemctl disable "$u" 2>/dev/null || true',
+      "    done",
+      "  fi",
+      '  rm -rf "${TMP_DIR}" 2>/dev/null || true',
+      "}",
+      "trap cleanup_kismet_bootstrap EXIT",
+    ],
+    postExtractChecks: [
+      'if [[ ! -f "${TMP_DIR}/examples/kismet/setup.sh" ]]; then',
+      `  echo "[kismet-bootstrap] ERROR: pinned archive '${ref}' does not contain examples/kismet/setup.sh" >&2`,
+      "  exit 1",
+      "fi",
+    ],
+    lockedBody: [
+      "# Legacy v0.5.0/v0.6.0 setup.sh lacks the sudo check and calls useradd without -g; enforce both upfront.",
+      ...KISMET_LEGACY_PRE_GUARD_LINES,
+      'KISMET_SETUP_RAN="1"',
+      `HEADLESS_OPERATOR_USER=${operatorUser} bash "\${TMP_DIR}/examples/kismet/setup.sh" ${setupArgs}`,
+      "# Ensure legacy pinned archives (v0.5.0/v0.6.0) also tighten .kismet and grant operator log access.",
+      ...KISMET_LEGACY_CHMOD_GUARD_LINES,
+      ...buildKismetOperatorGroupGuardLines(operatorUser),
+    ],
+    postLockChecks: [
+      "# Health-check Kismet PID ownership of the exact bind address on port 2501, API response, and optional Wi-Fi scan submission before marking done.",
+      "KISMET_READY=0",
+      'KISMET_PID="0"',
+      "for _ in $(seq 1 30); do",
+      "  if ! systemctl is-active --quiet kismet.service; then",
+      '    echo "[kismet-bootstrap] ERROR: kismet.service is not active" >&2',
+      "    exit 1",
+      "  fi",
+      '  KISMET_PID="$(systemctl show -p MainPID --value kismet.service 2>/dev/null || echo 0)"',
+      `  if [[ "\${KISMET_PID}" =~ ^[1-9][0-9]*$ ]] && python3 -c 'import sys; sys.path.insert(0, "/usr/local/lib/headless-kismet"); import kismet_config as k; sys.exit(0 if k.verify_local_listener_pid("${expectedBind}", 2501, int(sys.argv[1]), exact_bind=True) else 1)' "\${KISMET_PID}"; then`,
+      '    HTTP_CODE="$(curl -sS --connect-timeout 3 --max-time 5 -o /dev/null -w \'%{http_code}\' "http://127.0.0.1:2501/system/status.json" || true)"',
+      '    if [[ "${HTTP_CODE}" == "200" || "${HTTP_CODE}" == "401" ]]; then',
+      "      KISMET_READY=1",
+      "      break",
+      "    fi",
+      "  fi",
+      "  sleep 2",
+      "done",
+      'if [[ "${KISMET_READY}" != "1" ]]; then',
+      `  echo "[kismet-bootstrap] ERROR: Kismet (MainPID=\${KISMET_PID}) did not own and serve ${expectedBind}:2501 within 60s" >&2`,
+      "  exit 1",
+      "fi",
+      ...(k.wifiScan
+        ? [
+            "systemctl is-active --quiet kismet-wifi-scan.service",
+            'python3 /usr/local/lib/headless-kismet/kismet_config.py check-token --kismet-url http://127.0.0.1:2501 --token-file /etc/headless-kismet/scanreport.key --role scanreport --expect-pid "${KISMET_PID}" --timeout 15',
+            "SCAN_OK=0",
+            "for _ in $(seq 1 3); do",
+            "  if python3 /usr/local/lib/headless-kismet/wifi-scan-bridge.py --iface wlan0 --kismet-url http://127.0.0.1:2501 --token-file /etc/headless-kismet/scanreport.key --once; then",
+            "    SCAN_OK=1",
+            "    break",
+            "  fi",
+            "  sleep 3",
+            "done",
+            'if [[ "${SCAN_OK}" != "1" ]]; then',
+            '  echo "[kismet-bootstrap] ERROR: internal wlan0 scan submission to Kismet failed" >&2',
+            "  exit 1",
+            "fi",
+            "systemctl is-active --quiet kismet-wifi-scan.service",
+          ]
+        : []),
+      "systemctl is-active --quiet kismet.service",
+      'KISMET_BOOTSTRAP_VERIFIED="1"',
+    ],
+  });
 }
 
 function buildEarlyFactoryLockCmd(username: string, forceLockFactory: boolean, instanceId: string): string {
@@ -626,22 +583,6 @@ function buildEarlyFactoryLockCmd(username: string, forceLockFactory: boolean, i
     "install -d -m 0755 /var/lib/headless-phone; " +
     `printf "%s\\n" "${instToken}" > "$STAMP"`
   );
-}
-
-function buildKismetTimerUnit(): string {
-  return [
-    "[Unit]",
-    "Description=Deferred non-blocking trigger for kismet-bootstrap.service",
-    "ConditionPathExists=!/var/lib/headless-phone/kismet-bootstrap-done",
-    "",
-    "[Timer]",
-    "OnBootSec=10s",
-    "AccuracySec=2s",
-    "Unit=kismet-bootstrap.service",
-    "",
-    "[Install]",
-    "WantedBy=timers.target",
-  ].join("\n") + "\n";
 }
 
 // GKeyFile interprets backslash escapes and strips leading whitespace.
@@ -706,54 +647,31 @@ function buildNetworkManagerProfile(cfg: HeadlessConfig, wifi: boolean, dns: str
 
 function buildKdeDesktopBootstrap(preset: HeadlessConfig["kdeDesktop"], user: string) {
   const name = "kde-desktop-bootstrap";
-  const stamp = `/var/lib/headless-phone/${name}-done`;
-  const script = [
-    "#!/bin/bash",
-    "set -euo pipefail",
-    `STAMP="${stamp}"`,
-    '[[ ! -e "$STAMP" ]] || exit 0',
-    'TMP_DIR="$(mktemp -d)"',
-    "trap 'rm -rf -- \"$TMP_DIR\"' EXIT",
-    `ARCHIVE_URL="https://github.com/dbech/headless-phone/archive/${preset.pinnedRef.trim()}.tar.gz"`,
-    `EXPECTED_SHA256="${preset.pinnedArchiveSha256.trim().toLowerCase()}"`,
-    'curl -fsSL --retry 3 --connect-timeout 10 --max-time 120 "$ARCHIVE_URL" -o "$TMP_DIR/repo.tar.gz"',
-    'echo "$EXPECTED_SHA256  $TMP_DIR/repo.tar.gz" | sha256sum -c -',
-    'tar -xzf "$TMP_DIR/repo.tar.gz" -C "$TMP_DIR" --strip-components=1',
-    "# Serialize package-manager/systemd mutations across optional bootstrap jobs.",
-    "exec 9>/run/headless-phone-bootstrap.lock",
-    "if ! flock -w 600 9; then",
-    '  echo "[kde-desktop-bootstrap] ERROR: timed out waiting for bootstrap lock; will retry on next boot" >&2',
-    "  exit 1",
-    "fi",
-    'if [[ -e "$STAMP" ]]; then',
-    "  flock -u 9",
-    "  exec 9>&-",
-    "  exit 0",
-    "fi",
-    `bash "\${TMP_DIR}/examples/kde-desktop/setup.sh" --user ${user} ${preset.autologin ? "--autologin" : "--no-autologin"}`,
-    "install -d -m 0755 /var/lib/headless-phone",
-    'touch "$STAMP"',
-    "flock -u 9",
-    "exec 9>&-",
-  ];
-  const unit = ["[Unit]", "Description=Install KDE Plasma desktop example", `ConditionPathExists=!${stamp}`];
-  const service = [
-    ...unit,
-    "Wants=network-online.target",
-    "After=network-online.target ssh.service sshd.service",
-    "",
-    "[Service]",
-    "Type=oneshot",
-    `ExecStart=/usr/local/sbin/${name}`,
-  ];
-  const timer = [...unit, "", "[Timer]", "OnBootSec=10s", `Unit=${name}.service`, "", "[Install]", "WantedBy=timers.target"];
-  const file = (path: string, lines: string[], permissions = "0644") =>
-    ({ path, owner: "root:root", permissions, content: lines.join("\n") + "\n" });
-  return [
-    file(`/usr/local/sbin/${name}`, script, "0755"),
-    file(`/etc/systemd/system/${name}.service`, service),
-    file(`/etc/systemd/system/${name}.timer`, timer),
-  ];
+  const ref = preset.pinnedRef.trim();
+  const script = buildBootstrapScript({
+    name,
+    headerComments: ["# Non-blocking first-boot bootstrap for the optional KDE Plasma desktop example."],
+    tmpTemplate: "/tmp/headless-kde-src-XXXXXX",
+    ref,
+    expectedSha: preset.pinnedArchiveSha256.trim().toLowerCase(),
+    postExtractChecks: [
+      'if [[ ! -f "${TMP_DIR}/examples/kde-desktop/setup.sh" ]]; then',
+      `  echo "[${name}] ERROR: pinned archive '${ref}' does not contain examples/kde-desktop/setup.sh" >&2`,
+      "  exit 1",
+      "fi",
+    ],
+    lockedBody: [
+      `bash "\${TMP_DIR}/examples/kde-desktop/setup.sh" --user ${user} ${preset.autologin ? "--autologin" : "--no-autologin"}`,
+    ],
+  });
+  return buildBootstrapWriteFiles({
+    name,
+    script,
+    serviceDescription: "Install KDE Plasma desktop example",
+    serviceAfter: "network-online.target ssh.service sshd.service",
+    serviceType: "oneshot",
+    timerDescription: "Deferred non-blocking trigger for kde-desktop-bootstrap.service",
+  });
 }
 
 function buildT3osBootstrap(preset: HeadlessConfig["t3os"], user: string) {
@@ -843,36 +761,12 @@ function buildT3osBootstrap(preset: HeadlessConfig["t3os"], user: string) {
 
 export function buildNoCloudSeed(
   cfg: HeadlessConfig,
-  options?: {
+  options?: HeadlessConfigOptions & {
     instanceId?: string;
-    deviceCodename?: string;
-    deviceSoc?: string;
-    allowedCameraIds?: string[];
-    frigateSupported?: boolean;
-    frigateInternalCameraSupported?: boolean;
-    kismetSupported?: boolean;
-    distro?: Distro;
-    kdeDesktopSupported?: boolean;
-    supportsChargeLimit?: boolean;
-    selectedReleaseTag?: string | null;
-    imageFactoryUser?: string | null;
-    rootfsCliLayout?: "descriptive" | "legacy" | "mixed" | "none";
     maskSecrets?: boolean;
   }
 ): NoCloudSeedFiles {
-  const validation = validateHeadlessConfig(cfg, {
-    deviceCodename: options?.deviceCodename,
-    deviceSoc: options?.deviceSoc,
-    allowedCameraIds: options?.allowedCameraIds,
-    frigateSupported: options?.frigateSupported,
-    frigateInternalCameraSupported: options?.frigateInternalCameraSupported,
-    kismetSupported: options?.kismetSupported,
-    distro: options?.distro,
-    kdeDesktopSupported: options?.kdeDesktopSupported,
-    selectedReleaseTag: options?.selectedReleaseTag,
-    imageFactoryUser: options?.imageFactoryUser,
-    rootfsCliLayout: options?.rootfsCliLayout,
-  });
+  const validation = validateHeadlessConfig(cfg, options);
   if (!validation.valid) {
     throw new Error(`Invalid configuration:\n- ${validation.errors.join("\n- ")}`);
   }
@@ -1004,45 +898,33 @@ export function buildNoCloudSeed(
   }
 
   if (cfg.frigate.enabled) {
-    writeFiles.push({
-      path: "/usr/local/sbin/frigate-bootstrap",
-      permissions: "0755",
-      owner: "root:root",
-      content: buildFrigateBootstrapScript(cfg, options?.deviceSoc),
-    });
-    writeFiles.push({
-      path: "/etc/systemd/system/frigate-bootstrap.service",
-      permissions: "0644",
-      owner: "root:root",
-      content: buildFrigateServiceUnit(),
-    });
-    writeFiles.push({
-      path: "/etc/systemd/system/frigate-bootstrap.timer",
-      permissions: "0644",
-      owner: "root:root",
-      content: buildFrigateTimerUnit(),
-    });
+    writeFiles.push(
+      ...buildBootstrapWriteFiles({
+        name: "frigate-bootstrap",
+        script: buildFrigateBootstrapScript(cfg, options?.deviceSoc),
+        serviceDescription: "Optional headless-phone Frigate NVR example first-boot setup",
+        serviceAfter:
+          "network-online.target ssh.service sshd.service docker.service mount-vendor.service headless-mount-vendor.service",
+        serviceType: "simple",
+        logPath: "/var/log/frigate-bootstrap.log",
+        timerDescription: "Deferred non-blocking trigger for frigate-bootstrap.service",
+      })
+    );
   }
 
   if (cfg.kismet.enabled) {
-    writeFiles.push({
-      path: "/usr/local/sbin/kismet-bootstrap",
-      permissions: "0755",
-      owner: "root:root",
-      content: buildKismetBootstrapScript(cfg, knownFactoryUser),
-    });
-    writeFiles.push({
-      path: "/etc/systemd/system/kismet-bootstrap.service",
-      permissions: "0644",
-      owner: "root:root",
-      content: buildKismetServiceUnit(),
-    });
-    writeFiles.push({
-      path: "/etc/systemd/system/kismet-bootstrap.timer",
-      permissions: "0644",
-      owner: "root:root",
-      content: buildKismetTimerUnit(),
-    });
+    writeFiles.push(
+      ...buildBootstrapWriteFiles({
+        name: "kismet-bootstrap",
+        script: buildKismetBootstrapScript(cfg, knownFactoryUser),
+        serviceDescription: "Optional headless-phone Kismet RF Observer & WIDS example first-boot setup",
+        serviceAfter:
+          "network-online.target ssh.service sshd.service mount-vendor.service headless-mount-vendor.service",
+        serviceType: "simple",
+        logPath: "/var/log/kismet-bootstrap.log",
+        timerDescription: "Deferred non-blocking trigger for kismet-bootstrap.service",
+      })
+    );
   }
 
   if (cfg.kdeDesktop.enabled) writeFiles.push(...buildKdeDesktopBootstrap(cfg.kdeDesktop, username));

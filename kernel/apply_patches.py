@@ -76,13 +76,7 @@ def _clean_git_env(extra: dict[str, str] | None = None) -> dict[str, str]:
 
 
 def _dedupe(items: Iterable[str]) -> list[str]:
-    seen: set[str] = set()
-    out: list[str] = []
-    for item in items:
-        if item not in seen:
-            seen.add(item)
-            out.append(item)
-    return out
+    return list(dict.fromkeys(items))
 
 
 def _validate_rel_path(path_str: str, patch_name: str) -> str:
@@ -90,7 +84,7 @@ def _validate_rel_path(path_str: str, patch_name: str) -> str:
         raise PatchError(f"{patch_name}: empty path entry in patch")
     if path_str.startswith("/") or path_str.startswith("\\"):
         raise PatchError(f"{patch_name}: absolute path not allowed: {path_str!r}")
-    parts = pathlib.PurePosixPath(path_str).parts
+    parts = path_str.split("/")
     if any(part in (".", "..", "") for part in parts):
         raise PatchError(f"{patch_name}: invalid relative path: {path_str!r}")
     return path_str
@@ -201,14 +195,16 @@ def _write_text_atomic(dest: pathlib.Path, content: str) -> None:
                 pass
 
 
-def _remove_stale_file(path: pathlib.Path | None) -> None:
+def _remove_stale_file(path: pathlib.Path | None, *, strict: bool = False) -> None:
     if path is None:
         return
     try:
         if path.is_symlink() or path.is_file():
             path.unlink(missing_ok=True)
-    except OSError:
-        pass
+    except OSError as exc:
+        if strict:
+            raise PatchError(f"failed to clear stale manifest ({path}): {exc}") from exc
+        print(f"WARN: failed to remove stale manifest ({path}): {exc}", file=sys.stderr)
 
 
 def _read_managed_state(state_path: pathlib.Path, label: str) -> list[str]:
@@ -322,10 +318,7 @@ def extract_patch_paths(patch_path: pathlib.Path) -> list[str]:
         )
         paths.append(rel_path)
 
-    deduped = _dedupe(paths)
-    if not deduped:
-        raise PatchError(f"{patch_path.name}: patch contains no file paths")
-    return deduped
+    return _dedupe(paths)
 
 
 def is_head_file(repo_dir: pathlib.Path, rel_path: str) -> bool:
@@ -381,13 +374,12 @@ def resolve_patch_target(
 
     manifest_name = _patch_manifest_name(patch_path, patches_root)
     paths = extract_patch_paths(patch_path)
-    same_repo = os.path.samefile(ack_dir, src_dir)
 
     in_ack: list[bool] = []
     in_src: list[bool] = []
     for rel_path in paths:
         ack_hit = is_head_file(ack_dir, rel_path)
-        src_hit = False if same_repo else is_head_file(src_dir, rel_path)
+        src_hit = is_head_file(src_dir, rel_path)
         if not ack_hit and not src_hit:
             raise PatchError(
                 f"{manifest_name}: path '{rel_path}' is not tracked in "
@@ -504,7 +496,6 @@ def sync_and_apply_patches(
 
     ensure_git_worktree_root(ack_dir, ack_label)
     ensure_git_worktree_root(src_dir, src_label)
-    same_repo = os.path.samefile(ack_dir, src_dir)
 
     plans: list[PatchPlan] = []
     seen_names: set[str] = set()
@@ -527,20 +518,16 @@ def sync_and_apply_patches(
         plans.append(plan)
 
     ack_state_path = _git_state_path(ack_dir, ack_label)
-    src_state_path = None if same_repo else _git_state_path(src_dir, src_label)
+    src_state_path = _git_state_path(src_dir, src_label)
 
     prior_ack_paths = [
         p for p in _read_managed_state(ack_state_path, ack_label)
         if is_head_file(ack_dir, p)
     ]
-    prior_src_paths = (
-        []
-        if src_state_path is None
-        else [
-            p for p in _read_managed_state(src_state_path, src_label)
-            if is_head_file(src_dir, p)
-        ]
-    )
+    prior_src_paths = [
+        p for p in _read_managed_state(src_state_path, src_label)
+        if is_head_file(src_dir, p)
+    ]
 
     cur_ack_patch_paths = _dedupe(
         p for plan in plans if plan.target_key == "ack" for p in plan.paths
@@ -581,7 +568,7 @@ def sync_and_apply_patches(
 
     # Clear any prior manifest now that both worktrees are back at HEAD so even
     # an abrupt kill mid-apply cannot leave a stale "applied" report behind.
-    _remove_stale_file(manifest_path)
+    _remove_stale_file(manifest_path, strict=True)
 
     # Phase 2: persist pending managed paths BEFORE the first apply (write-ahead log
     # so even an abrupt crash / SIGKILL mid-apply still resets modified files on the
@@ -590,8 +577,7 @@ def sync_and_apply_patches(
     try:
         if mode == "custom":
             _write_managed_state(ack_state_path, cur_ack_patch_paths, ack_label)
-            if src_state_path is not None:
-                _write_managed_state(src_state_path, cur_src_patch_paths, src_label)
+            _write_managed_state(src_state_path, cur_src_patch_paths, src_label)
             for plan in plans:
                 print(
                     f"--- Applying kernel patch ({plan.target_label}): {plan.manifest_name} ---",
@@ -609,8 +595,7 @@ def sync_and_apply_patches(
                 )
         else:
             _write_managed_state(ack_state_path, [], ack_label)
-            if src_state_path is not None:
-                _write_managed_state(src_state_path, [], src_label)
+            _write_managed_state(src_state_path, [], src_label)
             for plan in plans:
                 results.append(
                     PatchResult(

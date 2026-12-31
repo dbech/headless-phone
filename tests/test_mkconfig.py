@@ -223,8 +223,6 @@ class TestMkConfig(unittest.TestCase):
                 mkconfig.build_seed(bad_cfg)
 
     def test_ssh_lockout_guards_emoji_yaml_and_stale_network_cleanup(self) -> None:
-        import tempfile
-
         # Lockout & wire-format SSH key guards
         for bad_cfg in (
             {"user": "ops"},  # custom user without password or SSH key
@@ -266,6 +264,36 @@ class TestMkConfig(unittest.TestCase):
             self.assertTrue((out_dir / "network-config").is_file())
             mkconfig.write_seed_dir(out_dir, custom_files)
             self.assertFalse((out_dir / "network-config").exists())
+
+    def test_debian_wired_validation_and_psk_consistency_bugs_221_222(self) -> None:
+        """BUG221 & BUG222: Debian validates static_ip/gateway/dns and enforces consistent wifi_psk rules."""
+        for bad_cfg in (
+            {"static_ip": "192.0.2.5"},
+            {"static_ip": "not-a-cidr/24"},
+            {"static_ip": "192.0.2.5/24", "gateway": "router"},
+            {"static_ip": "192.0.2.5/24", "dns": ["1.1.1.1;evil"]},
+            {"wifi_ssid": "Lab", "wifi_psk": "short"},
+            {"wifi_ssid": "Lab", "wifi_psk": "g" * 64},
+            {"wifi_ssid": "Lab", "wifi_psk": "supersecret\x07"},
+            {"wifi_ssid": "Lab", "wifi_psk": "supersecr\u00e8t"},
+            {"wifi_ssid": "Lab", "wifi_security": "wpa3", "wifi_psk": "short"},
+            {"wifi_ssid": "Lab", "wifi_security": "wpa3", "wifi_psk": "a" * 64},
+            {"wifi_mode": "ap", "wifi_ssid": "LabAP", "wifi_psk": "back\\slash12"},
+        ):
+            with self.subTest(cfg=bad_cfg), self.assertRaises(SystemExit):
+                mkconfig.build_seed(bad_cfg)
+
+        # Arch AP mode allows quotes and backslashes (NetworkManager keyfile escapes them cleanly)
+        arch_ap = mkconfig.build_seed(
+            {"wifi_mode": "ap", "wifi_ssid": "LabAP", "wifi_psk": 'pass"\\word12'},
+            distro="arch",
+        )
+        self.assertIn("headless-wifi-ap.nmconnection", arch_ap["user-data"])
+
+        # Arch wpa3 rejects short / control / non-ASCII PSKs
+        for bad_psk in ("short", "supersecret\x07", "supersecr\u00e8t", "a" * 64):
+            with self.subTest(psk=bad_psk), self.assertRaises(SystemExit):
+                mkconfig.build_seed({"wifi_ssid": "Lab", "wifi_security": "wpa3", "wifi_psk": bad_psk}, distro="arch")
 
 
 class TestArchSeed(unittest.TestCase):
@@ -532,6 +560,19 @@ class TestFlashDistroDetection(unittest.TestCase):
         config.write_text("distro: debian\nhostname: node\n", encoding="utf-8")
         with self.assertRaisesRegex(SystemExit, "config sets distro 'debian'"):
             self.run_flash(arch, "--config", str(config))
+
+    def test_to_wsl_path_and_run_debugfs_pass_utf8_encoding_bug217(self) -> None:
+        """BUG217: to_wsl_path and run_debugfs pass encoding='utf-8' to subprocess.run."""
+        fake_ok = subprocess.CompletedProcess(["wsl"], 0, "/mnt/c/tmp/foo\n", "")
+        with mock.patch.object(flash.subprocess, "run", return_value=fake_ok) as mock_run:
+            self.assertEqual(flash.to_wsl_path(self.tmp / "foo"), "/mnt/c/tmp/foo")
+            self.assertEqual(mock_run.call_args.kwargs.get("encoding"), "utf-8")
+
+        fake_dbg = subprocess.CompletedProcess(["debugfs"], 0, "ok\n", "")
+        with mock.patch.object(flash.subprocess, "run", return_value=fake_dbg) as mock_run:
+            res = flash.run_debugfs(False, ["-R", "stat /", str(self.tmp / "rootfs.ext4")])
+            self.assertEqual(res.returncode, 0)
+            self.assertEqual(mock_run.call_args.kwargs.get("encoding"), "utf-8")
 
 
 if __name__ == "__main__":

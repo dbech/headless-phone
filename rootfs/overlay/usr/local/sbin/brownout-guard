@@ -89,7 +89,6 @@ _SKIP_RESUME_ENABLED_STATES = frozenset({"disabled", "masked", "masked-runtime",
 _USB_SUPPLY_TYPES = frozenset(
     {"USB", "USB_PD", "USB_PD_DRP", "USB_PD_PPS", "USB_DCP", "USB_CDP", "USB_ACA", "USB_C"}
 )
-_EXTERNAL_SUPPLY_TYPES = _USB_SUPPLY_TYPES | frozenset({"Mains", "Wireless"})
 
 CONFIG_KEYS = frozenset(
     {
@@ -392,37 +391,26 @@ class SystemdController:
             return "not-found"
         return "enabled" if proc.returncode == 0 else "unknown"
 
-    def stop(self, unit: str) -> tuple[bool, str]:
-        validate_unit_name(unit)
+    def _run_action(self, args: list[str]) -> tuple[bool, str]:
         try:
-            proc = self._run(["stop", "--", unit], timeout=30.0)
+            proc = self._run(args, timeout=30.0)
         except (OSError, subprocess.TimeoutExpired) as exc:
             return False, str(exc)
         if proc.returncode == 0:
             return True, ""
         detail = (proc.stderr or proc.stdout or f"exit code {proc.returncode}").strip()
         return False, detail
+
+    def stop(self, unit: str) -> tuple[bool, str]:
+        validate_unit_name(unit)
+        return self._run_action(["stop", "--", unit])
 
     def start(self, unit: str) -> tuple[bool, str]:
         validate_unit_name(unit)
-        try:
-            proc = self._run(["start", "--", unit], timeout=30.0)
-        except (OSError, subprocess.TimeoutExpired) as exc:
-            return False, str(exc)
-        if proc.returncode == 0:
-            return True, ""
-        detail = (proc.stderr or proc.stdout or f"exit code {proc.returncode}").strip()
-        return False, detail
+        return self._run_action(["start", "--", unit])
 
     def poweroff(self) -> tuple[bool, str]:
-        try:
-            proc = self._run(["poweroff", "--no-block"], timeout=30.0)
-        except (OSError, subprocess.TimeoutExpired) as exc:
-            return False, str(exc)
-        if proc.returncode == 0:
-            return True, ""
-        detail = (proc.stderr or proc.stdout or f"exit code {proc.returncode}").strip()
-        return False, detail
+        return self._run_action(["poweroff", "--no-block"])
 
 
 def _setup_logger(name: str = "headless_brownout_guard") -> logging.Logger:
@@ -819,11 +807,6 @@ def _find_battery_dirs(ps_root: pathlib.Path) -> list[pathlib.Path]:
     return out
 
 
-def _find_battery_dir(ps_root: pathlib.Path) -> pathlib.Path | None:
-    dirs = _find_battery_dirs(ps_root)
-    return dirs[0] if dirs else None
-
-
 def _read_typec_pd_partner(sysfs_root: pathlib.Path, usb_dirs: list[pathlib.Path]) -> str | None:
     typec_root = sysfs_root / "class" / "typec"
     found: list[str] = []
@@ -1108,9 +1091,10 @@ def assess_power(telemetry: PowerTelemetry, cfg: GuardConfig) -> PowerAssessment
     )
 
     voltage_read_error = any("voltage_now" in err for err in telemetry.errors)
-    voltage_ok = (not voltage_read_error) and (
-        telemetry.voltage_uv is None
-        or telemetry.voltage_uv >= cfg.recover_voltage_mv * 1000
+    voltage_ok = (
+        telemetry.voltage_uv >= cfg.recover_voltage_mv * 1000
+        if telemetry.voltage_uv is not None
+        else not voltage_read_error
     )
     recovery_condition = (
         is_charging_or_stable
@@ -1346,6 +1330,20 @@ def _merge_shed_units(existing: list[str], newly_stopped: list[str]) -> list[str
             seen.add(unit)
             merged.append(unit)
     return merged
+
+
+def _stale_timer_gap(cfg: GuardConfig) -> float:
+    return float(
+        max(
+            cfg.poll_interval_seconds * 4,
+            cfg.sustained_seconds * 2,
+            cfg.voltage_sustained_seconds * 2,
+            cfg.recover_seconds * 2,
+            cfg.poweroff_sustained_seconds * 2,
+            cfg.poweroff_voltage_sustained_seconds * 2,
+            300,
+        )
+    )
 
 
 def _poweroff_sample_gap(cfg: GuardConfig) -> float:
@@ -1654,19 +1652,6 @@ class BrownoutGuard:
                     ", ".join(unsaved_units),
                 )
 
-    def _stale_timer_gap(self) -> float:
-        return float(
-            max(
-                self.cfg.poll_interval_seconds * 4,
-                self.cfg.sustained_seconds * 2,
-                self.cfg.voltage_sustained_seconds * 2,
-                self.cfg.recover_seconds * 2,
-                self.cfg.poweroff_sustained_seconds * 2,
-                self.cfg.poweroff_voltage_sustained_seconds * 2,
-                300,
-            )
-        )
-
     def _clear_all_countdown_timers(self) -> None:
         """Reset all transient condition countdowns (called when battery/telemetry is unavailable).
 
@@ -1687,7 +1672,7 @@ class BrownoutGuard:
     def _normalize_timers_for_clock(self, now: float) -> None:
         """Reset transient condition timers if monotonic clock jumped or state is stale."""
         prev = self.state.updated_mono
-        if prev is not None and (now < prev or (now - prev) > self._stale_timer_gap()):
+        if prev is not None and (now < prev or (now - prev) > _stale_timer_gap(self.cfg)):
             self.state.low_soc_since_mono = None
             self.state.voltage_since_mono = None
             self.state.recover_since_mono = None
@@ -1846,32 +1831,20 @@ class BrownoutGuard:
                 _format_telemetry_summary(telemetry),
                 ", ".join(self.cfg.shed_units),
             )
-            self.state.shed_active = True
-            self.state.awaiting_manual_resume = False
-            self.state.shed_units = _merge_shed_units(self.state.shed_units, [])
-            self.state.shed_reason = reason
-            self.state.shed_at = _utc_now_iso()
-            self.state.low_soc_since_mono = None
-            self.state.voltage_since_mono = None
-            if not preserve_recover_timer:
-                self.state.recover_since_mono = None
-            self._logged_manual_resume_notice = False
-            return False
-
-        if not stopped_units:
+        elif not stopped_units:
             self.logger.error(
                 "all brownout shed stop attempts failed (%s); will retry on next poll",
                 ", ".join(failed_units),
             )
             return False
+        else:
+            if failed_units:
+                self.logger.error(
+                    "some units failed to stop during shed (%s); will retry on next poll",
+                    ", ".join(failed_units),
+                )
+            self.state.shed_units = _merge_shed_units(self.state.shed_units, stopped_units)
 
-        if failed_units:
-            self.logger.error(
-                "some units failed to stop during shed (%s); will retry on next poll",
-                ", ".join(failed_units),
-            )
-
-        self.state.shed_units = _merge_shed_units(self.state.shed_units, stopped_units)
         self.state.shed_active = True
         self.state.awaiting_manual_resume = False
         if not already_engaged or self.state.shed_reason is None:
@@ -1883,7 +1856,29 @@ class BrownoutGuard:
         if not preserve_recover_timer:
             self.state.recover_since_mono = None
         self._logged_manual_resume_notice = False
-        return True
+        return bool(stopped_units)
+
+    def _reset_shed_state_and_persist(
+        self,
+        now: float,
+        *,
+        manual: bool,
+        failure_context: str,
+        clear_units: bool = False,
+    ) -> bool:
+        if clear_units:
+            self.state.shed_units = []
+        self.state.shed_active = False
+        self.state.awaiting_manual_resume = False
+        self.state.shed_reason = None
+        self.state.low_soc_since_mono = None
+        self.state.voltage_since_mono = None
+        self.state.recover_since_mono = None
+        self.state.resumed_at = _utc_now_iso()
+        if manual:
+            self.state.manual_resume_id = secrets.token_hex(8)
+        self._logged_manual_resume_notice = False
+        return self._persist_state(now, failure_context=failure_context)
 
     def resume_shed_units(self, *, manual: bool = False) -> tuple[bool, list[str], list[str], list[str]]:
         """Resume ONLY units recorded in state.shed_units (skipping disabled/masked units).
@@ -1910,17 +1905,9 @@ class BrownoutGuard:
                     "[dry-run] " if self.dry_run else "",
                 )
                 if not self.dry_run:
-                    self.state.shed_active = False
-                    self.state.awaiting_manual_resume = False
-                    self.state.shed_reason = None
-                    self.state.low_soc_since_mono = None
-                    self.state.voltage_since_mono = None
-                    self.state.recover_since_mono = None
-                    self.state.resumed_at = _utc_now_iso()
-                    if manual:
-                        self.state.manual_resume_id = secrets.token_hex(8)
-                    self._logged_manual_resume_notice = False
-                    if not self._persist_state(now, failure_context="after clearing shed state"):
+                    if not self._reset_shed_state_and_persist(
+                        now, manual=manual, failure_context="after clearing shed state"
+                    ):
                         return False, resumed, skipped, failed
             elif manual:
                 if self.dry_run:
@@ -1929,16 +1916,9 @@ class BrownoutGuard:
                     # Persist an explicit manual resume marker even when persisted shed_units is
                     # empty so a running daemon with unsaved in-memory shed state (e.g. after ENOSPC)
                     # observes the external --resume request on its next poll.
-                    self.state.shed_active = False
-                    self.state.awaiting_manual_resume = False
-                    self.state.shed_reason = None
-                    self.state.low_soc_since_mono = None
-                    self.state.voltage_since_mono = None
-                    self.state.recover_since_mono = None
-                    self.state.resumed_at = _utc_now_iso()
-                    self.state.manual_resume_id = secrets.token_hex(8)
-                    self._logged_manual_resume_notice = False
-                    if not self._persist_state(now, failure_context="after recording manual resume request"):
+                    if not self._reset_shed_state_and_persist(
+                        now, manual=True, failure_context="after recording manual resume request"
+                    ):
                         return False, resumed, skipped, failed
                     self.logger.info("no persisted shed units; recorded manual resume request")
             elif self._state_dirty and not self.dry_run:
@@ -1995,23 +1975,15 @@ class BrownoutGuard:
             self.state.voltage_since_mono = None
             self.state.recover_since_mono = None
             self._logged_manual_resume_notice = False
-        else:
-            self.state.shed_units = []
-            self.state.shed_active = False
-            self.state.awaiting_manual_resume = False
-            self.state.shed_reason = None
-            self.state.low_soc_since_mono = None
-            self.state.voltage_since_mono = None
-            self.state.recover_since_mono = None
-            self.state.resumed_at = _utc_now_iso()
-            if manual:
-                self.state.manual_resume_id = secrets.token_hex(8)
-            self._logged_manual_resume_notice = False
-
-        if not self._persist_state(now, failure_context="after resume"):
+            if not self._persist_state(now, failure_context="after resume"):
+                return False, resumed, skipped, failed
             return False, resumed, skipped, failed
 
-        return (len(failed) == 0), resumed, skipped, failed
+        if not self._reset_shed_state_and_persist(
+            now, manual=manual, failure_context="after resume", clear_units=True
+        ):
+            return False, resumed, skipped, failed
+        return True, resumed, skipped, failed
 
     def _is_poweroff_in_cooldown(self, now: float) -> bool:
         return (
@@ -2425,17 +2397,7 @@ def build_status_report(
     assessment = assess_power(telemetry, cfg) if telemetry.battery_present else None
     state = load_state(state_file, logger=logger)
 
-    stale_gap = float(
-        max(
-            cfg.poll_interval_seconds * 4,
-            cfg.sustained_seconds * 2,
-            cfg.voltage_sustained_seconds * 2,
-            cfg.recover_seconds * 2,
-            cfg.poweroff_sustained_seconds * 2,
-            cfg.poweroff_voltage_sustained_seconds * 2,
-            300,
-        )
-    )
+    stale_gap = _stale_timer_gap(cfg)
     timers_stale = state.updated_mono is not None and (
         now < state.updated_mono or (now - state.updated_mono) > stale_gap
     )

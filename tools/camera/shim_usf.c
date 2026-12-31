@@ -12,7 +12,6 @@
  */
 
 #include <stddef.h>
-#include <stdint.h>
 
 #define ENODEV 19
 

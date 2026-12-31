@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useReducer, useRef, useState, type SetStateAction } from "react";
-import { fetchReleases, isKnownFrigateIncompatibleTag, type ReleaseSummary } from "./api/releases";
+import { fetchReleases, type ReleaseSummary } from "./api/releases";
 import { CliExportDialog } from "./components/CliExport";
 import { ConfigureStep } from "./components/ConfigureStep";
 import { ConnectStep } from "./components/ConnectStep";
@@ -9,12 +9,12 @@ import { Footer } from "./components/Footer";
 import { InstallStep, type FlashOutcomeSummary } from "./components/InstallStep";
 import { StepIndicator } from "./components/StepIndicator";
 import {
+  buildConfigOptionsForDevice,
   createDefaultConfig,
   expectedFactoryUserForRelease,
+  getFrigateBlockedTag,
   isXun,
   supportsAutoBootctrlForSelection,
-  supportsFlameFrigateForRef,
-  supportsRangoFrigateForRef,
   validateHeadlessConfig,
   type HeadlessConfig,
 } from "./config/schema";
@@ -134,13 +134,7 @@ export function App() {
     (!needsVbmetaGate || vbmetaAttested) &&
     (!includeUserdata || sharedUserdataAcked) &&
     (!needsExperimentalGate || experimentalDeviceAcked);
-  const frigateBlockedTag =
-    selectedReleaseTag &&
-    (isKnownFrigateIncompatibleTag(selectedReleaseTag) ||
-      (selectedDevice.soc.toLowerCase() === "lga" && supportsRangoFrigateForRef(selectedReleaseTag) === false) ||
-      (selectedDevice.soc.toLowerCase() === "sm8150" && supportsFlameFrigateForRef(selectedReleaseTag) === false))
-      ? selectedReleaseTag
-      : null;
+  const frigateBlockedTag = getFrigateBlockedTag(selectedReleaseTag, selectedDevice.soc);
   const deviceSupportsFrigate = supportsFrigatePreset(selectedDevice);
   const deviceSupportsInternalCameras = supportsFrigateInternalCamera(selectedDevice);
   const frigateSupported = distroSupportsWorkload(distro, "frigate") && deviceSupportsFrigate && !frigateBlockedTag;
@@ -149,18 +143,11 @@ export function App() {
 
   const validation = useMemo(
     () =>
-      validateHeadlessConfig(config, {
-        deviceCodename: selectedDevice.codename,
-        deviceSoc: selectedDevice.soc,
-        allowedCameraIds: selectedDevice.cameras.map((c) => c.id),
-        frigateSupported,
-        frigateInternalCameraSupported: deviceSupportsInternalCameras,
-        kismetSupported,
-        distro,
-        kdeDesktopSupported,
-        selectedReleaseTag,
-      }),
-    [config, selectedDevice, frigateSupported, deviceSupportsInternalCameras, kismetSupported, distro, kdeDesktopSupported, selectedReleaseTag]
+      validateHeadlessConfig(
+        config,
+        buildConfigOptionsForDevice(selectedDevice, { distro, selectedReleaseTag, frigateSupported })
+      ),
+    [config, selectedDevice, frigateSupported, distro, selectedReleaseTag]
   );
 
   const configureBlocker =
@@ -199,25 +186,34 @@ export function App() {
     };
   }, [env.opfsSupported, getWorkerClient]);
 
+  const releasesSeqRef = useRef(0);
   const loadReleases = useCallback(async () => {
+    const seq = ++releasesSeqRef.current;
     setReleasesLoading(true);
     setReleasesError(null);
     try {
       const data = await fetchReleases();
+      if (seq !== releasesSeqRef.current) return;
       setReleases(data.releases);
       const latest = data.releases.find((r) => Boolean(r.devices[selectedDeviceRef.current.codename]?.bootBundle));
       if (latest) {
         dispatchImage({ type: "set_release_tag", tag: latest.tag, onlyIfEmpty: true });
       }
     } catch (err) {
+      if (seq !== releasesSeqRef.current) return;
       setReleasesError(err instanceof Error ? err.message : String(err));
     } finally {
-      setReleasesLoading(false);
+      if (seq === releasesSeqRef.current) {
+        setReleasesLoading(false);
+      }
     }
-  }, [selectedDevice.codename]);
+  }, []);
 
   useEffect(() => {
     void loadReleases();
+    return () => {
+      releasesSeqRef.current += 1;
+    };
   }, [loadReleases]);
 
   // Reset the boot-success/experimental acknowledgement whenever OS, image source, or release changes
@@ -321,12 +317,9 @@ export function App() {
   }, []);
 
   const beginPreflightAttempt = useCallback((): number => {
-    preflightEpochRef.current += 1;
-    setPreflight(null);
-    setBootloaderRiskAcked(false);
-    dispatchImage({ type: "reset_acks" });
+    invalidatePreflight();
     return preflightEpochRef.current;
-  }, []);
+  }, [invalidatePreflight]);
 
   const commitPreflightAttempt = useCallback(
     (epoch: number, expectedCodename: string, report: PreflightReport): boolean => {

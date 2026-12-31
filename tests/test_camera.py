@@ -4,9 +4,9 @@
 from __future__ import annotations
 
 import contextlib
-import importlib.machinery
-import importlib.util
+import errno
 import io
+import json
 import os
 import pathlib
 import shutil
@@ -18,14 +18,12 @@ import zipfile
 from unittest import mock
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
-SCRIPT_PATH = REPO_ROOT / "rootfs" / "overlay" / "usr" / "local" / "bin" / "camera-ctl"
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+from tests._helpers import load_script_module, make_bionic_slot_fallback_harness  # noqa: E402
 
-_loader = importlib.machinery.SourceFileLoader("headless_camera", str(SCRIPT_PATH))
-_spec = importlib.util.spec_from_file_location("headless_camera", SCRIPT_PATH, loader=_loader)
-assert _spec and _spec.loader
-cam = importlib.util.module_from_spec(_spec)
-sys.modules[_spec.name] = cam
-_spec.loader.exec_module(cam)
+SCRIPT_PATH = REPO_ROOT / "rootfs" / "overlay" / "usr" / "local" / "bin" / "camera-ctl"
+cam = load_script_module(SCRIPT_PATH, "headless_camera")
 
 
 class TestPropertyParsing(unittest.TestCase):
@@ -309,7 +307,7 @@ class TestMountAndOwnershipSafety(unittest.TestCase):
                 gen.mkdir()
                 (gen / cam.GEN_MARKER_FILE).write_text(cam.GEN_MARKER_CONTENT, encoding="utf-8")
                 os.symlink(bad_target, rt / "runtime")
-                with self.assertRaisesRegex(RuntimeError, "refusing to replace non-runtime path"):
+                with self.assertRaisesRegex(RuntimeError, "refusing to overwrite unowned runtime entry"):
                     cam._publish_runtime_generation(rt, gen)
                 self.assertEqual(os.readlink(rt / "runtime"), bad_target)
 
@@ -346,11 +344,14 @@ class TestMountAndOwnershipSafety(unittest.TestCase):
             self.assertEqual(lock.stat().st_ino, lock_ino)
 
     def test_cleanup_stage_dir_skips_dmsetup_remove_when_mounts_active(self) -> None:
+        bio = cam._load_bionic_helper()
         with tempfile.TemporaryDirectory() as td:
             stage = pathlib.Path(td) / ".stage-abc"
             stage.mkdir()
             (stage / cam.STAGE_MARKER_FILE).write_text(cam.STAGE_MARKER_CONTENT, encoding="utf-8")
-            (stage / cam.STAGE_DM_NAME_FILE).write_text("headless-cam-sys-99\n", encoding="utf-8")
+            (stage / bio.STAGE_META_FILE).write_text(
+                json.dumps({"dm_name": "headless-cam-sys-99"}), encoding="utf-8"
+            )
             (stage / "apex").mkdir()
             (stage / "sys").mkdir()
 
@@ -363,10 +364,17 @@ class TestMountAndOwnershipSafety(unittest.TestCase):
                 return mock.Mock(returncode=0, stdout="", stderr="")
 
             with (
-                mock.patch.object(cam, "is_mountpoint_active", return_value=True),
-                mock.patch.object(cam.subprocess, "run", side_effect=fake_run),
+                mock.patch.object(bio, "is_mountpoint_active", return_value=True),
+                mock.patch.object(bio, "verify_stage_apex_mount", return_value=(True, "ok")),
+                mock.patch.object(bio, "verify_stage_sys_mount", return_value=(True, "ok")),
+                mock.patch.object(bio.subprocess, "run", side_effect=fake_run),
             ):
-                errs = cam._cleanup_stage_dir(stage, assume_mounted_apex=True, assume_mounted_sys=True)
+                errs = bio._cleanup_stage_dir(
+                    stage,
+                    assume_mounted_apex=True,
+                    assume_mounted_sys=True,
+                    profile=cam._camera_profile(bio),
+                )
 
             self.assertTrue(errs)
             self.assertTrue(stage.exists())
@@ -716,6 +724,22 @@ class TestWorkerCommandBuilder(unittest.TestCase):
                         with self.assertRaisesRegex(RuntimeError, "camera runtime is busy"):
                             cam.teardown_runtime(rt1)
 
+                    # BUG283: setup --force on active runtime dir is ALSO blocked BEFORE touching apex/runtime
+                    umount_calls: list[pathlib.Path] = []
+                    fake_apex = root / "cam.apex"
+                    with zipfile.ZipFile(fake_apex, "w", compression=zipfile.ZIP_STORED) as zf:
+                        zf.writestr("apex_payload.img", b"APEX")
+                    with (
+                        mock.patch.object(cam, "_require_root"),
+                        mock.patch.object(cam, "ensure_binderfs"),
+                        mock.patch.object(cam, "APEX_MOUNTPOINT_IN_NS", root / "ns_apex"),
+                        mock.patch.object(cam, "SYSLIB_MOUNTPOINT_IN_NS", root / "ns_syslib"),
+                        mock.patch.object(cam, "_umount_checked", side_effect=lambda p: umount_calls.append(p) or None),
+                    ):
+                        with self.assertRaisesRegex(RuntimeError, "camera runtime is busy"):
+                            cam.setup_runtime(rt1, vendor_apex=fake_apex, force=True)
+                    self.assertEqual(umount_calls, [])
+
                 # Teardown ALWAYS acquires .hw.lock even when .hw.lock has never existed yet (rt2)
                 self.assertFalse((rt2 / cam.HW_LOCK_FILE).exists())
                 with mock.patch.object(cam, "_require_root"):
@@ -959,35 +983,36 @@ class TestWorkerCommandBuilder(unittest.TestCase):
         self.assertIn("#define LUMA_LIMITED_BLACK 16.0", worker_src)
 
         gcc = shutil.which("gcc")
-        if gcc:
-            with tempfile.TemporaryDirectory() as td:
-                src_c = pathlib.Path(td) / "test_thresh.c"
-                bin_c = pathlib.Path(td) / "test_thresh"
-                src_c.write_text(
-                    "#include <stdio.h>\n"
-                    "#define LUMA_LIMITED_BLACK 16.0\n"
-                    + fn_code
-                    + "\nint main(void) {\n"
-                    "  double dt=0, nlo=0, nhi=0;\n"
-                    "  compute_luma_thresholds(20.0, &dt, &nlo, &nhi);\n"
-                    "  /* Y=16 (limited-range black) must be strictly below both dark_thresh and night_lo */\n"
-                    "  if (!(16.0 < dt && 16.0 < nlo && nlo < 20.0 && nhi == 28.0)) {\n"
-                    "    fprintf(stderr, \"target=20 failed: dt=%.3f nlo=%.3f nhi=%.3f\\n\", dt, nlo, nhi);\n"
-                    "    return 1;\n"
-                    "  }\n"
-                    "  compute_luma_thresholds(75.0, &dt, &nlo, &nhi);\n"
-                    "  if (!(dt == 57.0 && nlo == 69.0 && nhi == 83.0)) {\n"
-                    "    fprintf(stderr, \"target=75 failed: dt=%.3f nlo=%.3f nhi=%.3f\\n\", dt, nlo, nhi);\n"
-                    "    return 2;\n"
-                    "  }\n"
-                    "  return 0;\n"
-                    "}\n",
-                    encoding="utf-8",
-                )
-                rc_comp = subprocess.run([gcc, "-Wall", "-Wextra", str(src_c), "-o", str(bin_c)], capture_output=True, text=True)
-                self.assertEqual(rc_comp.returncode, 0, rc_comp.stderr)
-                rc_run = subprocess.run([str(bin_c)], capture_output=True, text=True)
-                self.assertEqual(rc_run.returncode, 0, rc_run.stderr)
+        if not gcc:
+            self.skipTest("gcc required for C luma threshold test")
+        with tempfile.TemporaryDirectory() as td:
+            src_c = pathlib.Path(td) / "test_thresh.c"
+            bin_c = pathlib.Path(td) / "test_thresh"
+            src_c.write_text(
+                "#include <stdio.h>\n"
+                "#define LUMA_LIMITED_BLACK 16.0\n"
+                + fn_code
+                + "\nint main(void) {\n"
+                "  double dt=0, nlo=0, nhi=0;\n"
+                "  compute_luma_thresholds(20.0, &dt, &nlo, &nhi);\n"
+                "  /* Y=16 (limited-range black) must be strictly below both dark_thresh and night_lo */\n"
+                "  if (!(16.0 < dt && 16.0 < nlo && nlo < 20.0 && nhi == 28.0)) {\n"
+                "    fprintf(stderr, \"target=20 failed: dt=%.3f nlo=%.3f nhi=%.3f\\n\", dt, nlo, nhi);\n"
+                "    return 1;\n"
+                "  }\n"
+                "  compute_luma_thresholds(75.0, &dt, &nlo, &nhi);\n"
+                "  if (!(dt == 57.0 && nlo == 69.0 && nhi == 83.0)) {\n"
+                "    fprintf(stderr, \"target=75 failed: dt=%.3f nlo=%.3f nhi=%.3f\\n\", dt, nlo, nhi);\n"
+                "    return 2;\n"
+                "  }\n"
+                "  return 0;\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            rc_comp = subprocess.run([gcc, "-Wall", "-Wextra", str(src_c), "-o", str(bin_c)], capture_output=True, text=True)
+            self.assertEqual(rc_comp.returncode, 0, rc_comp.stderr)
+            rc_run = subprocess.run([str(bin_c)], capture_output=True, text=True)
+            self.assertEqual(rc_run.returncode, 0, rc_run.stderr)
 
     def test_worker_per_stream_focus_parser_and_libcxx_map_abi(self) -> None:
         worker_src = (REPO_ROOT / "tools" / "camera" / "worker.c").read_text(encoding="utf-8")
@@ -1010,114 +1035,115 @@ class TestWorkerCommandBuilder(unittest.TestCase):
         parse_code = worker_src[parse_start:parse_end]
 
         gcc = shutil.which("gcc")
-        if gcc:
-            with tempfile.TemporaryDirectory() as td:
-                src_c = pathlib.Path(td) / "test_focus.c"
-                bin_c = pathlib.Path(td) / "test_focus"
-                src_c.write_text(
-                    "#include <stddef.h>\n"
-                    "#include <stdint.h>\n"
-                    "#include <stdio.h>\n"
-                    "#include <string.h>\n"
-                    "#define MAX_STREAMS 2\n"
-                    "#define FOCUS_MODE_AUTO 0\n"
-                    "#define FOCUS_MODE_MANUAL 1\n"
-                    "typedef struct { void *begin; void *end; void *cap; } cpp_vec_t;\n"
-                    "typedef struct {\n"
-                    "  uint32_t logical_id; uint8_t is_physical; uint32_t physical_id;\n"
-                    "  int mode; float distance;\n"
-                    "} focus_entry_t;\n"
-                    "static int g_focus_has_global = 0;\n"
-                    "static int g_focus_global_mode = FOCUS_MODE_AUTO;\n"
-                    "static float g_focus_global_distance = 0.0f;\n"
-                    "static focus_entry_t g_focus_entries[MAX_STREAMS];\n"
-                    "static int g_num_focus_entries = 0;\n"
-                    + roles_code
-                    + "\n"
-                    + map_code
-                    + "\n"
-                    + parse_code
-                    + "\nstatic void *libcxx_find(const libcxx_u32_ptr_map_t *m, uint32_t key) {\n"
-                    "  size_t b = ((size_t)key) & (m->bucket_count - 1);\n"
-                    "  libcxx_hash_node_base_t *pred = (libcxx_hash_node_base_t *)m->bucket_ptr[b];\n"
-                    "  if (!pred) return NULL;\n"
-                    "  for (libcxx_hash_node_t *n = pred->next; n; n = n->base.next) {\n"
-                    "    if ((n->hash & (m->bucket_count - 1)) != b) break;\n"
-                    "    if (n->key == key) return n->value;\n"
-                    "  }\n"
-                    "  return NULL;\n"
-                    "}\n"
-                    "int main(void) {\n"
-                    "  void *buckets[8];\n"
-                    "  libcxx_u32_ptr_map_t m;\n"
-                    "  libcxx_hash_node_t n0, n1, n2;\n"
-                    "  int v2 = 2, v4 = 4, v10 = 10, init_meta = 99;\n"
-                    "  /* Distinct buckets (2 and 4) */\n"
-                    "  phys_map_init(&m, buckets, 8);\n"
-                    "  phys_map_put(&m, &n0, 4, &v4);\n"
-                    "  phys_map_put(&m, &n1, 2, &v2);\n"
-                    "  if (m.size != 2 || libcxx_find(&m, 4) != &v4 || libcxx_find(&m, 2) != &v2 || libcxx_find(&m, 3) != NULL) return 1;\n"
-                    "  /* Colliding bucket (10 collides with 2 mod 8) + distinct bucket (4) */\n"
-                    "  phys_map_put(&m, &n2, 10, &v10);\n"
-                    "  if (m.size != 3 || libcxx_find(&m, 10) != &v10 || libcxx_find(&m, 2) != &v2 || libcxx_find(&m, 4) != &v4) return 2;\n"
-                    "  /* Verify singly-linked list iteration sees all 3 entries */\n"
-                    "  int cnt = 0; for (libcxx_hash_node_t *p = m.p1.next; p; p = p->base.next) cnt++;\n"
-                    "  if (cnt != 3) return 3;\n"
-                    "  /* Multi-frame request attachment: physical focus attaches BOTH settings and phys_settings on every frame */\n"
-                    "  uint32_t pids[1] = {4}; void *pmetas[1] = {&v4};\n"
-                    "  for (uint32_t fn = 1; fn <= 3; fn++) {\n"
-                    "    capture_req_t req; libcxx_hash_node_t pnodes[MAX_STREAMS];\n"
-                    "    memset(&req, 0, sizeof(req));\n"
-                    "    populate_capture_req_focus_meta(&req, fn, 1, 0, &init_meta, 1, pids, pmetas, buckets, 8, pnodes);\n"
-                    "    if (req.frame_number != fn || req.settings != &init_meta || req.phys_settings.size != 1 || libcxx_find(&req.phys_settings, 4) != &v4) return 40 + (int)fn;\n"
-                    "  }\n"
-                    "  /* Non-physical focus attaches settings only on frame 1 or meta_dirty */\n"
-                    "  capture_req_t r1, r2, r3; libcxx_hash_node_t pnodes[MAX_STREAMS];\n"
-                    "  memset(&r1, 0, sizeof(r1)); memset(&r2, 0, sizeof(r2)); memset(&r3, 0, sizeof(r3));\n"
-                    "  populate_capture_req_focus_meta(&r1, 1, 0, 0, &init_meta, 0, NULL, NULL, buckets, 8, pnodes);\n"
-                    "  populate_capture_req_focus_meta(&r2, 2, 0, 0, &init_meta, 0, NULL, NULL, buckets, 8, pnodes);\n"
-                    "  populate_capture_req_focus_meta(&r3, 3, 0, 1, &init_meta, 0, NULL, NULL, buckets, 8, pnodes);\n"
-                    "  if (r1.settings != &init_meta || r2.settings != NULL || r3.settings != &init_meta) return 45;\n"
-                    "  /* Focus distance parser tests (including exact decimal upper/lower bounds) */\n"
-                    "  if (parse_focus_distance_arg(\"0.5\") != 0 || !g_focus_has_global || g_focus_global_mode != FOCUS_MODE_MANUAL) return 4;\n"
-                    "  if (parse_focus_distance_arg(\"15.00000000\") != 0 || g_focus_global_distance != 15.0f) return 46;\n"
-                    "  if (parse_focus_distance_arg(\"14.9999999\") != 0 || g_focus_global_distance > 15.0f) return 47;\n"
-                    "  if (parse_focus_distance_arg(\"0.000001\") != 0 || g_focus_global_distance <= 0.0f) return 48;\n"
-                    "  if (parse_focus_distance_arg(\"AUTO\") != 0 || !g_focus_has_global || g_focus_global_mode != FOCUS_MODE_AUTO) return 5;\n"
-                    "  if (parse_focus_distance_arg(\"0.4=0.5,0.2=auto\") != 0 || g_focus_has_global || g_num_focus_entries != 2) return 6;\n"
-                    "  if (g_focus_entries[0].logical_id != 0 || !g_focus_entries[0].is_physical || g_focus_entries[0].physical_id != 4 || g_focus_entries[0].mode != FOCUS_MODE_MANUAL) return 7;\n"
-                    "  if (g_focus_entries[1].logical_id != 0 || !g_focus_entries[1].is_physical || g_focus_entries[1].physical_id != 2 || g_focus_entries[1].mode != FOCUS_MODE_AUTO) return 8;\n"
-                    "  if (parse_focus_distance_arg(\"0=0.5,1=auto\") != 0 || g_num_focus_entries != 2 || g_focus_entries[0].is_physical || g_focus_entries[1].logical_id != 1) return 9;\n"
-                    "  const char *bad[] = {\"\", \",\", \"0.4=\", \"=0.5\", \"0.4=0.5,\", \"0.4=0.5,0.4=0.3\", \"0.2=0.5,0.3=0.5,0.4=0.5\", \"0.4=0.0000001\", \"0.4=0.000000999\", \"15.00000001\", \"0.4=15.00000001\", \"0.4=15.0000001\", \"0.4=15.1\", \"0.4=0.5,0.2\", \"-0.1\"};\n"
-                    "  for (size_t i = 0; i < sizeof(bad)/sizeof(bad[0]); i++) {\n"
-                    "    if (parse_focus_distance_arg(bad[i]) == 0) { fprintf(stderr, \"unexpectedly accepted %s\\n\", bad[i]); return 10 + (int)i; }\n"
-                    "  }\n"
-                    "  /* Lyric multicam role resolution for mixed Auto + Manual dual-physical streams */\n"
-                    "  if (strcmp(lyric_rear_cam_name_from_focal(2.35f), \"Ultrawide\") != 0) return 30;\n"
-                    "  if (strcmp(lyric_rear_cam_name_from_focal(6.81f), \"Wide\") != 0) return 31;\n"
-                    "  if (strcmp(lyric_rear_cam_name_from_focal(19.0f), \"Tele\") != 0) return 32;\n"
-                    "  if (lyric_rear_cam_name_from_focal(0.0f) != NULL) return 33;\n"
-                    "  const multicam_roles_t *roles = NULL;\n"
-                    "  /* Unknown auto caps must fail (-1) */\n"
-                    "  if (resolve_mixed_multicam_roles(1, 1, 0, 0, 6.81f, 19.0f, &roles) != -1 || roles != NULL) return 50;\n"
-                    "  /* Confirmed fixed-focus auto lens (0.3) needs no override (0, NULL) */\n"
-                    "  if (resolve_mixed_multicam_roles(1, 1, 1, 0, 2.35f, 19.0f, &roles) != 0 || roles != NULL) return 51;\n"
-                    "  /* Adjustable Wide auto + Tele manual resolves immutable Wide/Tele pair */\n"
-                    "  if (resolve_mixed_multicam_roles(1, 1, 1, 1, 6.81f, 19.0f, &roles) != 0 || !roles || strcmp(roles->lead, \"Wide\") != 0 || strcmp(roles->follower, \"Tele\") != 0) return 52;\n"
-                    "  /* Reverse: Tele auto + Wide manual */\n"
-                    "  if (resolve_mixed_multicam_roles(1, 1, 1, 1, 19.0f, 6.81f, &roles) != 0 || !roles || strcmp(roles->lead, \"Tele\") != 0 || strcmp(roles->follower, \"Wide\") != 0) return 53;\n"
-                    "  /* Unresolvable or identical focal lengths must fail (-2) */\n"
-                    "  if (resolve_mixed_multicam_roles(1, 1, 1, 1, 0.0f, 19.0f, &roles) != -2) return 54;\n"
-                    "  if (resolve_mixed_multicam_roles(1, 1, 1, 1, 6.81f, 6.81f, &roles) != -2) return 55;\n"
-                    "  (void)g_multicam_roles;\n"
-                    "  return 0;\n"
-                    "}\n",
-                    encoding="utf-8",
-                )
-                rc_comp = subprocess.run([gcc, "-Wall", "-Wextra", str(src_c), "-o", str(bin_c)], capture_output=True, text=True)
-                self.assertEqual(rc_comp.returncode, 0, rc_comp.stderr)
-                rc_run = subprocess.run([str(bin_c)], capture_output=True, text=True)
-                self.assertEqual(rc_run.returncode, 0, rc_run.stderr)
+        if not gcc:
+            self.skipTest("gcc required for C focus/libcxx ABI test")
+        with tempfile.TemporaryDirectory() as td:
+            src_c = pathlib.Path(td) / "test_focus.c"
+            bin_c = pathlib.Path(td) / "test_focus"
+            src_c.write_text(
+                "#include <stddef.h>\n"
+                "#include <stdint.h>\n"
+                "#include <stdio.h>\n"
+                "#include <string.h>\n"
+                "#define MAX_STREAMS 2\n"
+                "#define FOCUS_MODE_AUTO 0\n"
+                "#define FOCUS_MODE_MANUAL 1\n"
+                "typedef struct { void *begin; void *end; void *cap; } cpp_vec_t;\n"
+                "typedef struct {\n"
+                "  uint32_t logical_id; uint8_t is_physical; uint32_t physical_id;\n"
+                "  int mode; float distance;\n"
+                "} focus_entry_t;\n"
+                "static int g_focus_has_global = 0;\n"
+                "static int g_focus_global_mode = FOCUS_MODE_AUTO;\n"
+                "static float g_focus_global_distance = 0.0f;\n"
+                "static focus_entry_t g_focus_entries[MAX_STREAMS];\n"
+                "static int g_num_focus_entries = 0;\n"
+                + roles_code
+                + "\n"
+                + map_code
+                + "\n"
+                + parse_code
+                + "\nstatic void *libcxx_find(const libcxx_u32_ptr_map_t *m, uint32_t key) {\n"
+                "  size_t b = ((size_t)key) & (m->bucket_count - 1);\n"
+                "  libcxx_hash_node_base_t *pred = (libcxx_hash_node_base_t *)m->bucket_ptr[b];\n"
+                "  if (!pred) return NULL;\n"
+                "  for (libcxx_hash_node_t *n = pred->next; n; n = n->base.next) {\n"
+                "    if ((n->hash & (m->bucket_count - 1)) != b) break;\n"
+                "    if (n->key == key) return n->value;\n"
+                "  }\n"
+                "  return NULL;\n"
+                "}\n"
+                "int main(void) {\n"
+                "  void *buckets[8];\n"
+                "  libcxx_u32_ptr_map_t m;\n"
+                "  libcxx_hash_node_t n0, n1, n2;\n"
+                "  int v2 = 2, v4 = 4, v10 = 10, init_meta = 99;\n"
+                "  /* Distinct buckets (2 and 4) */\n"
+                "  phys_map_init(&m, buckets, 8);\n"
+                "  phys_map_put(&m, &n0, 4, &v4);\n"
+                "  phys_map_put(&m, &n1, 2, &v2);\n"
+                "  if (m.size != 2 || libcxx_find(&m, 4) != &v4 || libcxx_find(&m, 2) != &v2 || libcxx_find(&m, 3) != NULL) return 1;\n"
+                "  /* Colliding bucket (10 collides with 2 mod 8) + distinct bucket (4) */\n"
+                "  phys_map_put(&m, &n2, 10, &v10);\n"
+                "  if (m.size != 3 || libcxx_find(&m, 10) != &v10 || libcxx_find(&m, 2) != &v2 || libcxx_find(&m, 4) != &v4) return 2;\n"
+                "  /* Verify singly-linked list iteration sees all 3 entries */\n"
+                "  int cnt = 0; for (libcxx_hash_node_t *p = m.p1.next; p; p = p->base.next) cnt++;\n"
+                "  if (cnt != 3) return 3;\n"
+                "  /* Multi-frame request attachment: physical focus attaches BOTH settings and phys_settings on every frame */\n"
+                "  uint32_t pids[1] = {4}; void *pmetas[1] = {&v4};\n"
+                "  for (uint32_t fn = 1; fn <= 3; fn++) {\n"
+                "    capture_req_t req; libcxx_hash_node_t pnodes[MAX_STREAMS];\n"
+                "    memset(&req, 0, sizeof(req));\n"
+                "    populate_capture_req_focus_meta(&req, fn, 1, 0, &init_meta, 1, pids, pmetas, buckets, 8, pnodes);\n"
+                "    if (req.frame_number != fn || req.settings != &init_meta || req.phys_settings.size != 1 || libcxx_find(&req.phys_settings, 4) != &v4) return 40 + (int)fn;\n"
+                "  }\n"
+                "  /* Non-physical focus attaches settings only on frame 1 or meta_dirty */\n"
+                "  capture_req_t r1, r2, r3; libcxx_hash_node_t pnodes[MAX_STREAMS];\n"
+                "  memset(&r1, 0, sizeof(r1)); memset(&r2, 0, sizeof(r2)); memset(&r3, 0, sizeof(r3));\n"
+                "  populate_capture_req_focus_meta(&r1, 1, 0, 0, &init_meta, 0, NULL, NULL, buckets, 8, pnodes);\n"
+                "  populate_capture_req_focus_meta(&r2, 2, 0, 0, &init_meta, 0, NULL, NULL, buckets, 8, pnodes);\n"
+                "  populate_capture_req_focus_meta(&r3, 3, 0, 1, &init_meta, 0, NULL, NULL, buckets, 8, pnodes);\n"
+                "  if (r1.settings != &init_meta || r2.settings != NULL || r3.settings != &init_meta) return 45;\n"
+                "  /* Focus distance parser tests (including exact decimal upper/lower bounds) */\n"
+                "  if (parse_focus_distance_arg(\"0.5\") != 0 || !g_focus_has_global || g_focus_global_mode != FOCUS_MODE_MANUAL) return 4;\n"
+                "  if (parse_focus_distance_arg(\"15.00000000\") != 0 || g_focus_global_distance != 15.0f) return 46;\n"
+                "  if (parse_focus_distance_arg(\"14.9999999\") != 0 || g_focus_global_distance > 15.0f) return 47;\n"
+                "  if (parse_focus_distance_arg(\"0.000001\") != 0 || g_focus_global_distance <= 0.0f) return 48;\n"
+                "  if (parse_focus_distance_arg(\"AUTO\") != 0 || !g_focus_has_global || g_focus_global_mode != FOCUS_MODE_AUTO) return 5;\n"
+                "  if (parse_focus_distance_arg(\"0.4=0.5,0.2=auto\") != 0 || g_focus_has_global || g_num_focus_entries != 2) return 6;\n"
+                "  if (g_focus_entries[0].logical_id != 0 || !g_focus_entries[0].is_physical || g_focus_entries[0].physical_id != 4 || g_focus_entries[0].mode != FOCUS_MODE_MANUAL) return 7;\n"
+                "  if (g_focus_entries[1].logical_id != 0 || !g_focus_entries[1].is_physical || g_focus_entries[1].physical_id != 2 || g_focus_entries[1].mode != FOCUS_MODE_AUTO) return 8;\n"
+                "  if (parse_focus_distance_arg(\"0=0.5,1=auto\") != 0 || g_num_focus_entries != 2 || g_focus_entries[0].is_physical || g_focus_entries[1].logical_id != 1) return 9;\n"
+                "  const char *bad[] = {\"\", \",\", \"0.4=\", \"=0.5\", \"0.4=0.5,\", \"0.4=0.5,0.4=0.3\", \"0.2=0.5,0.3=0.5,0.4=0.5\", \"0.4=0.0000001\", \"0.4=0.000000999\", \"15.00000001\", \"0.4=15.00000001\", \"0.4=15.0000001\", \"0.4=15.1\", \"0.4=0.5,0.2\", \"-0.1\"};\n"
+                "  for (size_t i = 0; i < sizeof(bad)/sizeof(bad[0]); i++) {\n"
+                "    if (parse_focus_distance_arg(bad[i]) == 0) { fprintf(stderr, \"unexpectedly accepted %s\\n\", bad[i]); return 10 + (int)i; }\n"
+                "  }\n"
+                "  /* Lyric multicam role resolution for mixed Auto + Manual dual-physical streams */\n"
+                "  if (strcmp(lyric_rear_cam_name_from_focal(2.35f), \"Ultrawide\") != 0) return 30;\n"
+                "  if (strcmp(lyric_rear_cam_name_from_focal(6.81f), \"Wide\") != 0) return 31;\n"
+                "  if (strcmp(lyric_rear_cam_name_from_focal(19.0f), \"Tele\") != 0) return 32;\n"
+                "  if (lyric_rear_cam_name_from_focal(0.0f) != NULL) return 33;\n"
+                "  const multicam_roles_t *roles = NULL;\n"
+                "  /* Unknown auto caps must fail (-1) */\n"
+                "  if (resolve_mixed_multicam_roles(1, 1, 0, 0, 6.81f, 19.0f, &roles) != -1 || roles != NULL) return 50;\n"
+                "  /* Confirmed fixed-focus auto lens (0.3) needs no override (0, NULL) */\n"
+                "  if (resolve_mixed_multicam_roles(1, 1, 1, 0, 2.35f, 19.0f, &roles) != 0 || roles != NULL) return 51;\n"
+                "  /* Adjustable Wide auto + Tele manual resolves immutable Wide/Tele pair */\n"
+                "  if (resolve_mixed_multicam_roles(1, 1, 1, 1, 6.81f, 19.0f, &roles) != 0 || !roles || strcmp(roles->lead, \"Wide\") != 0 || strcmp(roles->follower, \"Tele\") != 0) return 52;\n"
+                "  /* Reverse: Tele auto + Wide manual */\n"
+                "  if (resolve_mixed_multicam_roles(1, 1, 1, 1, 19.0f, 6.81f, &roles) != 0 || !roles || strcmp(roles->lead, \"Tele\") != 0 || strcmp(roles->follower, \"Wide\") != 0) return 53;\n"
+                "  /* Unresolvable or identical focal lengths must fail (-2) */\n"
+                "  if (resolve_mixed_multicam_roles(1, 1, 1, 1, 0.0f, 19.0f, &roles) != -2) return 54;\n"
+                "  if (resolve_mixed_multicam_roles(1, 1, 1, 1, 6.81f, 6.81f, &roles) != -2) return 55;\n"
+                "  (void)g_multicam_roles;\n"
+                "  return 0;\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            rc_comp = subprocess.run([gcc, "-Wall", "-Wextra", str(src_c), "-o", str(bin_c)], capture_output=True, text=True)
+            self.assertEqual(rc_comp.returncode, 0, rc_comp.stderr)
+            rc_run = subprocess.run([str(bin_c)], capture_output=True, text=True)
+            self.assertEqual(rc_run.returncode, 0, rc_run.stderr)
 
     @unittest.skipIf(os.name != "posix", "SIGTERM lock-release ordering test requires POSIX")
     def test_cmd_list_cameras_holds_isp_lock_until_worker_exits_on_sigterm(self) -> None:
@@ -1196,18 +1222,29 @@ class TestWorkerCommandBuilder(unittest.TestCase):
             stream_args = cam.build_parser().parse_args(
                 ["--runtime-dir", str(rt), "--lib-dir", str(lib), "stream", "--camera", "0.3"]
             )
+
+            @contextlib.contextmanager
+            def _stream_patches(*, mali_paths=(fake_mali0,), pid: int = 2345, bionic_override=None):
+                with contextlib.ExitStack() as stack:
+                    if bionic_override is not None:
+                        stack.enter_context(mock.patch.object(cam, "_load_bionic_helper", return_value=bionic_override))
+                    else:
+                        stack.enter_context(mock.patch.object(bio, "DEFAULT_PROC_SYS_ROOT", ps))
+                        if mali_paths is not None:
+                            stack.enter_context(mock.patch.object(bio, "DEFAULT_MALI_PATHS", mali_paths))
+                        stack.enter_context(mock.patch.object(bio.os, "getpid", return_value=pid))
+                    stack.enter_context(mock.patch.object(cam, "_require_root"))
+                    stack.enter_context(mock.patch.object(cam, "_acquire_camera_locks", return_value=[]))
+                    stack.enter_context(mock.patch.object(cam, "_release_lock_fds"))
+                    stack.enter_context(mock.patch.object(cam, "_verify_runtime_and_assets", return_value=(rt, lib)))
+                    stack.enter_context(mock.patch.object(cam, "build_worker_command", return_value=(["true"], {})))
+                    exec_mock = stack.enter_context(mock.patch.object(cam.os, "execvpe"))
+                    yield exec_mock
+
             buf_out = io.StringIO()
             buf_err = io.StringIO()
             with (
-                mock.patch.object(bio, "DEFAULT_PROC_SYS_ROOT", ps),
-                mock.patch.object(bio, "DEFAULT_MALI_PATHS", (fake_mali0,)),
-                mock.patch.object(bio.os, "getpid", return_value=2345),
-                mock.patch.object(cam, "_require_root"),
-                mock.patch.object(cam, "_acquire_camera_locks", return_value=[]),
-                mock.patch.object(cam, "_release_lock_fds"),
-                mock.patch.object(cam, "_verify_runtime_and_assets", return_value=(rt, lib)),
-                mock.patch.object(cam, "build_worker_command", return_value=(["true"], {})),
-                mock.patch.object(cam.os, "execvpe") as exec_mock,
+                _stream_patches() as exec_mock,
                 contextlib.redirect_stdout(buf_out),
                 contextlib.redirect_stderr(buf_err),
             ):
@@ -1259,18 +1296,7 @@ class TestWorkerCommandBuilder(unittest.TestCase):
 
             # 2b. Non-Mali host (PowerVR rango / Adreno pdx223): suppresses Mali PID warning, keeps max_map_count warning
             buf_nomali_err = io.StringIO()
-            with (
-                mock.patch.object(bio, "DEFAULT_PROC_SYS_ROOT", ps),
-                mock.patch.object(bio, "DEFAULT_MALI_PATHS", (root / "no_mali0",)),
-                mock.patch.object(bio.os, "getpid", return_value=150000),
-                mock.patch.object(cam, "_require_root"),
-                mock.patch.object(cam, "_acquire_camera_locks", return_value=[]),
-                mock.patch.object(cam, "_release_lock_fds"),
-                mock.patch.object(cam, "_verify_runtime_and_assets", return_value=(rt, lib)),
-                mock.patch.object(cam, "build_worker_command", return_value=(["true"], {})),
-                mock.patch.object(cam.os, "execvpe"),
-                contextlib.redirect_stderr(buf_nomali_err),
-            ):
+            with _stream_patches(mali_paths=(root / "no_mali0",), pid=150000), contextlib.redirect_stderr(buf_nomali_err):
                 self.assertEqual(cam.cmd_stream(stream_args), 0)
             self.assertNotIn("malitl_%d_%p", buf_nomali_err.getvalue())
             self.assertIn("vm.max_map_count=65530", buf_nomali_err.getvalue())
@@ -1279,32 +1305,14 @@ class TestWorkerCommandBuilder(unittest.TestCase):
             (ps / "kernel" / "pid_max").write_text("32768\n", encoding="utf-8")
             (ps / "vm" / "max_map_count").write_text("1048576\n", encoding="utf-8")
             buf_ok_err = io.StringIO()
-            with (
-                mock.patch.object(bio, "DEFAULT_PROC_SYS_ROOT", ps),
-                mock.patch.object(bio.os, "getpid", return_value=2345),
-                mock.patch.object(cam, "_require_root"),
-                mock.patch.object(cam, "_acquire_camera_locks", return_value=[]),
-                mock.patch.object(cam, "_release_lock_fds"),
-                mock.patch.object(cam, "_verify_runtime_and_assets", return_value=(rt, lib)),
-                mock.patch.object(cam, "build_worker_command", return_value=(["true"], {})),
-                mock.patch.object(cam.os, "execvpe"),
-                contextlib.redirect_stderr(buf_ok_err),
-            ):
+            with _stream_patches(mali_paths=None), contextlib.redirect_stderr(buf_ok_err):
                 rc_ok = cam.cmd_stream(stream_args)
             self.assertEqual(rc_ok, 0)
             self.assertEqual(buf_ok_err.getvalue(), "")
 
             # 4. Partial-upgrade compatibility: older headless_bionic lacking warn_android_compat_sysctls
             #    or a failing helper load must NOT block camera worker launch.
-            with (
-                mock.patch.object(cam, "_load_bionic_helper", return_value=object()),
-                mock.patch.object(cam, "_require_root"),
-                mock.patch.object(cam, "_acquire_camera_locks", return_value=[]),
-                mock.patch.object(cam, "_release_lock_fds"),
-                mock.patch.object(cam, "_verify_runtime_and_assets", return_value=(rt, lib)),
-                mock.patch.object(cam, "build_worker_command", return_value=(["true"], {})),
-                mock.patch.object(cam.os, "execvpe") as exec_legacy,
-            ):
+            with _stream_patches(bionic_override=object()) as exec_legacy:
                 self.assertEqual(cam.cmd_stream(stream_args), 0)
             exec_legacy.assert_called_once()
 
@@ -1357,79 +1365,75 @@ class TestWorkerCommandBuilder(unittest.TestCase):
         focal_code = worker_src[focal_start:focal_end]
 
         gcc = shutil.which("gcc")
-        if gcc:
-            with tempfile.TemporaryDirectory() as td:
-                src_c = pathlib.Path(td) / "test_rango_abi.c"
-                bin_c = pathlib.Path(td) / "test_rango_abi"
-                src_c.write_text(
-                    "#include <stddef.h>\n"
-                    "#include <stdint.h>\n"
-                    "#include <stdio.h>\n"
-                    "#include <string.h>\n"
-                    "typedef struct { void *begin; void *end; void *cap; } cpp_vec_t;\n"
-                    "typedef struct { uint8_t bytes[24]; } cpp_string_t;\n"
-                    + abi_code
-                    + "\n"
-                    + str_code
-                    + "\n"
-                    + desc_code
-                    + "\n"
-                    + roles_code
-                    + "\n"
-                    + focal_code
-                    + "\nint main(void) {\n"
-                    "  /* Verify Tensor G5 rango focal lengths map cleanly to Lyric multicam names */\n"
-                    "  if (strcmp(lyric_rear_cam_name_from_focal(1.54f), \"Ultrawide\") != 0) return 1;\n"
-                    "  if (strcmp(lyric_rear_cam_name_from_focal(4.53f), \"Wide\") != 0) return 2;\n"
-                    "  if (strcmp(lyric_rear_cam_name_from_focal(14.20f), \"Tele\") != 0) return 3;\n"
-                    "  const multicam_roles_t *roles = NULL;\n"
-                    "  if (resolve_mixed_multicam_roles(1, 1, 1, 1, 1.54f, 14.20f, &roles) != 0 ||\n"
-                    "      !roles || strcmp(roles->lead, \"Ultrawide\") != 0 || strcmp(roles->follower, \"Tele\") != 0) return 4;\n"
-                    "  /* Verify pixel_desc_from_info with long libc++ string option and 128-byte unterminated name */\n"
-                    "  aidl_buf_desc_info_t info;\n"
-                    "  memset(&info, 0, sizeof(info));\n"
-                    "  memset(info.name, 'A', sizeof(info.name));\n"
-                    "  info.width = 1280; info.height = 720; info.layer_count = 1;\n"
-                    "  info.format = 0x23; info.usage = 0x20003LL; info.reserved_size = 4096;\n"
-                    "  aidl_ext_opt_t opts[2];\n"
-                    "  memset(opts, 0, sizeof(opts));\n"
-                    "  /* Short-string (SSO) non-matching option */\n"
-                    "  opts[0].name.bytes[0] = (uint8_t)(4U << 1);\n"
-                    "  memcpy(opts[0].name.bytes + 1, \"test\", 5);\n"
-                    "  opts[0].value = 99;\n"
-                    "  /* Long-string (heap) matching pixel.gralloc.compression option */\n"
-                    "  const char *comp_key = \"pixel.gralloc.compression\";\n"
-                    "  size_t comp_len = strlen(comp_key);\n"
-                    "  size_t cap_flag = 32U | 1U;\n"
-                    "  memcpy(opts[1].name.bytes, &cap_flag, sizeof(cap_flag));\n"
-                    "  memcpy(opts[1].name.bytes + 8, &comp_len, sizeof(comp_len));\n"
-                    "  memcpy(opts[1].name.bytes + 16, &comp_key, sizeof(comp_key));\n"
-                    "  opts[1].value = 7;\n"
-                    "  info.additional_options.begin = opts;\n"
-                    "  info.additional_options.end = opts + 2;\n"
-                    "  info.additional_options.cap = opts + 2;\n"
-                    "  pixel_gralloc_desc_t desc;\n"
-                    "  pixel_desc_from_info(&info, &desc);\n"
-                    "  if (strlen(desc.name) != 127 || desc.name[127] != '\\0') return 5;\n"
-                    "  if (desc.width != 1280 || desc.height != 720 || desc.layer_count != 1) return 6;\n"
-                    "  if (desc.format != 0x23 || desc.usage != 0x20003ULL || desc.reserved_size != 4096ULL) return 7;\n"
-                    "  if (desc.compression != 7) return 8;\n"
-                    "  (void)g_multicam_roles;\n"
-                    "  return 0;\n"
-                    "}\n",
-                    encoding="utf-8",
-                )
-                rc_comp = subprocess.run([gcc, "-Wall", "-Wextra", str(src_c), "-o", str(bin_c)], capture_output=True, text=True)
-                self.assertEqual(rc_comp.returncode, 0, rc_comp.stderr)
-                rc_run = subprocess.run([str(bin_c)], capture_output=True, text=True)
-                self.assertEqual(rc_run.returncode, 0, rc_run.stderr)
+        if not gcc:
+            self.skipTest("gcc required for Tensor G5 gralloc ABI C test")
+        with tempfile.TemporaryDirectory() as td:
+            src_c = pathlib.Path(td) / "test_rango_abi.c"
+            bin_c = pathlib.Path(td) / "test_rango_abi"
+            src_c.write_text(
+                "#include <stddef.h>\n"
+                "#include <stdint.h>\n"
+                "#include <stdio.h>\n"
+                "#include <string.h>\n"
+                "typedef struct { void *begin; void *end; void *cap; } cpp_vec_t;\n"
+                "typedef struct { uint8_t bytes[24]; } cpp_string_t;\n"
+                + abi_code
+                + "\n"
+                + str_code
+                + "\n"
+                + desc_code
+                + "\n"
+                + roles_code
+                + "\n"
+                + focal_code
+                + "\nint main(void) {\n"
+                "  /* Verify Tensor G5 rango focal lengths map cleanly to Lyric multicam names */\n"
+                "  if (strcmp(lyric_rear_cam_name_from_focal(1.54f), \"Ultrawide\") != 0) return 1;\n"
+                "  if (strcmp(lyric_rear_cam_name_from_focal(4.53f), \"Wide\") != 0) return 2;\n"
+                "  if (strcmp(lyric_rear_cam_name_from_focal(14.20f), \"Tele\") != 0) return 3;\n"
+                "  const multicam_roles_t *roles = NULL;\n"
+                "  if (resolve_mixed_multicam_roles(1, 1, 1, 1, 1.54f, 14.20f, &roles) != 0 ||\n"
+                "      !roles || strcmp(roles->lead, \"Ultrawide\") != 0 || strcmp(roles->follower, \"Tele\") != 0) return 4;\n"
+                "  /* Verify pixel_desc_from_info with long libc++ string option and 128-byte unterminated name */\n"
+                "  aidl_buf_desc_info_t info;\n"
+                "  memset(&info, 0, sizeof(info));\n"
+                "  memset(info.name, 'A', sizeof(info.name));\n"
+                "  info.width = 1280; info.height = 720; info.layer_count = 1;\n"
+                "  info.format = 0x23; info.usage = 0x20003LL; info.reserved_size = 4096;\n"
+                "  aidl_ext_opt_t opts[2];\n"
+                "  memset(opts, 0, sizeof(opts));\n"
+                "  /* Short-string (SSO) non-matching option */\n"
+                "  opts[0].name.bytes[0] = (uint8_t)(4U << 1);\n"
+                "  memcpy(opts[0].name.bytes + 1, \"test\", 5);\n"
+                "  opts[0].value = 99;\n"
+                "  /* Long-string (heap) matching pixel.gralloc.compression option */\n"
+                "  const char *comp_key = \"pixel.gralloc.compression\";\n"
+                "  size_t comp_len = strlen(comp_key);\n"
+                "  size_t cap_flag = 32U | 1U;\n"
+                "  memcpy(opts[1].name.bytes, &cap_flag, sizeof(cap_flag));\n"
+                "  memcpy(opts[1].name.bytes + 8, &comp_len, sizeof(comp_len));\n"
+                "  memcpy(opts[1].name.bytes + 16, &comp_key, sizeof(comp_key));\n"
+                "  opts[1].value = 7;\n"
+                "  info.additional_options.begin = opts;\n"
+                "  info.additional_options.end = opts + 2;\n"
+                "  info.additional_options.cap = opts + 2;\n"
+                "  pixel_gralloc_desc_t desc;\n"
+                "  pixel_desc_from_info(&info, &desc);\n"
+                "  if (strlen(desc.name) != 127 || desc.name[127] != '\\0') return 5;\n"
+                "  if (desc.width != 1280 || desc.height != 720 || desc.layer_count != 1) return 6;\n"
+                "  if (desc.format != 0x23 || desc.usage != 0x20003ULL || desc.reserved_size != 4096ULL) return 7;\n"
+                "  if (desc.compression != 7) return 8;\n"
+                "  (void)g_multicam_roles;\n"
+                "  return 0;\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            rc_comp = subprocess.run([gcc, "-Wall", "-Wextra", str(src_c), "-o", str(bin_c)], capture_output=True, text=True)
+            self.assertEqual(rc_comp.returncode, 0, rc_comp.stderr)
+            rc_run = subprocess.run([str(bin_c)], capture_output=True, text=True)
+            self.assertEqual(rc_run.returncode, 0, rc_run.stderr)
 
     def test_setup_runtime_falls_back_when_active_system_slot_fails_mount(self) -> None:
-        import contextlib
-        import io
-        import zipfile
-        from unittest import mock
-
         with tempfile.TemporaryDirectory() as td:
             root = pathlib.Path(td)
             rt = root / "rt"
@@ -1438,46 +1442,12 @@ class TestWorkerCommandBuilder(unittest.TestCase):
             with zipfile.ZipFile(vendor_apex, "w", compression=zipfile.ZIP_STORED) as zf:
                 zf.writestr("apex_payload.img", b"FAKE_VENDOR_APEX")
 
-            fake_vendor = mock.Mock()
-            fake_vendor.find_unique_part_block_device.return_value = pathlib.Path("/dev/sda99")
-            fake_vendor.read_slot_suffix.return_value = "_b"
-            fake_vendor.parse_lp_slot_with_backup.side_effect = [
-                {"system_b": [(2000, 0, 4096)]},
-                {"system_a": [(1000, 0, 2048)]},
-            ]
-            fake_vendor.build_dm_table.side_effect = lambda _dev, exts: f"0 {exts[0][0]} linear 259:10 {exts[0][2]}\n"
-            fake_vendor.verify_readonly_dm.return_value = True
-
-            cmds: list[list[str]] = []
-            tables: list[str] = []
-            sys_mount_attempts = 0
-
-            def fake_run(cmd: list[str], input=None, **_kwargs: object) -> mock.Mock:
-                cmds.append(cmd)
-                if cmd[:3] == ["dmsetup", "create", "--readonly"]:
-                    tables.append(input or "")
-                return mock.Mock(returncode=0, stdout="", stderr="")
-
-            def fake_mount(src: pathlib.Path, target: pathlib.Path, *, loop: bool = False, **_kw: object) -> None:
-                nonlocal sys_mount_attempts
-                if not loop:
-                    sys_mount_attempts += 1
-                    if sys_mount_attempts == 1:
-                        raise RuntimeError("bad geometry: block count exceeds size of device")
-                    rt_apex = target / "system" / "apex" / "com.android.runtime.apex"
-                    rt_apex.parent.mkdir(parents=True, exist_ok=True)
-                    with zipfile.ZipFile(rt_apex, "w", compression=zipfile.ZIP_STORED) as zf:
-                        zf.writestr("apex_payload.img", b"FAKE_RT_APEX")
-                    for rel in cam.SYSTEM_LIB64_FILES:
-                        f = target / "system" / "lib64" / rel
-                        f.parent.mkdir(parents=True, exist_ok=True)
-                        f.write_bytes(b"ELF_SYSLIB")
-                elif target.name == "apex" and target.parent.name.startswith(".stage-"):
-                    for rel_src, _, _ in cam.BIONIC_FILES:
-                        f = target / rel_src
-                        f.parent.mkdir(parents=True, exist_ok=True)
-                        f.write_bytes(b"ELF_BIONIC")
-
+            h = make_bionic_slot_fallback_harness(
+                bionic_files=cam.BIONIC_FILES,
+                syslib_files=cam.SYSTEM_LIB64_FILES,
+                apex_only_in_stage=True,
+            )
+            bio = cam._load_bionic_helper()
             stderr = io.StringIO()
             with (
                 mock.patch.object(cam, "_require_root"),
@@ -1485,17 +1455,23 @@ class TestWorkerCommandBuilder(unittest.TestCase):
                 mock.patch.object(cam, "APEX_MOUNTPOINT_IN_NS", root / "ns_apex"),
                 mock.patch.object(cam, "SYSLIB_MOUNTPOINT_IN_NS", root / "ns_syslib"),
                 mock.patch.object(cam, "verify_trusted_path", side_effect=lambda p, **_kw: p),
+                mock.patch.object(bio, "verify_trusted_path", side_effect=lambda p, **_kw: p),
                 mock.patch.object(cam, "verify_apex_loop_mount", return_value=(True, "ok")),
                 mock.patch.object(cam, "is_mountpoint_active", return_value=False),
-                mock.patch.object(cam, "_load_vendor_lp_module", return_value=fake_vendor),
-                mock.patch.object(cam, "_mount_readonly", side_effect=fake_mount),
-                mock.patch.object(cam.subprocess, "run", side_effect=fake_run),
+                mock.patch.object(bio, "is_mountpoint_active", return_value=False),
+                mock.patch.object(bio, "get_exact_mountinfo_entries", return_value=[{"mount_id": 42}]),
+                mock.patch.object(bio, "verify_stage_sys_mount", return_value=(True, "ok")),
+                mock.patch.object(bio, "verify_stage_apex_mount", return_value=(True, "ok")),
+                mock.patch.object(bio, "_load_vendor_lp_module", return_value=h["fake_vendor"]),
+                mock.patch.object(bio, "_mount_ro", side_effect=h["fake_mount"]),
+                mock.patch.object(bio, "mount_ro", side_effect=h["fake_mount"]),
+                mock.patch.object(bio.subprocess, "run", side_effect=h["fake_run"]),
                 contextlib.redirect_stderr(stderr),
             ):
                 cam.setup_runtime(rt, vendor_apex=vendor_apex, force=True)
 
-            self.assertEqual(tables, ["0 2000 linear 259:10 4096\n", "0 1000 linear 259:10 2048\n"])
-            dm_cmds = [c for c in cmds if c[0] == "dmsetup"]
+            self.assertEqual(h["tables"], ["0 2000 linear 259:10 4096\n", "0 1000 linear 259:10 2048\n"])
+            dm_cmds = [c for c in h["cmds"] if c[0] == "dmsetup"]
             self.assertEqual(
                 [c[:2] for c in dm_cmds],
                 [["dmsetup", "create"], ["dmsetup", "remove"], ["dmsetup", "create"], ["dmsetup", "remove"]],
@@ -1509,39 +1485,105 @@ class TestWorkerCommandBuilder(unittest.TestCase):
             # Fail closed without creating a second DM if removing the first failed DM fails.
             rt2 = root / "rt2"
             rt2.mkdir(mode=0o755)
-            fake_vendor.parse_lp_slot_with_backup.side_effect = [
-                {"system_b": [(2000, 0, 4096)]},
-                {"system_a": [(1000, 0, 2048)]},
-            ]
-            fail_cmds: list[list[str]] = []
-
-            def fail_rm_run(cmd: list[str], **_kwargs: object) -> mock.Mock:
-                fail_cmds.append(cmd)
-                if cmd[:2] == ["dmsetup", "remove"]:
-                    return mock.Mock(returncode=1, stdout="", stderr="device busy")
-                return mock.Mock(returncode=0, stdout="", stderr="")
-
+            h["reset_slots"]()
             with (
                 mock.patch.object(cam, "_require_root"),
                 mock.patch.object(cam, "ensure_binderfs"),
                 mock.patch.object(cam, "APEX_MOUNTPOINT_IN_NS", root / "ns_apex2"),
                 mock.patch.object(cam, "SYSLIB_MOUNTPOINT_IN_NS", root / "ns_syslib2"),
                 mock.patch.object(cam, "verify_trusted_path", side_effect=lambda p, **_kw: p),
+                mock.patch.object(bio, "verify_trusted_path", side_effect=lambda p, **_kw: p),
                 mock.patch.object(cam, "verify_apex_loop_mount", return_value=(True, "ok")),
                 mock.patch.object(cam, "is_mountpoint_active", return_value=False),
-                mock.patch.object(cam, "_load_vendor_lp_module", return_value=fake_vendor),
+                mock.patch.object(bio, "is_mountpoint_active", return_value=False),
+                mock.patch.object(bio, "_load_vendor_lp_module", return_value=h["fake_vendor"]),
                 mock.patch.object(
-                    cam,
-                    "_mount_readonly",
+                    bio,
+                    "_mount_ro",
                     side_effect=lambda _s, _t, *, loop=False, **_kw: (
                         (_ for _ in ()).throw(RuntimeError("bad geometry")) if not loop else None
                     ),
                 ),
-                mock.patch.object(cam.subprocess, "run", side_effect=fail_rm_run),
+                mock.patch.object(bio, "mount_ro"),
+                mock.patch.object(bio.subprocess, "run", side_effect=h["fail_rm_run"]),
             ):
                 with self.assertRaisesRegex(RuntimeError, "failed to remove DM"):
                     cam.setup_runtime(rt2, vendor_apex=vendor_apex, force=True)
-            self.assertEqual(sum(1 for c in fail_cmds if c[:2] == ["dmsetup", "create"]), 1)
+            self.assertEqual(sum(1 for c in h["fail_cmds"] if c[:2] == ["dmsetup", "create"]), 1)
+
+    def test_setup_runtime_skips_fchmod_on_already_ro_mounted_apex(self) -> None:
+        bio = cam._load_bionic_helper()
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            rt = root / "rt"
+            rt.mkdir(mode=0o755)
+            os.chmod(rt, 0o755)
+            apex_dir = rt / "apex"
+            apex_dir.mkdir(mode=0o755)
+            os.chmod(apex_dir, 0o755)
+            apex_ino = apex_dir.stat().st_ino
+
+            vendor_apex = root / "com.google.pixel.camera.hal.apex"
+            with zipfile.ZipFile(vendor_apex, "w", compression=zipfile.ZIP_STORED) as zf:
+                zf.writestr("apex_payload.img", b"FAKE_VENDOR_APEX")
+
+            apex_mounted = True
+            umount_calls: list[pathlib.Path] = []
+            mount_calls: list[pathlib.Path] = []
+            fchmod_while_mounted: list[bool] = []
+            real_fchmod = os.fchmod
+
+            def fake_fchmod(fd: int, mode: int) -> None:
+                if os.fstat(fd).st_ino == apex_ino:
+                    fchmod_while_mounted.append(apex_mounted)
+                    if apex_mounted:
+                        raise OSError(errno.EROFS, "Read-only file system")
+                real_fchmod(fd, mode)
+
+            def fake_is_mounted(p: pathlib.Path, **_kw: object) -> bool:
+                return apex_mounted and os.path.abspath(str(p)) == os.path.abspath(str(apex_dir))
+
+            def fake_umount(p: pathlib.Path) -> str | None:
+                nonlocal apex_mounted
+                umount_calls.append(p)
+                if os.path.abspath(str(p)) == os.path.abspath(str(apex_dir)):
+                    apex_mounted = False
+                return None
+
+            def fake_mount_ro(_src: pathlib.Path, dst: pathlib.Path, **_kw: object) -> None:
+                nonlocal apex_mounted
+                mount_calls.append(dst)
+                if os.path.abspath(str(dst)) == os.path.abspath(str(apex_dir)):
+                    apex_mounted = True
+
+            with (
+                mock.patch.object(cam, "_require_root"),
+                mock.patch.object(cam, "ensure_binderfs"),
+                mock.patch.object(cam, "APEX_MOUNTPOINT_IN_NS", root / "ns_apex"),
+                mock.patch.object(cam, "SYSLIB_MOUNTPOINT_IN_NS", root / "ns_syslib"),
+                mock.patch.object(cam, "is_runtime_ready", return_value=False),
+                mock.patch.object(cam, "is_mountpoint_active", side_effect=fake_is_mounted),
+                mock.patch.object(cam, "verify_apex_loop_mount", return_value=(True, "ok")),
+                mock.patch.object(cam, "_umount_checked", side_effect=fake_umount),
+                mock.patch.object(cam, "verify_trusted_path", side_effect=lambda p, **_kw: p),
+                mock.patch.object(bio, "verify_trusted_path", side_effect=lambda p, **_kw: p),
+                mock.patch.object(bio, "mount_ro", side_effect=fake_mount_ro),
+                mock.patch.object(bio, "setup_runtime", return_value={"status": "ok"}),
+                mock.patch.object(bio.os, "fchmod", side_effect=fake_fchmod),
+            ):
+                # 1. force=False with already RO-mounted apex_dir must not call fchmod (EROFS) or remount
+                cam.setup_runtime(rt, vendor_apex=vendor_apex, force=False)
+                self.assertEqual(umount_calls, [])
+                self.assertEqual(mount_calls, [])
+                self.assertEqual(fchmod_while_mounted, [])
+                self.assertTrue(apex_mounted)
+
+                # 2. force=True must unmount first, then call ensure_trusted_dir/fchmod, then remount
+                cam.setup_runtime(rt, vendor_apex=vendor_apex, force=True)
+                self.assertEqual(umount_calls, [apex_dir])
+                self.assertEqual(mount_calls, [apex_dir])
+                self.assertEqual(fchmod_while_mounted, [False])
+                self.assertTrue(apex_mounted)
 
 
 if __name__ == "__main__":

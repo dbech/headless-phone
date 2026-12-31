@@ -44,8 +44,20 @@ except ImportError:  # Non-POSIX hosts (unit tests on Windows)
     fcntl = None  # type: ignore[assignment]
     termios = None  # type: ignore[assignment]
 
+for _lib_dir in (
+    pathlib.Path(__file__).resolve().parent.parent / "lib" / "headless-phone",
+    pathlib.Path(__file__).resolve().parent.parent / "lib",
+    pathlib.Path("/usr/lib/headless-phone"),
+    pathlib.Path("/usr/local/lib"),
+):
+    if (_lib_dir / "headless_sysfs.py").is_file():
+        if str(_lib_dir) not in sys.path:
+            sys.path.insert(0, str(_lib_dir))
+        break
 
-DEFAULT_UART = "/dev/ttySAC16"
+import headless_sysfs as _hsys
+
+
 BT_UART_ENV = "BT_UART"
 DEFAULT_FIRMWARE = pathlib.Path("/vendor/firmware/brcm/BCM.hcd")
 FALLBACK_FIRMWARE = pathlib.Path("/vendor/firmware/brcm/BTFW_B.hcd")
@@ -57,42 +69,12 @@ DEFAULT_CMDLINE_PATH = pathlib.Path("/proc/cmdline")
 DEFAULT_RFKILL_DIR = pathlib.Path("/sys/class/rfkill")
 DEFAULT_BT_SLEEP_DIR = pathlib.Path("/proc/bluetooth/sleep")
 
-_TTY_NAME_RE = re.compile(r"^(tty(?:SAC|HS|AMA|S))(\d+)$")
-_CMDLINE_CONSOLE_RE = re.compile(r"(?:^|\s)console=([A-Za-z0-9_-]+)")
-_BT_HINT_RE = re.compile(
-    r"(?:^|[^a-z0-9])(bluetooth|btbcm|nitrous|hci_uart|brcm|bcm43\d*|bt[-_]?uart)(?:[^a-z0-9]|$)",
-    re.IGNORECASE,
-)
-_BT_DRIVER_NAMES = frozenset({"btbcm", "nitrous", "hci_uart"})
-_GOOGLE_8250_DRIVERS = frozenset(
-    {
-        "goog-dw-apb-uart",
-        "goog_dw_apb_uart",
-        "google_8250_dw",
-        "google-8250-dw",
-        "google-8250",
-        "google_8250",
-        "dw-apb-uart",
-    }
-)
-_GOOGLE_8250_COMPAT_TOKENS = (
-    "goog,goog-dw-apb-uart",
-    "goog-dw-apb-uart",
-    "google_8250_dw",
-    "google-8250",
-    "google,8250",
-)
-_IGNORED_UART_DRIVERS = frozenset({"serial8250"})
-_SYSFS_WALK_STOP_NAMES = frozenset({"platform", "devices", "sys", "bus", "class", ""})
-
 TIOCSETD = 0x5423
 N_HCI = 15
 HCIUARTSETPROTO = 0x400455C8
 HCI_UART_H4 = 0
 AF_BLUETOOTH = getattr(socket, "AF_BLUETOOTH", 31)
 BTPROTO_HCI = getattr(socket, "BTPROTO_HCI", 1)
-HCIDEVUP = 0x400448C9
-HCIDEVDOWN = 0x400448CA
 
 HCI_DEV_NONE = 0xFFFF
 HCI_CHANNEL_CONTROL = 3
@@ -112,9 +94,7 @@ MGMT_EV_DISCOVERING = 0x0013
 MGMT_SETTING_POWERED = 1 << 0
 MGMT_SETTING_LE = 1 << 9
 
-DISCOV_TYPE_BREDR = 1 << 0
 DISCOV_TYPE_LE = (1 << 1) | (1 << 2)  # 0x06: LE Public + LE Random
-DISCOV_TYPE_INTERLEAVED = DISCOV_TYPE_BREDR | DISCOV_TYPE_LE
 
 MGMT_STATUS_SUCCESS = 0x00
 MGMT_STATUS_BUSY = 0x0A
@@ -361,6 +341,15 @@ def _read_hci_bdaddr(hci_name: str, bt_sysfs: pathlib.Path = pathlib.Path("/sys/
     return "?"
 
 
+def _merge_ble_device(devices: dict[str, dict[str, object]], rep: dict[str, object]) -> None:
+    addr = str(rep["address"])
+    prev = devices.get(addr, {})
+    merged = dict(prev)
+    merged.update({k: v for k, v in rep.items() if v is not None})
+    merged["seen_count"] = int(prev.get("seen_count", 0)) + 1
+    devices[addr] = merged
+
+
 def scan_native_hci_mgmt(
     index: int = 0,
     duration: float = 5.0,
@@ -390,12 +379,7 @@ def scan_native_hci_mgmt(
         if ev == MGMT_EV_DEVICE_FOUND:
             rep = parse_mgmt_device_found(body)
             if rep is not None:
-                addr = str(rep["address"])
-                prev = devices.get(addr, {})
-                merged = dict(prev)
-                merged.update({k: v for k, v in rep.items() if v is not None})
-                merged["seen_count"] = int(prev.get("seen_count", 0)) + 1
-                devices[addr] = merged
+                _merge_ble_device(devices, rep)
         elif ev == MGMT_EV_DISCOVERING and len(body) >= 2 and body[1] == 0:
             return True
         return False
@@ -495,44 +479,29 @@ def scan_native_hci_mgmt(
                     except (OSError, TimeoutError):
                         pass
         finally:
-            if discovery_started_by_us or powered_by_us or le_enabled_by_us:
+            teardown_cmds = (
+                (discovery_started_by_us, MGMT_OP_STOP_DISCOVERY, struct.pack("<B", discov_type), "STOP_DISCOVERY"),
+                (powered_by_us, MGMT_OP_SET_POWERED, b"\x00", "SET_POWERED(0)"),
+                (le_enabled_by_us, MGMT_OP_SET_LE, b"\x00", "SET_LE(0)"),
+            )
+            if any(active for active, _, _, _ in teardown_cmds):
                 try:
                     if hasattr(sock, "settimeout"):
                         sock.settimeout(0.5)
                 except Exception:
                     pass
-            if discovery_started_by_us:
+            for active, op, payload, label in teardown_cmds:
+                if not active:
+                    continue
                 try:
-                    st_stop, _ = _bt_mgmt_cmd(
-                        sock, MGMT_OP_STOP_DISCOVERY, index, struct.pack("<B", discov_type), timeout=0.5
-                    )
-                    if st_stop != MGMT_STATUS_SUCCESS:
+                    st_td, _ = _bt_mgmt_cmd(sock, op, index, payload, timeout=0.5)
+                    if st_td != MGMT_STATUS_SUCCESS:
                         print(
-                            f"[bt-ctl] warning: BT MGMT STOP_DISCOVERY on hci{index} returned status=0x{st_stop:02x}",
+                            f"[bt-ctl] warning: BT MGMT {label} on hci{index} returned status=0x{st_td:02x}",
                             file=sys.stderr,
                         )
-                except Exception as exc_stop:
-                    print(f"[bt-ctl] warning: BT MGMT STOP_DISCOVERY failed on hci{index}: {exc_stop}", file=sys.stderr)
-            if powered_by_us:
-                try:
-                    st_pw_off, _ = _bt_mgmt_cmd(sock, MGMT_OP_SET_POWERED, index, b"\x00", timeout=0.5)
-                    if st_pw_off != MGMT_STATUS_SUCCESS:
-                        print(
-                            f"[bt-ctl] warning: BT MGMT SET_POWERED(0) on hci{index} returned status=0x{st_pw_off:02x}",
-                            file=sys.stderr,
-                        )
-                except Exception as exc_pw:
-                    print(f"[bt-ctl] warning: BT MGMT SET_POWERED(0) failed on hci{index}: {exc_pw}", file=sys.stderr)
-            if le_enabled_by_us:
-                try:
-                    st_le_off, _ = _bt_mgmt_cmd(sock, MGMT_OP_SET_LE, index, b"\x00", timeout=0.5)
-                    if st_le_off != MGMT_STATUS_SUCCESS:
-                        print(
-                            f"[bt-ctl] warning: BT MGMT SET_LE(0) on hci{index} returned status=0x{st_le_off:02x}",
-                            file=sys.stderr,
-                        )
-                except Exception as exc_le:
-                    print(f"[bt-ctl] warning: BT MGMT SET_LE(0) failed on hci{index}: {exc_le}", file=sys.stderr)
+                except Exception as exc_td:
+                    print(f"[bt-ctl] warning: BT MGMT {label} failed on hci{index}: {exc_td}", file=sys.stderr)
             if owned and sock is not None:
                 sock.close()
     finally:
@@ -552,170 +521,17 @@ def scan_native_hci_mgmt(
 
 
 def _read_text_quiet(path: pathlib.Path) -> str | None:
-    try:
-        raw = path.read_bytes()
-    except OSError:
-        return None
-    return raw.replace(b"\x00", b" ").decode("utf-8", errors="replace").strip()
+    return _hsys.read_sysfs_text(path, replace_nul=True)
 
 
 def _read_driver_name(dev_dir: pathlib.Path) -> str:
-    drv = dev_dir / "driver"
-    try:
-        if drv.is_symlink() or drv.exists():
-            return drv.resolve().name
-    except OSError:
-        pass
-    uevent = _read_text_quiet(dev_dir / "uevent")
-    if uevent:
-        for line in uevent.splitlines():
-            if line.startswith("DRIVER="):
-                return line.split("=", 1)[1].strip()
-    return ""
+    return _hsys.read_driver_name(dev_dir) or ""
 
 
-def _iter_tty_device_ancestors(tty_entry: pathlib.Path, max_parents: int = 3) -> list[pathlib.Path]:
-    """Return `tty_entry/device` (resolved) and up to `max_parents` sysfs parent dirs.
-
-    Linux 6.18 `serial-base` nests serial ports under `<ctrl>/<ctrl>:0/<ctrl>:0.0`,
-    so the UART platform driver (e.g. `goog-dw-apb-uart` or `serial8250`) and its
-    `of_node/compatible` live on a parent/grandparent directory.
-    """
-    dev = tty_entry / "device"
-    if not dev.exists():
-        return []
-    try:
-        tty_resolved = tty_entry.resolve()
-        cur = dev.resolve()
-    except OSError:
-        return [dev]
-
-    nodes: list[pathlib.Path] = []
-    for step in range(max_parents + 1):
-        nodes.append(cur)
-        drv = _read_driver_name(cur).lower()
-        if drv in _IGNORED_UART_DRIVERS or drv in _GOOGLE_8250_DRIVERS or drv in _BT_DRIVER_NAMES:
-            break
-        if step >= max_parents:
-            break
-        parent = cur.parent
-        if parent == cur or parent == tty_resolved or parent.name in _SYSFS_WALK_STOP_NAMES:
-            break
-        cur = parent
-    return nodes
-
-
-def _is_plain_serial8250(nodes: Sequence[pathlib.Path]) -> bool:
-    return any(_read_driver_name(node).lower() in _IGNORED_UART_DRIVERS for node in nodes)
-
-
-def _active_console_ttys(
-    tty_sysfs: pathlib.Path = DEFAULT_TTY_SYSFS,
-    cmdline_path: pathlib.Path = DEFAULT_CMDLINE_PATH,
-) -> set[str]:
-    consoles: set[str] = set()
-    active = _read_text_quiet(tty_sysfs / "console" / "active")
-    if active:
-        consoles.update(tok.strip() for tok in active.split() if tok.strip())
-    cmdline = _read_text_quiet(cmdline_path)
-    if cmdline:
-        for m in _CMDLINE_CONSOLE_RE.finditer(cmdline):
-            consoles.add(m.group(1))
-    return consoles
-
-
-def _text_matches_bt_hint(text: str | None) -> bool:
-    return bool(text and _BT_HINT_RE.search(text))
-
-
-def _tty_has_bt_binding(tty_entry: pathlib.Path) -> bool:
-    nodes = _iter_tty_device_ancestors(tty_entry, max_parents=3)
-    if not nodes or _is_plain_serial8250(nodes):
-        return False
-
-    skip_children = {"tty", "power", "subsystem", "driver", "of_node", "wakeup"}
-    for dev in nodes:
-        if _read_driver_name(dev).lower() in _BT_DRIVER_NAMES:
-            return True
-
-        uevent = _read_text_quiet(dev / "uevent")
-        if uevent:
-            for line in uevent.splitlines():
-                if line.startswith(("OF_NAME=", "OF_COMPATIBLE", "OF_FULLNAME=", "DRIVER=")):
-                    if _text_matches_bt_hint(line.split("=", 1)[1]):
-                        return True
-
-        of_node = dev / "of_node"
-        if of_node.is_dir():
-            for attr in ("name", "label", "compatible"):
-                if _text_matches_bt_hint(_read_text_quiet(of_node / attr)):
-                    return True
-            try:
-                for sub in of_node.iterdir():
-                    if not sub.is_dir():
-                        continue
-                    if _text_matches_bt_hint(sub.name) or _text_matches_bt_hint(_read_text_quiet(sub / "compatible")):
-                        return True
-            except OSError:
-                pass
-
-        has_sysfs_identity = (
-            (dev / "driver").is_symlink()
-            or (dev / "driver").exists()
-            or (dev / "uevent").is_file()
-            or of_node.is_dir()
-            or (dev / "subsystem").exists()
-        )
-        if not has_sysfs_identity:
-            continue
-
-        try:
-            for child in dev.iterdir():
-                cname = child.name
-                if cname in skip_children or not child.is_dir():
-                    continue
-                if cname.startswith(("consumer:", "supplier:")):
-                    for link_name in ("consumer", "supplier"):
-                        peer = child / link_name
-                        try:
-                            if peer.exists() and (
-                                _read_driver_name(peer).lower() in _BT_DRIVER_NAMES
-                                or _text_matches_bt_hint(peer.resolve().name)
-                            ):
-                                return True
-                        except OSError:
-                            continue
-                    continue
-                if _read_driver_name(child).lower() in _BT_DRIVER_NAMES:
-                    return True
-                if _text_matches_bt_hint(cname):
-                    return True
-                if _text_matches_bt_hint(_read_text_quiet(child / "uevent")):
-                    return True
-                if _text_matches_bt_hint(_read_text_quiet(child / "of_node" / "compatible")):
-                    return True
-        except OSError:
-            pass
-
-    return False
-
-
-def _tty_is_google_8250_dw(tty_entry: pathlib.Path) -> bool:
-    port_type = _read_text_quiet(tty_entry / "type")
-    if port_type == "0":
-        return False
-    nodes = _iter_tty_device_ancestors(tty_entry, max_parents=3)
-    if not nodes or _is_plain_serial8250(nodes):
-        return False
-    for dev in nodes:
-        if _read_driver_name(dev).lower() in _GOOGLE_8250_DRIVERS:
-            return True
-        compat = _read_text_quiet(dev / "of_node" / "compatible") or ""
-        uevent = _read_text_quiet(dev / "uevent") or ""
-        combined = f"{compat} {uevent}".lower()
-        if any(tok in combined for tok in _GOOGLE_8250_COMPAT_TOKENS):
-            return True
-    return False
+_iter_tty_device_ancestors = _hsys.iter_tty_device_ancestors
+_active_console_ttys = _hsys.active_console_ttys
+_tty_has_bt_binding = _hsys.tty_has_bt_binding
+_tty_is_google_8250_dw = _hsys.tty_is_google_8250_dw
 
 
 def discover_bt_uart(
@@ -724,53 +540,8 @@ def discover_bt_uart(
     dev_dir: pathlib.Path = DEFAULT_DEV_DIR,
     cmdline_path: pathlib.Path = DEFAULT_CMDLINE_PATH,
 ) -> str | None:
-    """Discover the Broadcom Bluetooth UART device path across Pixel 6-10.
-
-    Priority:
-      1. `/dev/ttySAC16` (GS101 / Pixel 6 / 6 Pro backward compatibility)
-      2. Serial UART explicitly bound to `btbcm`/`nitrous`/`hci_uart` or a
-         Bluetooth devicetree child/label
-      3. Active non-console `goog-dw-apb-uart` / `google_8250_dw` UART (`ttyS*` on Tensor G5 / Pixel 10)
-    """
-    gs101_uart = dev_dir / "ttySAC16"
-    try:
-        if gs101_uart.exists():
-            return str(gs101_uart)
-    except OSError:
-        pass
-
-    if not tty_sysfs.is_dir():
-        return None
-
-    candidates: list[tuple[str, int, pathlib.Path]] = []
-    try:
-        for entry in tty_sysfs.iterdir():
-            m = _TTY_NAME_RE.match(entry.name)
-            if not m:
-                continue
-            dev_node = dev_dir / entry.name
-            try:
-                if not dev_node.exists():
-                    continue
-            except OSError:
-                continue
-            candidates.append((m.group(1), int(m.group(2)), entry))
-    except OSError:
-        return None
-
-    candidates.sort(key=lambda item: (item[0], item[1]))
-    consoles = _active_console_ttys(tty_sysfs=tty_sysfs, cmdline_path=cmdline_path)
-
-    tier1: list[pathlib.Path] = []
-    tier2: list[pathlib.Path] = []
-    for _prefix, _num, entry in candidates:
-        if _tty_has_bt_binding(entry):
-            tier1.append(entry)
-        elif entry.name not in consoles and _tty_is_google_8250_dw(entry):
-            tier2.append(entry)
-
-    chosen = tier1[0] if tier1 else (tier2[0] if tier2 else None)
-    return str(dev_dir / chosen.name) if chosen is not None else None
+    """Discover the Broadcom Bluetooth UART device path across Pixel 6-10."""
+    return _hsys.discover_bt_uart(tty_sysfs=tty_sysfs, dev_dir=dev_dir, cmdline_path=cmdline_path)
 
 
 def resolve_bt_uart(
@@ -882,8 +653,29 @@ def _write_all(fd: int, data: bytes, timeout: float = 2.0) -> None:
         sent += os.write(fd, mv[sent:])
 
 
-def _read_hci_event(fd: int, timeout: float = 1.5) -> bytes:
-    buf = bytearray()
+def _pop_hci_event(buf: bytearray) -> bytes | None:
+    if not buf:
+        return None
+    if buf[0] != 0x04:
+        idx = buf.find(0x04)
+        if idx < 0:
+            return None
+        del buf[:idx]
+    if len(buf) < 3:
+        return None
+    plen = 3 + buf[2]
+    if len(buf) < plen:
+        return None
+    ev = bytes(buf[:plen])
+    del buf[:plen]
+    return ev
+
+
+def _read_hci_event(fd: int, timeout: float = 1.5, *, rx_buf: bytearray | None = None) -> bytes:
+    buf = rx_buf if rx_buf is not None else bytearray()
+    ev = _pop_hci_event(buf)
+    if ev is not None:
+        return ev
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         rem = max(0.01, deadline - time.monotonic())
@@ -894,21 +686,49 @@ def _read_hci_event(fd: int, timeout: float = 1.5) -> bytes:
         if not chunk:
             break
         buf.extend(chunk)
-        if len(buf) >= 3 and buf[0] == 0x04 and len(buf) >= 3 + buf[2]:
-            return bytes(buf[: 3 + buf[2]])
+        ev = _pop_hci_event(buf)
+        if ev is not None:
+            return ev
     return bytes(buf)
 
 
-def _hci_cmd(fd: int, opcode: int, params: bytes = b"", timeout: float = 1.5) -> bytes:
+def _hci_cmd(
+    fd: int,
+    opcode: int,
+    params: bytes = b"",
+    timeout: float = 1.5,
+    *,
+    rx_buf: bytearray | None = None,
+) -> bytes:
     _write_all(fd, struct.pack("<BHB", 0x01, opcode, len(params)) + params, timeout=timeout)
-    evt = _read_hci_event(fd, timeout=timeout)
-    if len(evt) < 7 or evt[0] != 0x04 or evt[1] != 0x0E:
+    buf = rx_buf if rx_buf is not None else bytearray()
+    deadline = time.monotonic() + timeout
+    last_evt = b""
+    while True:
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            break
+        evt = _read_hci_event(fd, timeout=rem, rx_buf=buf)
+        if not evt:
+            break
+        last_evt = evt
+        if evt[0] == 0x04 and len(evt) >= 3 and len(evt) == 3 + evt[2]:
+            if evt[1] == 0x0E and len(evt) >= 7:
+                op_rx = struct.unpack_from("<H", evt, 4)[0]
+                status = evt[6]
+                if op_rx != opcode or status != 0:
+                    raise RuntimeError(f"HCI cmd 0x{opcode:04x} failed (rx_op=0x{op_rx:04x}, status=0x{status:02x})")
+                return evt[7:]
+            if evt[1] == 0x0F and len(evt) >= 7:
+                op_rx = struct.unpack_from("<H", evt, 5)[0]
+                status = evt[3]
+                if op_rx == opcode and status != 0:
+                    raise RuntimeError(f"HCI cmd 0x{opcode:04x} failed (rx_op=0x{op_rx:04x}, status=0x{status:02x})")
+            if evt[1] != 0x0E:
+                # Drain asynchronous HCI events (e.g., LE Advertising Reports 0x04 0x3E)
+                continue
         raise RuntimeError(f"unexpected HCI event for 0x{opcode:04x}: {evt.hex()}")
-    op_rx = struct.unpack_from("<H", evt, 4)[0]
-    status = evt[6]
-    if op_rx != opcode or status != 0:
-        raise RuntimeError(f"HCI cmd 0x{opcode:04x} failed (rx_op=0x{op_rx:04x}, status=0x{status:02x})")
-    return evt[7:]
+    raise RuntimeError(f"unexpected HCI event for 0x{opcode:04x}: {last_evt.hex()}")
 
 
 def boot_bcm4389(
@@ -1087,56 +907,43 @@ def cmd_attach(args: argparse.Namespace) -> int:
 def cmd_scan(args: argparse.Namespace) -> int:
     if os.path.isdir("/sys/class/bluetooth/hci0"):
         info, ordered = scan_native_hci_mgmt(index=0, duration=args.duration)
-        if args.json:
-            print(json.dumps({"controller": info, "devices": ordered}, indent=2))
-        else:
-            print(f"[bt-ctl] {info['fw_name']} ({info['bd_addr']}) — {len(ordered)} BLE device(s) in {args.duration}s:")
-            for d in ordered:
-                nm = d.get("name") or d.get("company_id") or ""
-                print(f"  {d['address']}  {int(d['rssi_dbm']):>4d} dBm  ({d['addr_type']:<6})  {nm}")
-        return 0
-
-    bd = parse_bd_addr(args.bdaddr) if args.bdaddr else None
-    fd, info = boot_broadcom_bt(args.uart, args.firmware, baud=args.baud, bd_addr=bd)
-    devices: dict[str, dict[str, object]] = {}
-    try:
-        # LE Set Scan Parameters (passive, 60ms interval, 30ms window)
-        _hci_cmd(fd, 0x200B, struct.pack("<BHHBB", 0, 0x0060, 0x0030, 0, 0))
-        _hci_cmd(fd, 0x200C, struct.pack("<BB", 1, 0))
-        buf = bytearray()
-        end_t = time.monotonic() + max(0.5, args.duration)
-        while time.monotonic() < end_t:
-            r, _, _ = select.select([fd], [], [], 0.25)
-            if not r:
-                continue
-            chunk = os.read(fd, 1024)
-            if not chunk:
-                continue
-            buf.extend(chunk)
-            while len(buf) >= 3:
-                if buf[0] != 0x04:
-                    del buf[0]
-                    continue
-                if len(buf) < 3 + buf[2]:
-                    break
-                ev = bytes(buf[: 3 + buf[2]])
-                del buf[: 3 + buf[2]]
-                for rep in parse_le_adv_report(ev):
-                    addr = str(rep["address"])
-                    prev = devices.get(addr, {})
-                    merged = dict(prev)
-                    merged.update({k: v for k, v in rep.items() if v is not None})
-                    merged["seen_count"] = int(prev.get("seen_count", 0)) + 1
-                    devices[addr] = merged
-        _hci_cmd(fd, 0x200C, struct.pack("<BB", 0, 0))
-    finally:
-        os.close(fd)
+    else:
+        bd = parse_bd_addr(args.bdaddr) if args.bdaddr else None
+        fd, info = boot_broadcom_bt(args.uart, args.firmware, baud=args.baud, bd_addr=bd)
+        devices: dict[str, dict[str, object]] = {}
         try:
-            set_bt_power(False)
-        except Exception:
-            pass
+            # LE Set Scan Parameters (passive, 60ms interval, 30ms window)
+            _hci_cmd(fd, 0x200B, struct.pack("<BHHBB", 0, 0x0060, 0x0030, 0, 0))
+            _hci_cmd(fd, 0x200C, struct.pack("<BB", 1, 0))
+            buf = bytearray()
+            end_t = time.monotonic() + max(0.5, args.duration)
+            while time.monotonic() < end_t:
+                r, _, _ = select.select([fd], [], [], 0.25)
+                if not r:
+                    continue
+                chunk = os.read(fd, 1024)
+                if not chunk:
+                    continue
+                buf.extend(chunk)
+                while len(buf) >= 3:
+                    if buf[0] != 0x04:
+                        del buf[0]
+                        continue
+                    if len(buf) < 3 + buf[2]:
+                        break
+                    ev = bytes(buf[: 3 + buf[2]])
+                    del buf[: 3 + buf[2]]
+                    for rep in parse_le_adv_report(ev):
+                        _merge_ble_device(devices, rep)
+            _hci_cmd(fd, 0x200C, struct.pack("<BB", 0, 0), rx_buf=buf)
+        finally:
+            os.close(fd)
+            try:
+                set_bt_power(False)
+            except Exception:
+                pass
+        ordered = sorted(devices.values(), key=lambda d: int(d.get("rssi_dbm", -127)), reverse=True)
 
-    ordered = sorted(devices.values(), key=lambda d: int(d.get("rssi_dbm", -127)), reverse=True)
     if args.json:
         print(json.dumps({"controller": info, "devices": ordered}, indent=2))
     else:

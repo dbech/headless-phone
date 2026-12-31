@@ -6,16 +6,15 @@ import {
   buildKismetPostBootCommand,
   getNodeYamlUnsupportedSettings,
 } from "../config/cli-export";
-import { validateHeadlessConfig, type HeadlessConfig } from "../config/schema";
+import { buildConfigOptionsForDevice, validateHeadlessConfig, type HeadlessConfig } from "../config/schema";
 import { buildNoCloudSeed } from "../config/seed";
-import type { SlotName } from "../fastboot/guardrails";
+import { getRequiredBootPartitionSpecs, type SlotName } from "../fastboot/guardrails";
 import {
   DEFAULT_DISTRO,
   DISTRO_LABELS,
   distroSupportsWorkload,
   getDistroMetadata,
   getEffectiveVerificationStatus,
-  supportsFrigateInternalCamera,
   supportsFrigatePreset,
   type DeviceProfile,
 } from "../types/devices";
@@ -77,32 +76,14 @@ export function CliExportDialog({
   const customize = config.customize && !bootOnly;
   const effectiveFrigateSupported = distroSupportsWorkload(distro, "frigate") && frigateSupported && supportsFrigatePreset(device);
   const effectiveKismetSupported = distroSupportsWorkload(distro, "kismet") && device.supportsKismet;
-  const frigateInternalCameraSupported = supportsFrigateInternalCamera(device);
   const seedOptions = useMemo(
-    () => ({
-      deviceCodename: device.codename,
-      deviceSoc: device.soc,
-      allowedCameraIds: device.cameras.map((c) => c.id),
-      frigateSupported: effectiveFrigateSupported,
-      frigateInternalCameraSupported,
-      kismetSupported: effectiveKismetSupported,
-      distro,
-      kdeDesktopSupported: device.supportsKdeDesktop,
-      supportsChargeLimit: device.supportsChargeLimit,
-      selectedReleaseTag,
-    }),
-    [
-      device.codename,
-      device.soc,
-      device.cameras,
-      device.supportsChargeLimit,
-      effectiveKismetSupported,
-      device.supportsKdeDesktop,
-      distro,
-      effectiveFrigateSupported,
-      frigateInternalCameraSupported,
-      selectedReleaseTag,
-    ]
+    () =>
+      buildConfigOptionsForDevice(device, {
+        distro,
+        selectedReleaseTag,
+        frigateSupported: effectiveFrigateSupported,
+      }),
+    [device, distro, selectedReleaseTag, effectiveFrigateSupported]
   );
 
   const validation = useMemo(() => validateHeadlessConfig(config, seedOptions), [config, seedOptions]);
@@ -147,22 +128,12 @@ export function CliExportDialog({
   const localCliInfo = useMemo(() => {
     if (imageSelection.mode !== "local") return undefined;
     const loc = imageSelection.local;
-    const looseBootFiles: Array<{ partition: string; fileName: string }> = [];
-    if (!loc.bootBundleFile) {
-      if (loc.bootImgFile) looseBootFiles.push({ partition: "boot", fileName: loc.bootImgFile.name });
-      if (device.hasInitBoot && loc.initBootImgFile) {
-        looseBootFiles.push({ partition: "init_boot", fileName: loc.initBootImgFile.name });
-      }
-      if (device.hasVendorBoot && loc.vendorBootImgFile) {
-        looseBootFiles.push({ partition: "vendor_boot", fileName: loc.vendorBootImgFile.name });
-      }
-      if (device.hasVendorKernelBoot && loc.vendorKernelBootImgFile) {
-        looseBootFiles.push({ partition: "vendor_kernel_boot", fileName: loc.vendorKernelBootImgFile.name });
-      }
-      if (device.hasDtbo && loc.dtboImgFile) {
-        looseBootFiles.push({ partition: "dtbo", fileName: loc.dtboImgFile.name });
-      }
-    }
+    const looseBootFiles = loc.bootBundleFile
+      ? []
+      : getRequiredBootPartitionSpecs(device).flatMap((spec) => {
+          const f = loc[spec.localFileKey];
+          return f ? [{ partition: spec.kind, fileName: f.name }] : [];
+        });
     return {
       bootBundleName: loc.bootBundleFile?.name ?? null,
       looseBootFiles,
@@ -170,7 +141,7 @@ export function CliExportDialog({
       userdataFormat: loc.userdataFile ? detectLocalUserdataFormat(loc.userdataFile) : null,
       vbmetaFileName: imageSelection.vbmeta.mode === "custom" ? (imageSelection.vbmeta.file?.name ?? null) : null,
     };
-  }, [imageSelection, device.hasInitBoot, device.hasVendorBoot, device.hasVendorKernelBoot, device.hasDtbo]);
+  }, [imageSelection, device]);
 
   const customVbmetaFileName =
     imageSelection.vbmeta.mode === "custom" ? (imageSelection.vbmeta.file?.name ?? null) : null;
@@ -213,7 +184,6 @@ export function CliExportDialog({
           customVbmetaFileName,
           includeUserdata: !bootOnly,
           keepStockPartitions,
-          avbHashFooter: device.avbHashFooter,
           experimentalDistro: experimentalDistroSelection,
           sourceMode: imageSelection.mode,
           local: localCliInfo,

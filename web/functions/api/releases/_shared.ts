@@ -3,13 +3,12 @@
  * for Cloudflare Pages Functions under /api/releases/*.
  */
 
+export { ARCHIVE_REF_RE, COMMIT_SHA_RE, TAG_RE } from "./_types";
+
 export const GITHUB_OWNER = "dbech";
 export const GITHUB_REPO = "headless-phone";
 export const USER_AGENT = "headless-phone-web-installer/0.1";
 
-export const TAG_RE = /^v[0-9A-Za-z._-]{1,63}$/;
-export const COMMIT_SHA_RE = /^[0-9a-f]{40}$/;
-export const ARCHIVE_REF_RE = /^(?:v[0-9A-Za-z._-]{1,63}|[0-9a-f]{40})$/;
 export const ASSET_RE =
   /^(?:headless-phone-boot-[a-z0-9_-]+\.tar\.zst|userdata-[a-z0-9_-]+\.simg\.zst|SHA256SUMS\.txt|SOURCES-AND-LICENSES-[a-z0-9_-]+\.txt)$/;
 export const CACHE_BUST_RE = /^[0-9]{1,20}-[0-9]{1,15}$/;

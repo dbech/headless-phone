@@ -16,54 +16,13 @@
  * License: AGPL-3.0-only
  */
 
-#include <stddef.h>
-#include <stdint.h>
-
-/* ---- External Bionic libc / libdl / AStatus declarations ---- */
-
-extern void *malloc(size_t size);
-extern void free(void *ptr);
-extern void *memset(void *dst, int c, size_t n);
-extern void *memcpy(void *dst, const void *src, size_t n);
-extern char *getenv(const char *name);
-extern int fprintf(void *stream, const char *fmt, ...);
-extern int fflush(void *stream);
-extern void *stderr;
-
-extern int close(int fd);
-extern int fcntl(int fd, int cmd, ...);
-extern long write(int fd, const void *buf, size_t count);
-extern int eventfd(unsigned int initval, int flags);
-extern int poll(void *fds, unsigned long nfds, int timeout);
-extern int getpid(void);
-extern int usleep(unsigned int usec);
-
-extern void *dlopen(const char *filename, int flags);
-extern void *dlsym(void *handle, const char *symbol);
-extern const char *dlerror(void);
-
-/* Oversized opaque storage for Bionic ARM64 pthread primitives (40B / 48B). */
-typedef struct { uint64_t opaque[8]; } bionic_mutex_t;
-typedef struct { uint64_t opaque[8]; } bionic_cond_t;
-
-extern int pthread_mutex_init(bionic_mutex_t *m, const void *attr);
-extern int pthread_mutex_destroy(bionic_mutex_t *m);
-extern int pthread_mutex_lock(bionic_mutex_t *m);
-extern int pthread_mutex_unlock(bionic_mutex_t *m);
-extern int pthread_cond_init(bionic_cond_t *c, const void *attr);
-extern int pthread_cond_destroy(bionic_cond_t *c);
-extern int pthread_cond_broadcast(bionic_cond_t *c);
+#include "../_bionic_common.h"
 
 typedef struct AStatus AStatus;
 extern AStatus *AStatus_newOk(void);
 extern AStatus *AStatus_fromServiceSpecificErrorWithMessage(int32_t error, const char *message);
 extern void AStatus_delete(AStatus *status);
 
-#define RTLD_NOW 2
-#define RTLD_LOCAL 0
-#define EFD_CLOEXEC 02000000
-#define F_DUPFD_CLOEXEC 1030
-#define POLLIN 0x0001
 #define TACHYON_MAX_MSG_BYTES 65536
 #define TACHYON_MAX_FDS_PER_CALL 1024
 
@@ -178,11 +137,9 @@ typedef uint16_t (*FnCoreSendClientAssignedFds)(int64_t session_handle,
                                                 size_t count);
 typedef uint16_t (*FnCoreRequestFds)(int64_t src, int64_t dst, const int64_t *handles, size_t count);
 typedef uint16_t (*FnCoreSendFds)(int64_t src, int64_t dst, const TachyonCoreFdWithHandle *fds, size_t count);
-typedef uint16_t (*FnCoreShutdown)(void);
 typedef void (*FnCoreSetVlogLevel)(int level);
 
 typedef struct CoreApi {
-    int loaded;
     void *dl_handle;
     FnCoreRegisterServiceConfig register_service_config;
     FnCoreCreateClientSession create_client_session;
@@ -190,7 +147,6 @@ typedef struct CoreApi {
     FnCoreSendClientAssignedFds send_client_assigned_fds;
     FnCoreRequestFds request_fds;
     FnCoreSendFds send_fds;
-    FnCoreShutdown shutdown;
     FnCoreSetVlogLevel set_vlog_level;
 } CoreApi;
 
@@ -255,7 +211,6 @@ static int ensure_core_loaded(char *err_buf, size_t err_cap) {
     g_core.send_client_assigned_fds = (FnCoreSendClientAssignedFds)dlsym(h, "TachyonCore_SendClientAssignedFds");
     g_core.request_fds = (FnCoreRequestFds)dlsym(h, "TachyonCore_RequestFdsForGivenHandles");
     g_core.send_fds = (FnCoreSendFds)dlsym(h, "TachyonCore_SendFdsForRequestedHandles");
-    g_core.shutdown = (FnCoreShutdown)dlsym(h, "TachyonCore_Shutdown");
     g_core.set_vlog_level = (FnCoreSetVlogLevel)dlsym(h, "TachyonCore_SetVlogLevel");
 
     if (!g_core.create_client_session || !g_core.start || !g_core.send_client_assigned_fds) {
@@ -283,7 +238,6 @@ static int ensure_core_loaded(char *err_buf, size_t err_cap) {
         TLOG("TachyonCore_RegisterServiceConfig -> %u", (unsigned)rc);
     }
 
-    g_core.loaded = 1;
     __atomic_store_n(&g_core_state, 2, __ATOMIC_RELEASE);
     return 0;
 }
@@ -603,12 +557,12 @@ static uint16_t core_cb_on_session_stopped(void *ctx, int64_t handle) {
     TLOG("core_cb_on_session_stopped handle=%lld", (long long)handle);
     if (s) {
         pthread_mutex_lock(&s->cb_mu);
+        __atomic_store_n(&s->stopped, 1, __ATOMIC_RELEASE);
         int fd = s->fd_stopped;
         if (fd >= 0) {
             uint64_t one = 1;
             (void)write(fd, &one, sizeof(one));
         }
-        __atomic_store_n(&s->stopped, 1, __ATOMIC_RELEASE);
         pthread_mutex_unlock(&s->cb_mu);
     }
     return TACHYON_OK;
@@ -828,26 +782,14 @@ TachyonStatus *TachyonComputeService_createSession(TachyonComputeService *svc,
     ccfg.max_command_message_size_in_bytes = TACHYON_MAX_MSG_BYTES;
     ccfg.fd_fmq_response_writable_event = dup_cloexec(s->fd_resp_writable);
     ccfg.fd_fmq_response_available_event = dup_cloexec(s->fd_resp_available);
+    int32_t fail_code = TACHYON_INTERNAL;
+    const char *fail_msg = "createSession failed";
     if (ccfg.fd_client_death_event < 0 || ccfg.fd_fmq_command_ready_event < 0 ||
         ccfg.fd_fmq_command_retrieved_event < 0 || ccfg.fd_fmq_response_writable_event < 0 ||
         ccfg.fd_fmq_response_available_event < 0) {
-        if (ccfg.fd_client_death_event >= 0) close(ccfg.fd_client_death_event);
-        if (ccfg.fd_fmq_command_ready_event >= 0) close(ccfg.fd_fmq_command_ready_event);
-        if (ccfg.fd_fmq_command_retrieved_event >= 0) close(ccfg.fd_fmq_command_retrieved_event);
-        if (ccfg.fd_fmq_response_writable_event >= 0) close(ccfg.fd_fmq_response_writable_event);
-        if (ccfg.fd_fmq_response_available_event >= 0) close(ccfg.fd_fmq_response_available_event);
-        mq_destroy(&s->cmd_q);
-        mq_destroy(&s->resp_q);
-        pthread_mutex_destroy(&s->cb_mu);
-        close(s->fd_death);
-        close(s->fd_cmd_ready);
-        close(s->fd_cmd_retrieved);
-        close(s->fd_resp_writable);
-        close(s->fd_resp_available);
-        close(s->fd_stopped);
-        free(s);
-        return AStatus_fromServiceSpecificErrorWithMessage(TACHYON_RESOURCE_EXHAUSTED,
-                                                           "dup_cloexec(eventfd) failed");
+        fail_code = TACHYON_RESOURCE_EXHAUSTED;
+        fail_msg = "dup_cloexec(eventfd) failed";
+        goto fail;
     }
     ccfg.write_fmq_response_func = core_cb_write_resp;
     ccfg.max_response_message_size_in_bytes = TACHYON_MAX_MSG_BYTES;
@@ -880,23 +822,9 @@ TachyonStatus *TachyonComputeService_createSession(TachyonComputeService *svc,
     TLOG("TachyonCore_CreateClientSession -> rc=%u handle=%lld core=%d.%d",
          (unsigned)rc, (long long)handle_io, ccfg.core_major_version, ccfg.core_minor_version);
     if (rc != TACHYON_OK) {
-        if (ccfg.fd_client_death_event >= 0) close(ccfg.fd_client_death_event);
-        if (ccfg.fd_fmq_command_ready_event >= 0) close(ccfg.fd_fmq_command_ready_event);
-        if (ccfg.fd_fmq_command_retrieved_event >= 0) close(ccfg.fd_fmq_command_retrieved_event);
-        if (ccfg.fd_fmq_response_writable_event >= 0) close(ccfg.fd_fmq_response_writable_event);
-        if (ccfg.fd_fmq_response_available_event >= 0) close(ccfg.fd_fmq_response_available_event);
-        mq_destroy(&s->cmd_q);
-        mq_destroy(&s->resp_q);
-        pthread_mutex_destroy(&s->cb_mu);
-        close(s->fd_death);
-        close(s->fd_cmd_ready);
-        close(s->fd_cmd_retrieved);
-        close(s->fd_resp_writable);
-        close(s->fd_resp_available);
-        close(s->fd_stopped);
-        free(s);
-        return AStatus_fromServiceSpecificErrorWithMessage((int32_t)rc,
-                                                           "TachyonCore_CreateClientSession failed");
+        fail_code = (int32_t)rc;
+        fail_msg = "TachyonCore_CreateClientSession failed";
+        goto fail;
     }
 
     s->handle = handle_io;
@@ -910,6 +838,24 @@ TachyonStatus *TachyonComputeService_createSession(TachyonComputeService *svc,
 
     *out_session = s;
     return AStatus_newOk();
+
+fail:
+    if (ccfg.fd_client_death_event >= 0) close(ccfg.fd_client_death_event);
+    if (ccfg.fd_fmq_command_ready_event >= 0) close(ccfg.fd_fmq_command_ready_event);
+    if (ccfg.fd_fmq_command_retrieved_event >= 0) close(ccfg.fd_fmq_command_retrieved_event);
+    if (ccfg.fd_fmq_response_writable_event >= 0) close(ccfg.fd_fmq_response_writable_event);
+    if (ccfg.fd_fmq_response_available_event >= 0) close(ccfg.fd_fmq_response_available_event);
+    mq_destroy(&s->cmd_q);
+    mq_destroy(&s->resp_q);
+    pthread_mutex_destroy(&s->cb_mu);
+    close(s->fd_death);
+    close(s->fd_cmd_ready);
+    close(s->fd_cmd_retrieved);
+    close(s->fd_resp_writable);
+    close(s->fd_resp_available);
+    close(s->fd_stopped);
+    free(s);
+    return AStatus_fromServiceSpecificErrorWithMessage(fail_code, fail_msg);
 }
 
 void TachyonComputeSession_destroy(TachyonComputeSession *s) {
@@ -920,10 +866,19 @@ void TachyonComputeSession_destroy(TachyonComputeSession *s) {
         (void)write(s->fd_death, &one, sizeof(one));
     }
     if (!__atomic_load_n(&s->stopped, __ATOMIC_ACQUIRE) && s->fd_stopped >= 0) {
-        struct { int fd; short events; short revents; } pfd = { s->fd_stopped, POLLIN, 0 };
-        for (int tries = 0; tries < 50 && !__atomic_load_n(&s->stopped, __ATOMIC_ACQUIRE); tries++) {
+        struct bionic_pollfd pfd = { s->fd_stopped, POLLIN, 0 };
+        for (int tries = 0; tries < 50 && !__atomic_load_n(&s->stopped, __ATOMIC_ACQUIRE); ) {
             int prc = poll(&pfd, 1, 100);
-            if (prc > 0 && __atomic_load_n(&s->stopped, __ATOMIC_ACQUIRE)) break;
+            if (prc < 0) {
+                if (*__errno() == EINTR) continue;
+                break;
+            }
+            if (prc > 0) {
+                uint64_t val = 0;
+                (void)read(s->fd_stopped, &val, sizeof(val));
+                if (__atomic_load_n(&s->stopped, __ATOMIC_ACQUIRE)) break;
+            }
+            tries++;
         }
     }
     if (!__atomic_load_n(&s->stopped, __ATOMIC_ACQUIRE)) {

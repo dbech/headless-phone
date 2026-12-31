@@ -110,7 +110,7 @@ void test_odpm_reader() {
 	CHECK(odpm.has_tpu());
 	CHECK(odpm.has_ddr());
 	CHECK(odpm.rail_count() == 9);
-	CHECK(not odpm.has_sample());
+	CHECK(not odpm.has_valid_total());
 
 	// Advance +1000 ms: delta_uJ / 1000 ms == mW
 	write_file(d10 / "energy_value",
@@ -128,7 +128,7 @@ void test_odpm_reader() {
 		"CH7(T=2000)[VSYS_PWR_DISPLAY], 15000\n"); //  5 mW  -> Total = 2735 mW
 
 	CHECK(odpm.sample(/*force=*/true));
-	CHECK(odpm.has_sample());
+	CHECK(odpm.has_valid_total());
 	CHECK_NEAR(odpm.cpu_mw(), 1250.0, 0.01);
 	CHECK_NEAR(odpm.gpu_mw(), 800.0, 0.01);
 	CHECK_NEAR(odpm.tpu_mw(), 150.0, 0.01);
@@ -401,6 +401,8 @@ void test_powervr_reader() {
 	CHECK(not Pixel::PowerVrReader::is_active_power_state("SLEEP"));
 	CHECK(not Pixel::PowerVrReader::is_active_power_state("RETENTION"));
 	CHECK(not Pixel::PowerVrReader::is_active_power_state("POWER_OFF"));
+	CHECK(not Pixel::PowerVrReader::is_active_power_state("INACTIVE"));
+	CHECK(not Pixel::PowerVrReader::is_active_power_state("non_active"));
 	CHECK(not Pixel::PowerVrReader::is_active_power_state("0"));
 
 	{
@@ -467,14 +469,11 @@ void test_powervr_reader() {
 		CHECK(pvr.available());
 		CHECK(pvr.name() == "PowerVR DXT GPU");
 		CHECK(pvr.has_freq());
-		CHECK(pvr.has_min_max_freq());
 		CHECK(pvr.has_util());
 		CHECK(pvr.has_mem());
 		CHECK(pvr.has_mem_freq());
 		CHECK(pvr.has_temp());
 		CHECK(pvr.read_clock_mhz() == 850);
-		CHECK(pvr.read_min_clock_mhz() == 396);
-		CHECK(pvr.read_max_clock_mhz() == 1100);
 		CHECK(pvr.read_mem_used_bytes() == 16384LL * 4096LL);
 		CHECK(pvr.read_mem_clock_mhz() == 3172);
 		CHECK(pvr.read_temp_c().value_or(-1) == 68);
@@ -536,13 +535,14 @@ void test_powervr_reader() {
 
 	// 3. Negative / isolation checks: unloaded pvrsrvkm, GS101 Mali, Qualcomm Adreno (Xperia 1 IV)
 	{
-		// Unloaded pvrsrvkm: static DT node + thermal zone only -> must NOT claim available
+		// Unloaded pvrsrvkm: static DT node + thermal zone + global /proc/meminfo Gpu: 0 kB -> must NOT claim available (BUG075)
 		TempDir tmp_unloaded("pvr_unloaded");
 		const fs::path u_sys = tmp_unloaded.path / "sys";
 		std::string gpu_compat("google,lga-gpu\0img,gpu\0", 23);
 		write_file(u_sys / "devices/platform/34800000.gpu0/of_node/compatible", gpu_compat);
 		write_file(u_sys / "class/thermal/thermal_zone0/type", "GPU\n");
 		write_file(u_sys / "class/thermal/thermal_zone0/temp", "45000\n");
+		write_file(tmp_unloaded.path / "proc/meminfo", "MemTotal: 16000000 kB\nGpu: 0 kB\n");
 		Pixel::PowerVrReader unloaded;
 		CHECK(not unloaded.init(u_sys, tmp_unloaded.path / "proc"));
 
@@ -936,8 +936,15 @@ void test_odpm_startup_unreadable_and_per_rail_staleness() {
 		CHECK(not odpm.has_valid_total());
 		CHECK(not odpm.has_valid_cpu());
 
-		// Now d1 becomes readable: first sample loads d1 baseline (still no delta on d1 -> total still invalid).
+		// BUG073: enabled_rails becomes readable BEFORE energy_value: domains_known flips true and global domains recompute!
 		write_file(d1 / "enabled_rails", "CH0[S2S_VDD_G3D]:GPU\n");
+		CHECK(not odpm.sample(true, 0));
+		CHECK(not odpm.has_unknown_devices());
+		CHECK(odpm.has_gpu());
+		CHECK(not odpm.has_valid_gpu());
+		CHECK(odpm.has_valid_cpu()); // d1's domains are now known (GPU only), so d0's CPU reading is valid
+
+		// Now d1 energy_value becomes readable: first sample loads d1 baseline (still no delta on d1 -> total still invalid).
 		write_file(d1 / "energy_value",
 			"t=2000\n"
 			"CH0(T=2000)[S2S_VDD_G3D], 50000\n");
@@ -948,7 +955,7 @@ void test_odpm_startup_unreadable_and_per_rail_staleness() {
 		CHECK(not odpm.has_unknown_devices());
 		CHECK(not odpm.has_valid_total());
 		CHECK(not odpm.has_valid_gpu());
-		CHECK(odpm.has_valid_cpu()); // d1's domains are now known (GPU only), so d0's CPU reading is valid
+		CHECK(odpm.has_valid_cpu());
 
 		// Next tick advances both meters: full combined total and GPU recover!
 		write_file(d0 / "energy_value",

@@ -9,48 +9,7 @@
  * License: AGPL-3.0-only
  */
 
-#include <stddef.h>
-#include <stdint.h>
-
-extern void *malloc(size_t size);
-extern void free(void *ptr);
-extern void *memset(void *dst, int c, size_t n);
-extern int open(const char *path, int flags, ...);
-extern int close(int fd);
-extern int ioctl(int fd, unsigned long request, ...);
-extern void *mmap(void *addr, size_t length, int prot, int flags, int fd, long offset);
-extern int munmap(void *addr, size_t length);
-extern int poll(void *fds, unsigned long nfds, int timeout);
-extern int *__errno(void);
-extern int pthread_mutex_init(void *mutex, const void *attr);
-extern int pthread_mutex_destroy(void *mutex);
-extern int pthread_mutex_lock(void *mutex);
-extern int pthread_mutex_unlock(void *mutex);
-extern char *getenv(const char *name);
-extern int fprintf(void *stream, const char *fmt, ...);
-extern void *stderr;
-
-#define O_RDWR          2
-#define O_CLOEXEC       02000000
-#define PROT_READ       1
-#define PROT_WRITE      2
-#define MAP_SHARED      1
-#define MAP_FAILED      ((void *)-1)
-#define POLLIN          0x0001
-#define POLLERR         0x0008
-#define POLLNVAL        0x0020
-#define EINTR           4
-#define EIO             5
-#define EAGAIN          11
-#define ENOMEM          12
-#define ENODEV          19
-#define EINVAL          22
-#define ETIMEDOUT       110
-
-/* Superset of Bionic arm64 pthread_mutex_t (40 bytes) */
-typedef struct {
-    uint64_t opaque[8];
-} ahwb_mutex_t;
+#include "../_bionic_common.h"
 
 /* Linux <linux/dma-heap.h> */
 struct dma_heap_allocation_data {
@@ -60,17 +19,6 @@ struct dma_heap_allocation_data {
     uint64_t heap_flags;
 };
 #define DMA_HEAP_IOCTL_ALLOC 0xc0184800UL
-
-/* Linux <linux/dma-buf.h> */
-struct dma_buf_sync {
-    uint64_t flags;
-};
-#define DMA_BUF_IOCTL_SYNC  0x40086200UL
-#define DMA_BUF_SYNC_READ   (1ULL << 0)
-#define DMA_BUF_SYNC_WRITE  (2ULL << 0)
-#define DMA_BUF_SYNC_RW     (DMA_BUF_SYNC_READ | DMA_BUF_SYNC_WRITE)
-#define DMA_BUF_SYNC_START  (0ULL << 2)
-#define DMA_BUF_SYNC_END    (1ULL << 2)
 
 /* Android NDK <android/hardware_buffer.h> */
 typedef struct AHardwareBuffer_Desc {
@@ -103,7 +51,7 @@ typedef struct AHardwareBuffer {
     AHardwareBuffer_Desc desc;
     size_t alloc_size;
     void *mapped;
-    ahwb_mutex_t mu;
+    bionic_mutex_t mu;
     int32_t lock_count;
     uint64_t active_sync_flags;
     int32_t refcount;
@@ -162,22 +110,10 @@ static int compute_page_aligned_bytes(const AHardwareBuffer_Desc *desc, size_t *
     total *= l;
     if (total > max_bytes / bpp) return -EINVAL;
     total *= bpp;
-    if (total == 0) total = 4096;
 
     size_t page_bytes = ((size_t)total + 4095U) & ~((size_t)4095U);
-    if (page_bytes == 0) return -EINVAL;
     *out_bytes = page_bytes;
     return 0;
-}
-
-static int dmabuf_sync_ioctl(int fd, uint64_t flags) {
-    struct dma_buf_sync sync = { flags };
-    for (;;) {
-        if (ioctl(fd, DMA_BUF_IOCTL_SYNC, &sync) == 0) return 0;
-        int err = *__errno();
-        if (err == EINTR || err == EAGAIN) continue;
-        return err > 0 ? -err : -EIO;
-    }
 }
 
 int AHardwareBuffer_isSupported(const AHardwareBuffer_Desc *desc) {
@@ -270,7 +206,7 @@ int AHardwareBuffer_lock(AHardwareBuffer *buffer, uint64_t usage,
     (void)rect;
     int fence_rc = 0;
     if (fence >= 0) {
-        struct { int fd; short events; short revents; } pfd = { fence, POLLIN, 0 };
+        struct bionic_pollfd pfd = { fence, POLLIN, 0 };
         int prc = 0;
         do {
             prc = poll(&pfd, 1, 10000);
@@ -315,7 +251,7 @@ int AHardwareBuffer_lock(AHardwareBuffer *buffer, uint64_t usage,
     } else if ((dir & ~buffer->active_sync_flags) != 0) {
         /* Refuse widening CPU sync direction mid-lock (would unbalance DMA_BUF_SYNC START/END). */
         pthread_mutex_unlock(&buffer->mu);
-        return -16 /* -EBUSY */;
+        return -EBUSY;
     }
 
     buffer->lock_count++;

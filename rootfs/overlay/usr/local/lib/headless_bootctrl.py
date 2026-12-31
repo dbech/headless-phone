@@ -81,7 +81,6 @@ BLKGETSIZE64 = 0x80081272                 # Linux ioctl: block device size in by
 SUPPORTED_BACKENDS = ("devinfo", "gpt-ab", "bcb")
 
 SLOT_SUFFIX_RE = re.compile(r'(?:^|\s)androidboot\.slot_suffix\s*=\s*"?([^"\s]+)"?(?=$|\s)')
-BOOTLOADER_RE = re.compile(r'(?:^|\s)androidboot\.bootloader\s*=\s*"?([^"\s]+)"?(?=$|\s)')
 DEFAULT_BOOT_SOURCES: tuple[str, ...] = ("/proc/cmdline", "/proc/bootconfig")
 ABL_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 ABL_MAX_ELF_SIZE = 16 * 1024 * 1024  # 16 MiB bounded read for signed abl_<slot> ELF hashing
@@ -185,11 +184,6 @@ def get_block_device_size(fd: int) -> int:
 def parse_slot_suffix_text(text: str) -> set[str]:
     """Extract all androidboot.slot_suffix values from cmdline/bootconfig text."""
     return {m.group(1) for m in SLOT_SUFFIX_RE.finditer(text)}
-
-
-def parse_bootloader_text(text: str) -> set[str]:
-    """Extract all androidboot.bootloader values from cmdline/bootconfig text."""
-    return {m.group(1) for m in BOOTLOADER_RE.finditer(text)}
 
 
 def read_slot_suffix(
@@ -393,16 +387,6 @@ def read_bootloader_version_detailed(
     return None, "absent"
 
 
-def read_bootloader_version(
-    sources: tuple[str, ...] = DEFAULT_BOOT_SOURCES,
-    *,
-    log_prefix: str = "[headless-bootctrl]",
-) -> str | None:
-    """Read androidboot.bootloader and require unambiguous agreement across sources."""
-    val, _ = read_bootloader_version_detailed(sources=sources, log_prefix=log_prefix)
-    return val
-
-
 def _verify_zero_tail_fd(
     fd: int,
     start_offset: int,
@@ -431,6 +415,94 @@ def _verify_zero_tail_fd(
     return True, "ok"
 
 
+def _validate_elf_slice_bounds(
+    fd: int,
+    *,
+    base_offset: int,
+    part_size: int | None,
+    max_size: int,
+    kind: str,
+    label: str,
+) -> tuple[int | None, str]:
+    """Validate ELF slice offset/length bounds against fd size and max_size."""
+    if base_offset < 0:
+        return None, f"invalid base_offset={base_offset} for {kind} partition {label}"
+    total_size = get_block_device_size(fd)
+    if part_size is None:
+        eff_size = total_size - base_offset
+    else:
+        if part_size < 0 or base_offset + part_size > total_size:
+            return None, f"{kind} slice [{base_offset}..{base_offset + part_size}) exceeds disk size {total_size} on {label}"
+        eff_size = part_size
+    if eff_size < 64:
+        return None, f"{kind} partition {label} is too small ({eff_size} bytes)"
+    if eff_size > max_size:
+        return None, f"{kind} partition {label} size ({eff_size} bytes) exceeds bounded scan limit ({max_size})"
+    return eff_size, "ok"
+
+
+def _parse_elf_phdrs_from_header(
+    fd: int,
+    ehdr: bytes,
+    *,
+    file_offset: int,
+    rel_offset: int,
+    limit: int,
+    desc: str,
+) -> tuple[tuple[int, int, int, int, bytes] | None, str]:
+    """Parse validated ELF32/ELF64 program header table bytes from an already-read 64-byte header."""
+    ei_class = ehdr[4]
+    ei_data = ehdr[5]
+    if ei_data != 1:
+        return None, f"{desc} has unsupported ELF endianness ({ei_data})"
+    if ei_class == 1:  # ELF32
+        e_phoff = struct.unpack_from("<I", ehdr, 28)[0]
+        e_phentsize, e_phnum = struct.unpack_from("<HH", ehdr, 42)
+        min_ehdr, expected_phentsize = 52, 32
+    elif ei_class == 2:  # ELF64
+        e_phoff = struct.unpack_from("<Q", ehdr, 32)[0]
+        e_phentsize, e_phnum = struct.unpack_from("<HH", ehdr, 54)
+        min_ehdr, expected_phentsize = 64, 56
+    else:
+        return None, f"{desc} has unsupported ELF class ({ei_class})"
+
+    if e_phentsize != expected_phentsize or e_phnum < 1 or e_phnum > 128 or e_phoff < min_ehdr:
+        return None, (
+            f"{desc} has invalid ELF program header table "
+            f"(phoff={e_phoff}, phentsize={e_phentsize}, phnum={e_phnum})"
+        )
+    ph_size = e_phnum * e_phentsize
+    ph_end = e_phoff + ph_size
+    if rel_offset + ph_end > limit:
+        return None, f"{desc} ELF program headers exceed bounds ({rel_offset + ph_end} > {limit})"
+
+    ph_bytes = _read_exact_at(fd, file_offset + e_phoff, ph_size)
+    if len(ph_bytes) != ph_size:
+        return None, f"short read of {desc} ELF program headers"
+    return (ei_class, e_phentsize, e_phnum, ph_end, ph_bytes), "ok"
+
+
+def _sha256_fd_range(
+    fd: int,
+    start_offset: int,
+    length: int,
+    *,
+    desc: str,
+) -> tuple[str | None, str]:
+    """Stream SHA-256 over [start_offset, start_offset + length) in 64 KiB chunks."""
+    hasher = hashlib.sha256()
+    cur_off = start_offset
+    remaining = length
+    while remaining > 0:
+        piece = _read_exact_at(fd, cur_off, min(65536, remaining))
+        if not piece:
+            return None, f"unexpected EOF while hashing {desc} ({length - remaining}/{length})"
+        hasher.update(piece)
+        cur_off += len(piece)
+        remaining -= len(piece)
+    return hasher.hexdigest(), "ok"
+
+
 def hash_abl_elf_fd(
     fd: int,
     *,
@@ -446,55 +518,32 @@ def hash_abl_elf_fd(
     requiring all remaining trailing slack bytes to be strictly 0x00 covers 100% of the
     partition while keeping digests stable across zero-padded partition sizes.
     """
-    if base_offset < 0:
-        return None, f"invalid base_offset={base_offset} for ABL partition {label}"
-    total_size = get_block_device_size(fd)
-    if part_size is None:
-        eff_size = total_size - base_offset
-    else:
-        if part_size < 0 or base_offset + part_size > total_size:
-            return None, f"ABL slice [{base_offset}..{base_offset + part_size}) exceeds disk size {total_size} on {label}"
-        eff_size = part_size
-    if eff_size < 64:
-        return None, f"ABL partition {label} is too small ({eff_size} bytes)"
-    if eff_size > ABL_MAX_ELF_SIZE:
-        return None, f"ABL partition {label} size ({eff_size} bytes) exceeds bounded scan limit ({ABL_MAX_ELF_SIZE})"
+    eff_size, bounds_err = _validate_elf_slice_bounds(
+        fd,
+        base_offset=base_offset,
+        part_size=part_size,
+        max_size=ABL_MAX_ELF_SIZE,
+        kind="ABL",
+        label=label,
+    )
+    if eff_size is None:
+        return None, bounds_err
     limit = eff_size
 
     ehdr = _read_exact_at(fd, base_offset, 64)
     if len(ehdr) < 64 or ehdr[:4] != b"\x7fELF":
         return None, f"ABL partition {label} does not start with ELF magic"
-    ei_class = ehdr[4]
-    ei_data = ehdr[5]
-    if ei_data != 1:
-        return None, f"ABL partition {label} has unsupported ELF endianness ({ei_data})"
-
-    if ei_class == 1:  # ELF32
-        e_phoff = struct.unpack_from("<I", ehdr, 28)[0]
-        e_phentsize, e_phnum = struct.unpack_from("<HH", ehdr, 42)
-        min_ehdr = 52
-        expected_phentsize = 32
-    elif ei_class == 2:  # ELF64
-        e_phoff = struct.unpack_from("<Q", ehdr, 32)[0]
-        e_phentsize, e_phnum = struct.unpack_from("<HH", ehdr, 54)
-        min_ehdr = 64
-        expected_phentsize = 56
-    else:
-        return None, f"ABL partition {label} has unsupported ELF class ({ei_class})"
-
-    if e_phentsize != expected_phentsize or e_phnum < 1 or e_phnum > 128 or e_phoff < min_ehdr:
-        return None, (
-            f"ABL partition {label} has invalid ELF program header table "
-            f"(phoff={e_phoff}, phentsize={e_phentsize}, phnum={e_phnum})"
-        )
-    ph_size = e_phnum * e_phentsize
-    ph_end = e_phoff + ph_size
-    if ph_end > limit:
-        return None, f"ABL partition {label} ELF program headers exceed bounds ({ph_end} > {limit})"
-
-    ph_bytes = _read_exact_at(fd, base_offset + e_phoff, ph_size)
-    if len(ph_bytes) != ph_size:
-        return None, f"short read of ELF program headers on {label}"
+    parsed_ph, ph_err = _parse_elf_phdrs_from_header(
+        fd,
+        ehdr,
+        file_offset=base_offset,
+        rel_offset=0,
+        limit=limit,
+        desc=f"ABL partition {label}",
+    )
+    if parsed_ph is None:
+        return None, ph_err
+    ei_class, e_phentsize, e_phnum, ph_end, ph_bytes = parsed_ph
 
     elf_end = ph_end
     for idx in range(e_phnum):
@@ -518,17 +567,10 @@ def hash_abl_elf_fd(
     if not tail_ok:
         return None, tail_err
 
-    hasher = hashlib.sha256()
-    cur_off = base_offset
-    remaining = elf_end
-    while remaining > 0:
-        piece = _read_exact_at(fd, cur_off, min(65536, remaining))
-        if not piece:
-            return None, f"unexpected EOF while hashing ABL ELF on {label} ({elf_end - remaining}/{elf_end})"
-        hasher.update(piece)
-        cur_off += len(piece)
-        remaining -= len(piece)
-    return hasher.hexdigest(), f"abl-elf({label}, {elf_end} bytes)"
+    digest, hash_err = _sha256_fd_range(fd, base_offset, elf_end, desc=f"ABL ELF on {label}")
+    if digest is None:
+        return None, hash_err
+    return digest, f"abl-elf({label}, {elf_end} bytes)"
 
 
 def _read_regular_small_file(path: pathlib.Path, *, max_bytes: int = 256) -> tuple[bytes | None, str]:
@@ -557,6 +599,25 @@ def _read_regular_small_file(path: pathlib.Path, *, max_bytes: int = 256) -> tup
         os.close(fd)
 
 
+def _read_ufs_sysfs_lun_int(
+    target: pathlib.Path,
+    *,
+    attr_label: str,
+) -> tuple[int | None, str]:
+    """Read a UFS sysfs integer attribute restricted to Boot LUN values (1 or 2)."""
+    raw, err = _read_regular_small_file(target, max_bytes=64)
+    if raw is None:
+        return None, f"{attr_label} unreadable ({err})"
+    text = raw.decode("ascii", errors="replace").strip()
+    try:
+        lun = int(text, 0)
+    except ValueError:
+        return None, f"invalid {attr_label} value {text!r} in {target}"
+    if lun not in (1, 2):
+        return None, f"unexpected {attr_label}={lun} in {target} (expected 1 or 2)"
+    return lun, str(target)
+
+
 def _read_ufs_boot_lun_enabled(
     boot_device: str,
     *,
@@ -569,17 +630,7 @@ def _read_ufs_boot_lun_enabled(
         if not boot_device or "/" in boot_device or "\\" in boot_device or boot_device in (".", ".."):
             return None, f"invalid BOOT_DEVICE {boot_device!r} for UFS bBootLunEn lookup"
         target = sysfs_dir / "bus" / "platform" / "devices" / boot_device / "attributes" / "boot_lun_enabled"
-    raw, err = _read_regular_small_file(target, max_bytes=64)
-    if raw is None:
-        return None, f"UFS bBootLunEn unreadable ({err})"
-    text = raw.decode("ascii", errors="replace").strip()
-    try:
-        lun = int(text, 0)
-    except ValueError:
-        return None, f"invalid UFS bBootLunEn value {text!r} in {target}"
-    if lun not in (1, 2):
-        return None, f"unexpected UFS bBootLunEn={lun} in {target} (expected 1 or 2)"
-    return lun, str(target)
+    return _read_ufs_sysfs_lun_int(target, attr_label="UFS bBootLunEn")
 
 
 def _validate_abl_entries_in_gpt_copy(
@@ -663,36 +714,22 @@ def _verify_interrupted_gpt_ab_partner(
         if entries[target_off] & GPT_AB_FLAG_SUCCESSFUL:
             return False, f"backup GPT invalid while primary already shows successful=1 on {disk_path}"
 
-        post_entries = bytearray(entries)
-        post_entries[target_off] |= GPT_AB_FLAG_SUCCESSFUL
-
         raw_bak_hdr = _read_exact_at(fd, last_disk_lba * sector_size, sector_size)
         parsed_bak_hdr, _ = _parse_gpt_header_crc_only(raw_bak_hdr, sector_size=sector_size)
         if parsed_bak_hdr is not None:
-            canonical_bak_arr_lba = last_disk_lba - arr_sectors
-            bak_lba_field = parsed_bak_hdr["partition_entry_lba"]
-            bak_lba_valid = (
-                (bak_lba_field > hdr["last_usable_lba"] and bak_lba_field + arr_sectors <= last_disk_lba)
-                or (
-                    bak_lba_field == 2
-                    and bak_lba_field + arr_sectors <= hdr["first_usable_lba"]
-                    and canonical_bak_arr_lba > hdr["last_usable_lba"]
-                )
+            _, cand_kind, _ = _detect_gpt_boundary_a(
+                fd,
+                pri=valid_copy,
+                sector_size=sector_size,
+                last_disk_lba=last_disk_lba,
+                parsed_bak_hdr=parsed_bak_hdr,
             )
-            bak_hdr_matches_static = (
-                parsed_bak_hdr["reserved"] == 0
-                and parsed_bak_hdr["my_lba"] == last_disk_lba
-                and parsed_bak_hdr["alternate_lba"] == 1
-                and all(parsed_bak_hdr[k] == hdr[k] for k in _GPT_STATIC_HEADER_KEYS)
-                and bak_lba_valid
-            )
-            if not bak_hdr_matches_static or parsed_bak_hdr["entries_crc32"] != hdr["entries_crc32"]:
-                return False, f"backup GPT header does not match pre-update CRC for interrupted mark_successful on {disk_path}"
-            bak_arr_lba = canonical_bak_arr_lba if bak_lba_field == 2 else bak_lba_field
-            if _read_exact_at(fd, bak_arr_lba * sector_size, arr_size) != bytes(post_entries):
-                return False, f"backup GPT entry array does not match post-update mark_successful entries on {disk_path}"
+            if cand_kind != "mark_successful":
+                return False, f"backup GPT header/entries do not match interrupted mark_successful on {disk_path}"
             return True, "interrupted-mark_successful-backup-gpt"
 
+        post_entries = bytearray(entries)
+        post_entries[target_off] |= GPT_AB_FLAG_SUCCESSFUL
         bak_arr_lba = last_disk_lba - arr_sectors
         if bak_arr_lba <= hdr["last_usable_lba"]:
             return False, f"cannot locate backup GPT entry array on {disk_path}"
@@ -701,38 +738,24 @@ def _verify_interrupted_gpt_ab_partner(
         return True, "interrupted-mark_successful-torn-backup-hdr"
 
     # valid_is_primary is False: backup GPT is valid, primary GPT is invalid.
-    if not (entries[target_off] & GPT_AB_FLAG_SUCCESSFUL):
+    # Always check Boundary C first (covers mark_successful, normal set_active_slot, and
+    # preserve_target_successful=True rollback switches where backup already has successful=1).
+    raw_pri_hdr = _read_exact_at(fd, sector_size, sector_size)
+    parsed_pri_hdr, _ = _parse_gpt_header_crc_only(raw_pri_hdr, sector_size=sector_size)
+    if parsed_pri_hdr is not None:
         _, div_kind, _ = _detect_gpt_boundary_c(
             fd,
             bak=valid_copy,
             sector_size=sector_size,
             last_disk_lba=last_disk_lba,
+            parsed_pri_hdr=parsed_pri_hdr,
         )
-        if div_kind == "set_active_slot":
-            return True, "interrupted-set_active_slot-primary-gpt"
+        if div_kind in ("mark_successful", "set_active_slot"):
+            return True, f"interrupted-{div_kind}-primary-gpt"
+        return False, f"primary GPT header/entries do not match interrupted mark_successful or set_active_slot on {disk_path}"
+
+    if not (entries[target_off] & GPT_AB_FLAG_SUCCESSFUL):
         return False, f"primary GPT invalid and backup does not show committed mark_successful or set_active_slot on {disk_path}"
-
-    pre_update_entries = bytearray(entries)
-    pre_update_entries[target_off] &= ~GPT_AB_FLAG_SUCCESSFUL
-    pre_update_crc = zlib.crc32(pre_update_entries) & 0xFFFFFFFF
-
-    raw_pri_hdr = _read_exact_at(fd, sector_size, sector_size)
-    parsed_pri_hdr, _ = _parse_gpt_header_crc_only(raw_pri_hdr, sector_size=sector_size)
-    if parsed_pri_hdr is not None:
-        pri_hdr_matches_static = (
-            parsed_pri_hdr["reserved"] == 0
-            and parsed_pri_hdr["my_lba"] == 1
-            and parsed_pri_hdr["alternate_lba"] == last_disk_lba
-            and all(parsed_pri_hdr[k] == hdr[k] for k in _GPT_STATIC_HEADER_KEYS)
-            and parsed_pri_hdr["partition_entry_lba"] >= 2
-            and parsed_pri_hdr["partition_entry_lba"] + arr_sectors <= hdr["first_usable_lba"]
-        )
-        if not pri_hdr_matches_static or parsed_pri_hdr["entries_crc32"] != pre_update_crc:
-            return False, f"primary GPT header does not match pre-update CRC for interrupted mark_successful on {disk_path}"
-        pri_arr_lba = parsed_pri_hdr["partition_entry_lba"]
-        if _read_exact_at(fd, pri_arr_lba * sector_size, arr_size) != bytes(entries):
-            return False, f"primary GPT entry array does not match committed backup entries on {disk_path}"
-        return True, "interrupted-mark_successful-primary-gpt"
 
     pri_arr_lba = 2
     if pri_arr_lba + arr_sectors > hdr["first_usable_lba"]:
@@ -742,13 +765,13 @@ def _verify_interrupted_gpt_ab_partner(
     return True, "interrupted-mark_successful-torn-primary-hdr"
 
 
-def _verify_gpt_and_hash_active_abl(
+def _open_gpt_disk_ro(
     disk_path: pathlib.Path,
-    slot_idx: int,
     *,
-    require_blkdev: bool = True,
-) -> tuple[str | None, str]:
-    """Validate Primary+Backup GPT active ABL binding (allowing strictly proven interrupted mark-boot-ok recovery) and hash abl_<slot>."""
+    require_blkdev: bool,
+    desc: str,
+) -> tuple[tuple[int, int, int] | None, str]:
+    """Open a whole-disk GPT image/block device O_RDONLY|O_NOFOLLOW|O_NONBLOCK and validate sector geometry."""
     flags = (
         os.O_RDONLY
         | getattr(os, "O_NOFOLLOW", 0)
@@ -758,23 +781,43 @@ def _verify_gpt_and_hash_active_abl(
     try:
         fd = os.open(str(disk_path), flags)
     except OSError as exc:
-        return None, f"failed to open GPT parent disk {disk_path}: {exc}"
+        return None, f"failed to open {desc} {disk_path}: {exc}"
     try:
         st = os.fstat(fd)
         if require_blkdev:
             if not stat.S_ISBLK(st.st_mode):
-                return None, f"GPT parent disk {disk_path} is not a block device"
-        else:
-            if not (stat.S_ISBLK(st.st_mode) or stat.S_ISREG(st.st_mode)):
-                return None, f"GPT parent disk {disk_path} is not a regular file or block device"
+                os.close(fd)
+                return None, f"{desc} {disk_path} is not a block device"
+        elif not (stat.S_ISBLK(st.st_mode) or stat.S_ISREG(st.st_mode)):
+            os.close(fd)
+            return None, f"{desc} {disk_path} is not a regular file or block device"
 
         sector_size = detect_gpt_sector_size(fd, disk_path=disk_path)
         if sector_size is None:
-            return None, f"could not determine GPT sector size on {disk_path}"
+            os.close(fd)
+            return None, f"could not determine GPT sector size on {desc} {disk_path}"
         disk_size = get_block_device_size(fd)
         if disk_size < sector_size * 6 or (disk_size % sector_size) != 0:
-            return None, f"invalid GPT disk size {disk_size} on {disk_path}"
-        total_sectors = disk_size // sector_size
+            os.close(fd)
+            return None, f"invalid GPT disk size {disk_size} on {desc} {disk_path}"
+        return (fd, sector_size, disk_size // sector_size), "ok"
+    except OSError as exc:
+        os.close(fd)
+        return None, f"failed to inspect {desc} {disk_path}: {exc}"
+
+
+def _verify_gpt_and_hash_active_abl(
+    disk_path: pathlib.Path,
+    slot_idx: int,
+    *,
+    require_blkdev: bool = True,
+) -> tuple[str | None, str]:
+    """Validate Primary+Backup GPT active ABL binding (allowing strictly proven interrupted mark-boot-ok recovery) and hash abl_<slot>."""
+    opened, open_err = _open_gpt_disk_ro(disk_path, require_blkdev=require_blkdev, desc="GPT parent disk")
+    if opened is None:
+        return None, open_err
+    fd, sector_size, total_sectors = opened
+    try:
 
         active_abl_name = f"abl{slot_to_suffix(slot_idx)}"
         inactive_abl_name = f"abl{slot_to_suffix(1 - slot_idx)}"
@@ -909,17 +952,7 @@ def _read_ufs_disk_boot_lun_id(
         if not disk_name or "/" in disk_name or "\\" in disk_name or disk_name in (".", ".."):
             return None, f"invalid disk name {disk_name!r} for UFS boot_lun_id lookup"
         target = sys_block / disk_name / "device" / "unit_descriptor" / "boot_lun_id"
-    raw, err = _read_regular_small_file(target, max_bytes=64)
-    if raw is None:
-        return None, f"UFS boot_lun_id unreadable ({err})"
-    text = raw.decode("ascii", errors="replace").strip()
-    try:
-        lun_id = int(text, 0)
-    except ValueError:
-        return None, f"invalid UFS boot_lun_id value {text!r} in {target}"
-    if lun_id not in (1, 2):
-        return None, f"unexpected UFS boot_lun_id={lun_id} in {target} (expected 1 or 2)"
-    return lun_id, str(target)
+    return _read_ufs_sysfs_lun_int(target, attr_label="UFS boot_lun_id")
 
 
 def _verify_xbl_elf_mbn_fd(
@@ -931,19 +964,16 @@ def _verify_xbl_elf_mbn_fd(
     label: str,
 ) -> tuple[str | None, str]:
     """Verify contiguous Qualcomm ELF + MBN v7 segment hashes, all-zero tail, SMEM version, and compute XBL SHA-256."""
-    if base_offset < 0:
-        return None, f"invalid base_offset={base_offset} for XBL partition {label}"
-    total_size = get_block_device_size(fd)
-    if part_size is None:
-        eff_size = total_size - base_offset
-    else:
-        if part_size < 0 or base_offset + part_size > total_size:
-            return None, f"XBL slice [{base_offset}..{base_offset + part_size}) exceeds disk size {total_size} on {label}"
-        eff_size = part_size
-    if eff_size < 64:
-        return None, f"XBL partition {label} is too small ({eff_size} bytes)"
-    if eff_size > XBL_MAX_SCAN_SIZE:
-        return None, f"XBL partition {label} size ({eff_size} bytes) exceeds bounded scan limit ({XBL_MAX_SCAN_SIZE})"
+    eff_size, bounds_err = _validate_elf_slice_bounds(
+        fd,
+        base_offset=base_offset,
+        part_size=part_size,
+        max_size=XBL_MAX_SCAN_SIZE,
+        kind="XBL",
+        label=label,
+    )
+    if eff_size is None:
+        return None, bounds_err
     limit = eff_size
 
     off = 0
@@ -960,31 +990,17 @@ def _verify_xbl_elf_mbn_fd(
             # _verify_zero_tail_fd immediately below; zeroing an entire chained image changes xbl_sha256.
             break
 
-        ei_class = ehdr[4]
-        ei_data = ehdr[5]
-        if ei_data != 1:
-            return None, f"XBL ELF[{chain_idx}] on {label} has unsupported endianness ({ei_data})"
-        if ei_class == 1:
-            e_phoff = struct.unpack_from("<I", ehdr, 28)[0]
-            e_phentsize, e_phnum = struct.unpack_from("<HH", ehdr, 42)
-            min_ehdr, expected_phentsize = 52, 32
-        elif ei_class == 2:
-            e_phoff = struct.unpack_from("<Q", ehdr, 32)[0]
-            e_phentsize, e_phnum = struct.unpack_from("<HH", ehdr, 54)
-            min_ehdr, expected_phentsize = 64, 56
-        else:
-            return None, f"XBL ELF[{chain_idx}] on {label} has unsupported ELF class ({ei_class})"
-
-        if e_phentsize != expected_phentsize or e_phnum < 1 or e_phnum > 128 or e_phoff < min_ehdr:
-            return None, f"XBL ELF[{chain_idx}] on {label} has invalid program header table"
-        ph_size = e_phnum * e_phentsize
-        ph_end = e_phoff + ph_size
-        if off + ph_end > limit:
-            return None, f"XBL ELF[{chain_idx}] program headers exceed bounds on {label}"
-
-        ph_bytes = _read_exact_at(fd, base_offset + off + e_phoff, ph_size)
-        if len(ph_bytes) != ph_size:
-            return None, f"short read of XBL ELF[{chain_idx}] program headers on {label}"
+        parsed_ph, ph_err = _parse_elf_phdrs_from_header(
+            fd,
+            ehdr,
+            file_offset=base_offset + off,
+            rel_offset=off,
+            limit=limit,
+            desc=f"XBL ELF[{chain_idx}] on {label}",
+        )
+        if parsed_ph is None:
+            return None, ph_err
+        ei_class, e_phentsize, e_phnum, ph_end, ph_bytes = parsed_ph
 
         phdrs: list[tuple[int, int, int, int]] = []
         hash_indices: list[int] = []
@@ -1060,17 +1076,9 @@ def _verify_xbl_elf_mbn_fd(
 
     # Hash the entire contiguous chained-ELF extent [0..off), covering every ELF header,
     # program header, MBN v7 header, hash table, QTI/OEM signature, certificate chain, and segment.
-    hasher = hashlib.sha256()
-    cur_off = base_offset
-    remaining = off
-    while remaining > 0:
-        piece = _read_exact_at(fd, cur_off, min(65536, remaining))
-        if not piece:
-            return None, f"unexpected EOF while hashing XBL ELF chain on {label} ({off - remaining}/{off})"
-        hasher.update(piece)
-        cur_off += len(piece)
-        remaining -= len(piece)
-    xbl_sha256 = hasher.hexdigest()
+    xbl_sha256, hash_err = _sha256_fd_range(fd, base_offset, off, desc=f"XBL ELF chain on {label}")
+    if xbl_sha256 is None:
+        return None, hash_err
     return xbl_sha256, f"smem-xbl({needle.decode('ascii')} mbn-v7-verified {off}B in {label})"
 
 
@@ -1082,32 +1090,15 @@ def _verify_gpt_and_xbl_disk(
     require_blkdev: bool = True,
 ) -> tuple[str | None, str]:
     """Validate Primary+Backup GPT on UFS Boot LUN disk and verify/hash xbl_<slot> directly from its GPT LBA range."""
-    flags = (
-        os.O_RDONLY
-        | getattr(os, "O_NOFOLLOW", 0)
-        | getattr(os, "O_NONBLOCK", 0)
-        | getattr(os, "O_BINARY", 0)
+    opened, open_err = _open_gpt_disk_ro(
+        xbl_disk_path,
+        require_blkdev=require_blkdev,
+        desc="XBL Boot LUN disk",
     )
+    if opened is None:
+        return None, open_err
+    fd, sector_size, total_sectors = opened
     try:
-        fd = os.open(str(xbl_disk_path), flags)
-    except OSError as exc:
-        return None, f"failed to open XBL Boot LUN disk {xbl_disk_path}: {exc}"
-    try:
-        st = os.fstat(fd)
-        if require_blkdev:
-            if not stat.S_ISBLK(st.st_mode):
-                return None, f"XBL Boot LUN disk {xbl_disk_path} is not a block device"
-        else:
-            if not (stat.S_ISBLK(st.st_mode) or stat.S_ISREG(st.st_mode)):
-                return None, f"XBL Boot LUN disk {xbl_disk_path} is not a regular file or block device"
-
-        sector_size = detect_gpt_sector_size(fd, disk_path=xbl_disk_path)
-        if sector_size is None:
-            return None, f"could not determine GPT sector size on XBL Boot LUN disk {xbl_disk_path}"
-        disk_size = get_block_device_size(fd)
-        if disk_size < sector_size * 6 or (disk_size % sector_size) != 0:
-            return None, f"invalid GPT disk size {disk_size} on XBL Boot LUN disk {xbl_disk_path}"
-        total_sectors = disk_size // sector_size
 
         xbl_partname = f"xbl{slot_to_suffix(slot_idx)}"
         validated_xbl_ranges: list[tuple[int, int, bytes]] = []
@@ -1373,41 +1364,6 @@ def read_active_bootchain_digests(
     if abl_sha256 is None:
         return None, None, gpt_abl_detail
     return abl_sha256, xbl_sha256, f"{gpt_abl_detail} [{xbl_detail}; lun={cur_lun}]"
-
-
-def read_active_abl_elf_sha256(
-    slot: int | str,
-    boot_device: str = "",
-    *,
-    sysfs_dir: pathlib.Path = pathlib.Path("/sys"),
-    sys_block: pathlib.Path | None = None,
-    dev_root: pathlib.Path = pathlib.Path("/dev"),
-    disk_path: pathlib.Path | None = None,
-    boot_lun_path: pathlib.Path | None = None,
-    smem_boot_path: pathlib.Path | None = None,
-    xbl_device_path: pathlib.Path | None = None,
-    xbl_disk_path: pathlib.Path | None = None,
-    xbl_boot_lun_id_path: pathlib.Path | None = None,
-    require_blkdev: bool = True,
-    log_prefix: str = "[headless-bootctrl]",
-) -> tuple[str | None, str]:
-    """Compatibility wrapper returning (abl_sha256, detail) from read_active_bootchain_digests()."""
-    abl_sha256, _, detail = read_active_bootchain_digests(
-        slot,
-        boot_device=boot_device,
-        sysfs_dir=sysfs_dir,
-        sys_block=sys_block,
-        dev_root=dev_root,
-        disk_path=disk_path,
-        boot_lun_path=boot_lun_path,
-        smem_boot_path=smem_boot_path,
-        xbl_device_path=xbl_device_path,
-        xbl_disk_path=xbl_disk_path,
-        xbl_boot_lun_id_path=xbl_boot_lun_id_path,
-        require_blkdev=require_blkdev,
-        log_prefix=log_prefix,
-    )
-    return abl_sha256, detail
 
 
 def slot_switch_allowed(value: str | bool | None) -> bool:
@@ -1745,6 +1701,32 @@ def mark_devinfo_fd(
     return 0
 
 
+def _mark_backend_device(
+    backend: str,
+    boot_device: str,
+    inspect_only: bool,
+    log_prefix: str,
+    mark_fn: Callable[[int, pathlib.Path], int],
+) -> int:
+    """Resolve, open, S_ISBLK-verify, flock, and invoke mark_fn(fd, dev) for a bootctrl backend."""
+    dev, err = _resolve_backend_device(backend, boot_device, quiet=False)
+    if dev is None:
+        print(f"{log_prefix} ERROR: {err}", file=sys.stderr)
+        return 1
+
+    fd = os.open(str(dev), _open_flags(writable=not inspect_only))
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISBLK(st.st_mode):
+            print(f"{log_prefix} ERROR: {dev} is not a block device", file=sys.stderr)
+            return 1
+        _lock_fd(fd, shared=inspect_only)
+        return mark_fn(fd, dev)
+    finally:
+        _unlock_fd(fd)
+        os.close(fd)
+
+
 def mark_devinfo(
     slot: int,
     boot_device: str,
@@ -1752,22 +1734,13 @@ def mark_devinfo(
     *,
     log_prefix: str = "[headless-boot-ok]",
 ) -> int:
-    devinfo = find_unique_part_block_device("devinfo", boot_device=boot_device, log_prefix=log_prefix)
-    if devinfo is None:
-        return 1
-
-    fd = os.open(str(devinfo), _open_flags(writable=not inspect_only))
-    try:
-        st = os.fstat(fd)
-        if not stat.S_ISBLK(st.st_mode):
-            print(f"{log_prefix} ERROR: {devinfo} is not a block device", file=sys.stderr)
-            return 1
-
-        _lock_fd(fd, shared=inspect_only)
-        return mark_devinfo_fd(fd, slot=slot, inspect_only=inspect_only, label=str(devinfo), log_prefix=log_prefix)
-    finally:
-        _unlock_fd(fd)
-        os.close(fd)
+    return _mark_backend_device(
+        "devinfo",
+        boot_device,
+        inspect_only,
+        log_prefix,
+        lambda fd, dev: mark_devinfo_fd(fd, slot=slot, inspect_only=inspect_only, label=str(dev), log_prefix=log_prefix),
+    )
 
 
 def _sysfs_root_from_sys_block(sys_block: pathlib.Path) -> pathlib.Path:
@@ -2015,6 +1988,23 @@ def set_active_slot_devinfo_fd(
     except OSError as exc:
         devinfo_err = f"devinfo write/sync/verify failed on {label}: {exc}"
 
+    def _restore_devinfo_orig() -> str:
+        restore_note = "devinfo restored"
+        restore_verified = False
+        try:
+            rw = _write_all_at(fd, 0, orig_raw)
+            os.fsync(fd)
+            rv = _read_exact_at(fd, 0, DEVINFO_SIZE)
+            if rw != DEVINFO_SIZE or rv != orig_raw:
+                restore_note = "WARNING: devinfo rollback verification failed"
+            else:
+                restore_verified = True
+        except OSError as exc:
+            restore_note = f"WARNING: devinfo rollback write/sync failed: {exc}"
+        if restore_verified and write_outcome is not None:
+            write_outcome["state"] = "restored"
+        return restore_note
+
     if devinfo_err is not None:
         # The write may have reached disk even if fsync() or read-back failed.
         # While holding the exclusive lock, confirm the original Boot LUN (if any) is still
@@ -2033,21 +2023,7 @@ def set_active_slot_devinfo_fd(
                     f"{cur_lun_err or f'unexpected value {cur_lun!r}'} (skipped devinfo restore)"
                 )
         if lun_ok_for_restore:
-            restore_note = "devinfo restored"
-            restore_verified = False
-            try:
-                rw = _write_all_at(fd, 0, orig_raw)
-                os.fsync(fd)
-                rv = _read_exact_at(fd, 0, DEVINFO_SIZE)
-                if rw != DEVINFO_SIZE or rv != orig_raw:
-                    restore_note = "WARNING: devinfo rollback verification failed"
-                else:
-                    restore_verified = True
-            except OSError as exc:
-                restore_note = f"WARNING: devinfo rollback write/sync failed: {exc}"
-            if restore_verified and write_outcome is not None:
-                write_outcome["state"] = "restored"
-            return False, f"{devinfo_err}{lun_note}; {restore_note}"
+            return False, f"{devinfo_err}{lun_note}; {_restore_devinfo_orig()}"
         return False, f"{devinfo_err}{lun_note}"
 
     if boot_lun_write_path is not None:
@@ -2078,20 +2054,7 @@ def set_active_slot_devinfo_fd(
                     lun_state_note = f"WARNING: boot_lun restore to {orig_lun} failed ({rb_msg})"
 
             if lun_restored:
-                restore_note = "devinfo restored"
-                restore_verified = False
-                try:
-                    rw = _write_all_at(fd, 0, orig_raw)
-                    os.fsync(fd)
-                    rv = _read_exact_at(fd, 0, DEVINFO_SIZE)
-                    if rw != DEVINFO_SIZE or rv != orig_raw:
-                        restore_note = "WARNING: devinfo rollback verification failed"
-                    else:
-                        restore_verified = True
-                except OSError as exc:
-                    restore_note = f"WARNING: devinfo rollback write/sync failed: {exc}"
-                if restore_verified and write_outcome is not None:
-                    write_outcome["state"] = "restored"
+                restore_note = _restore_devinfo_orig()
             else:
                 restore_note = (
                     f"left devinfo on {slot_to_name(tgt)} because boot_lun state is unconfirmed/divergent"
@@ -2250,26 +2213,39 @@ def mark_bcb_fd(
         f"nb_slot={nb_slot} crc_ok={stored_crc == calc_crc}"
     )
 
-    if magic != BOOT_CTRL_MAGIC or version != BOOT_CTRL_VERSION:
-        print(f"{log_prefix} ERROR: misc BCB magic/version mismatch", file=sys.stderr)
+    parsed, parse_err = parse_bcb_bytes(bytes(raw))
+    if parsed is None:
+        print(f"{log_prefix} ERROR: {parse_err}", file=sys.stderr)
         return 1
-    if stored_crc != calc_crc:
-        print(f"{log_prefix} ERROR: misc BCB CRC mismatch", file=sys.stderr)
-        return 1
-    if nb_slot < 2 or slot >= nb_slot:
-        print(f"{log_prefix} ERROR: invalid slot {slot} for nb_slot={nb_slot}", file=sys.stderr)
+    if slot not in (0, 1) or slot >= parsed["nb_slot"]:
+        print(f"{log_prefix} ERROR: invalid slot {slot} for nb_slot={parsed['nb_slot']}", file=sys.stderr)
         return 1
 
-    slot_off = 12 + (slot * 2)
-    b0 = raw[slot_off]
-    prio = b0 & 0x0F
-    tries = (b0 >> 4) & 0x07
-    ok = bool(b0 & 0x80)
+    slot_state = parsed["slots"][slot_to_name(slot)]
+    prio = slot_state["priority"]
+    tries = slot_state["tries_remaining"]
+    ok = slot_state["successful"]
     print(f"{log_prefix} slot {slot}: priority={prio} tries_remaining={tries} successful_boot={int(ok)}")
+
+    if parsed["active_slot"] != slot:
+        print(
+            f"{log_prefix} ERROR: misc BCB active slot ({parsed['active_slot']}, suffix={parsed['slot_suffix']!r}) "
+            f"does not match booted slot {slot} on {label}",
+            file=sys.stderr,
+        )
+        return 1
+    if prio <= 0 or slot_state["unbootable"]:
+        print(
+            f"{log_prefix} ERROR: misc BCB slot {slot} is unbootable (priority={prio}, tries={tries}, successful={int(ok)}) on {label}",
+            file=sys.stderr,
+        )
+        return 1
 
     if inspect_only or ok:
         return 0
 
+    slot_off = 12 + (slot * 2)
+    b0 = raw[slot_off]
     raw[slot_off] = (b0 & 0x0F) | (1 << 4) | 0x80
     new_crc = zlib.crc32(raw[:28]) & 0xFFFFFFFF
     struct.pack_into("<I", raw, 28, new_crc)
@@ -2295,22 +2271,13 @@ def mark_bcb(
     *,
     log_prefix: str = "[headless-boot-ok]",
 ) -> int:
-    misc = find_unique_part_block_device("misc", boot_device=boot_device, log_prefix=log_prefix)
-    if misc is None:
-        return 1
-
-    fd = os.open(str(misc), _open_flags(writable=not inspect_only))
-    try:
-        st = os.fstat(fd)
-        if not stat.S_ISBLK(st.st_mode):
-            print(f"{log_prefix} ERROR: {misc} is not a block device", file=sys.stderr)
-            return 1
-
-        _lock_fd(fd, shared=inspect_only)
-        return mark_bcb_fd(fd, slot=slot, inspect_only=inspect_only, label=str(misc), log_prefix=log_prefix)
-    finally:
-        _unlock_fd(fd)
-        os.close(fd)
+    return _mark_backend_device(
+        "bcb",
+        boot_device,
+        inspect_only,
+        log_prefix,
+        lambda fd, dev: mark_bcb_fd(fd, slot=slot, inspect_only=inspect_only, label=str(dev), log_prefix=log_prefix),
+    )
 
 
 def set_active_slot_bcb_fd(
@@ -3045,21 +3012,14 @@ def _recover_pre_transition_from_crc(
     return None, None
 
 
-def _detect_gpt_boundary_a(
-    fd: int,
+def _gpt_backup_header_matches_static(
+    parsed_bak_hdr: dict[str, Any],
+    pri_hdr: dict[str, Any],
     *,
-    pri: dict[str, Any],
-    sector_size: int,
     last_disk_lba: int,
-) -> tuple[dict[str, Any] | None, str | None, int]:
-    """Prove Boundary A: primary is valid, backup entry array written before backup header updated."""
-    pri_hdr = pri["hdr"]
-    arr_size = len(pri["entries"])
-    arr_sectors = pri["arr_sectors"]
-    raw_bak_hdr = _read_exact_at(fd, last_disk_lba * sector_size, sector_size)
-    parsed_bak_hdr, _ = _parse_gpt_header_crc_only(raw_bak_hdr, sector_size=sector_size)
-    if parsed_bak_hdr is None:
-        return None, None, -1
+    arr_sectors: int,
+) -> tuple[bool, int]:
+    """Verify backup GPT header static geometry (including Pixel 4 LBA 2 quirk) and return (ok, bak_arr_lba)."""
     canonical_bak_arr_lba = last_disk_lba - arr_sectors
     bak_lba_field = parsed_bak_hdr["partition_entry_lba"]
     bak_lba_valid = (
@@ -3070,17 +3030,61 @@ def _detect_gpt_boundary_a(
             and canonical_bak_arr_lba > pri_hdr["last_usable_lba"]
         )
     )
-    bak_hdr_matches_static = (
+    ok = (
         parsed_bak_hdr["reserved"] == 0
         and parsed_bak_hdr["my_lba"] == last_disk_lba
         and parsed_bak_hdr["alternate_lba"] == 1
         and all(parsed_bak_hdr[k] == pri_hdr[k] for k in _GPT_STATIC_HEADER_KEYS)
         and bak_lba_valid
-        and parsed_bak_hdr["entries_crc32"] == pri_hdr["entries_crc32"]
     )
-    if not bak_hdr_matches_static:
+    if not ok:
+        return False, -1
+    return True, (canonical_bak_arr_lba if bak_lba_field == 2 else bak_lba_field)
+
+
+def _gpt_primary_header_matches_static(
+    parsed_pri_hdr: dict[str, Any],
+    bak_hdr: dict[str, Any],
+    *,
+    last_disk_lba: int,
+    arr_sectors: int,
+) -> bool:
+    """Verify primary GPT header static geometry against a validated backup header."""
+    return (
+        parsed_pri_hdr["reserved"] == 0
+        and parsed_pri_hdr["my_lba"] == 1
+        and parsed_pri_hdr["alternate_lba"] == last_disk_lba
+        and all(parsed_pri_hdr[k] == bak_hdr[k] for k in _GPT_STATIC_HEADER_KEYS)
+        and parsed_pri_hdr["partition_entry_lba"] >= 2
+        and parsed_pri_hdr["partition_entry_lba"] + arr_sectors <= bak_hdr["first_usable_lba"]
+    )
+
+
+def _detect_gpt_boundary_a(
+    fd: int,
+    *,
+    pri: dict[str, Any],
+    sector_size: int,
+    last_disk_lba: int,
+    parsed_bak_hdr: dict[str, Any] | None = None,
+) -> tuple[dict[str, Any] | None, str | None, int]:
+    """Prove Boundary A: primary is valid, backup entry array written before backup header updated."""
+    pri_hdr = pri["hdr"]
+    arr_size = len(pri["entries"])
+    arr_sectors = pri["arr_sectors"]
+    if parsed_bak_hdr is None:
+        raw_bak_hdr = _read_exact_at(fd, last_disk_lba * sector_size, sector_size)
+        parsed_bak_hdr, _ = _parse_gpt_header_crc_only(raw_bak_hdr, sector_size=sector_size)
+    if parsed_bak_hdr is None:
         return None, None, -1
-    bak_arr_lba = canonical_bak_arr_lba if bak_lba_field == 2 else bak_lba_field
+    static_ok, bak_arr_lba = _gpt_backup_header_matches_static(
+        parsed_bak_hdr,
+        pri_hdr,
+        last_disk_lba=last_disk_lba,
+        arr_sectors=arr_sectors,
+    )
+    if not static_ok or parsed_bak_hdr["entries_crc32"] != pri_hdr["entries_crc32"]:
+        return None, None, -1
     raw_bak_entries = _read_exact_at(fd, bak_arr_lba * sector_size, arr_size)
     if len(raw_bak_entries) != arr_size:
         return None, None, -1
@@ -3097,24 +3101,23 @@ def _detect_gpt_boundary_c(
     bak: dict[str, Any],
     sector_size: int,
     last_disk_lba: int,
+    parsed_pri_hdr: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any] | None, str | None, int]:
     """Prove Boundary C: backup is committed, primary entry array matches backup before primary header updated."""
     bak_hdr = bak["hdr"]
     arr_size = len(bak["entries"])
     arr_sectors = bak["arr_sectors"]
-    raw_pri_hdr = _read_exact_at(fd, sector_size, sector_size)
-    parsed_pri_hdr, _ = _parse_gpt_header_crc_only(raw_pri_hdr, sector_size=sector_size)
+    if parsed_pri_hdr is None:
+        raw_pri_hdr = _read_exact_at(fd, sector_size, sector_size)
+        parsed_pri_hdr, _ = _parse_gpt_header_crc_only(raw_pri_hdr, sector_size=sector_size)
     if parsed_pri_hdr is None:
         return None, None, -1
-    pri_hdr_matches_static = (
-        parsed_pri_hdr["reserved"] == 0
-        and parsed_pri_hdr["my_lba"] == 1
-        and parsed_pri_hdr["alternate_lba"] == last_disk_lba
-        and all(parsed_pri_hdr[k] == bak_hdr[k] for k in _GPT_STATIC_HEADER_KEYS)
-        and parsed_pri_hdr["partition_entry_lba"] >= 2
-        and parsed_pri_hdr["partition_entry_lba"] + arr_sectors <= bak_hdr["first_usable_lba"]
-    )
-    if not pri_hdr_matches_static:
+    if not _gpt_primary_header_matches_static(
+        parsed_pri_hdr,
+        bak_hdr,
+        last_disk_lba=last_disk_lba,
+        arr_sectors=arr_sectors,
+    ):
         return None, None, -1
     pri_arr_lba = parsed_pri_hdr["partition_entry_lba"]
     raw_pri_entries = _read_exact_at(fd, pri_arr_lba * sector_size, arr_size)
@@ -3356,7 +3359,7 @@ def mark_gpt_ab_fd(
     bak_arr_lba = last_disk_lba - base_copy["arr_sectors"]
 
     if pri is not None and bak is not None:
-        for k in ("revision", "disk_guid", "first_usable_lba", "last_usable_lba", "num_entries", "entry_size", "header_size"):
+        for k in _GPT_STATIC_HEADER_KEYS:
             if pri["hdr"][k] != bak["hdr"][k]:
                 print(f"{log_prefix} ERROR: primary and backup GPT {k} disagree on {label}", file=sys.stderr)
                 return 1
@@ -3424,35 +3427,13 @@ def mark_gpt_ab_fd(
         parsed_bak_hdr, _ = _parse_gpt_header_crc_only(raw_bak_hdr, sector_size=sector_size)
 
         if parsed_bak_hdr is not None:
-            canonical_bak_arr_lba = last_disk_lba - arr_sectors
-            bak_lba_field = parsed_bak_hdr["partition_entry_lba"]
-            bak_lba_valid = (
-                (bak_lba_field > pri_hdr["last_usable_lba"] and bak_lba_field + arr_sectors <= last_disk_lba)
-                or (
-                    bak_lba_field == 2
-                    and bak_lba_field + arr_sectors <= pri_hdr["first_usable_lba"]
-                    and canonical_bak_arr_lba > pri_hdr["last_usable_lba"]
-                )
+            static_ok, bak_arr_lba = _gpt_backup_header_matches_static(
+                parsed_bak_hdr,
+                pri_hdr,
+                last_disk_lba=last_disk_lba,
+                arr_sectors=arr_sectors,
             )
-            bak_hdr_matches_static = (
-                parsed_bak_hdr["reserved"] == 0
-                and parsed_bak_hdr["my_lba"] == last_disk_lba
-                and parsed_bak_hdr["alternate_lba"] == 1
-                and all(
-                    parsed_bak_hdr[k] == pri_hdr[k]
-                    for k in (
-                        "revision",
-                        "disk_guid",
-                        "first_usable_lba",
-                        "last_usable_lba",
-                        "num_entries",
-                        "entry_size",
-                        "header_size",
-                    )
-                )
-                and bak_lba_valid
-            )
-            if not bak_hdr_matches_static:
+            if not static_ok:
                 print(
                     f"{log_prefix} ERROR: CRC-valid backup GPT header static geometry disagrees with primary on {label}; refusing recovery",
                     file=sys.stderr,
@@ -3464,7 +3445,6 @@ def mark_gpt_ab_fd(
                     file=sys.stderr,
                 )
                 return 1
-            bak_arr_lba = canonical_bak_arr_lba if bak_lba_field == 2 else bak_lba_field
             raw_bak_entries = _read_exact_at(fd, bak_arr_lba * sector_size, arr_size)
             if len(raw_bak_entries) != arr_size:
                 print(f"{log_prefix} ERROR: short read of backup GPT entry array on {label}", file=sys.stderr)
@@ -3510,67 +3490,56 @@ def mark_gpt_ab_fd(
         arr_size = len(bak_entries)
         arr_sectors = bak["arr_sectors"]
 
-        if not (bak_entries[target_off] & GPT_AB_FLAG_SUCCESSFUL):
-            # Also recover Boundary C of an interrupted set_active_slot (backup committed active=slot,
-            # primary entry array already matches backup, primary header still holds CRC-valid pre-switch CRC).
-            if parsed_pri_hdr is None:
-                print(
-                    f"{log_prefix} ERROR: primary GPT invalid ({pri_err}) and backup does not show a committed update for slot {slot} on {label}",
-                    file=sys.stderr,
-                )
-                return 1
-            pri_hdr_matches_static = (
-                parsed_pri_hdr["reserved"] == 0
-                and parsed_pri_hdr["my_lba"] == 1
-                and parsed_pri_hdr["alternate_lba"] == last_disk_lba
-                and all(parsed_pri_hdr[k] == bak_hdr[k] for k in _GPT_STATIC_HEADER_KEYS)
-                and parsed_pri_hdr["partition_entry_lba"] >= 2
-                and parsed_pri_hdr["partition_entry_lba"] + arr_sectors <= bak_hdr["first_usable_lba"]
+        # Always check Boundary C first (covers mark_successful, normal set_active_slot, and
+        # preserve_target_successful=True rollback switches where backup already has successful=1).
+        div_kind: str | None = None
+        if parsed_pri_hdr is not None:
+            _, div_kind, detected_pri_arr_lba = _detect_gpt_boundary_c(
+                fd,
+                bak=bak,
+                sector_size=sector_size,
+                last_disk_lba=last_disk_lba,
+                parsed_pri_hdr=parsed_pri_hdr,
             )
-            if not pri_hdr_matches_static:
-                print(
-                    f"{log_prefix} ERROR: CRC-valid primary GPT header static geometry disagrees with backup on {label}; refusing recovery",
-                    file=sys.stderr,
-                )
-                return 1
-            pri_arr_lba = parsed_pri_hdr["partition_entry_lba"]
-            raw_pri_entries = _read_exact_at(fd, pri_arr_lba * sector_size, arr_size)
-            if raw_pri_entries != bytes(bak_entries):
-                print(
-                    f"{log_prefix} ERROR: primary GPT invalid ({pri_err}) and backup does not show a committed update for slot {slot} on {label}",
-                    file=sys.stderr,
-                )
-                return 1
-            pre_copy, div_kind = _recover_pre_transition_from_crc(bak, parsed_pri_hdr["entries_crc32"])
-            if pre_copy is None or div_kind != "set_active_slot":
-                print(
-                    f"{log_prefix} ERROR: primary GPT invalid ({pri_err}) and backup does not show a committed update for slot {slot} on {label}",
-                    file=sys.stderr,
-                )
-                return 1
+            if div_kind is not None:
+                pri_arr_lba = detected_pri_arr_lba
+
+        if div_kind == "set_active_slot":
             print(
                 f"{log_prefix} recovering interrupted primary GPT header from committed set_active_slot on {label} ({pri_err})"
             )
             new_entries = bytearray(bak_entries)
-            new_entries[target_off] |= GPT_AB_FLAG_SUCCESSFUL
-            primary_needs_repair = True
-            write_backup = True
+            if new_entries[target_off] & GPT_AB_FLAG_SUCCESSFUL:
+                write_backup = False
+                write_primary = True
+            else:
+                new_entries[target_off] |= GPT_AB_FLAG_SUCCESSFUL
+                primary_needs_repair = True
+                write_backup = True
+                write_primary = True
+        elif div_kind == "mark_successful":
+            print(f"{log_prefix} recovering interrupted primary GPT on {label} from committed backup ({pri_err})")
+            new_entries = bytearray(bak_entries)
+            write_backup = False
             write_primary = True
+        elif not (bak_entries[target_off] & GPT_AB_FLAG_SUCCESSFUL):
+            print(
+                f"{log_prefix} ERROR: primary GPT invalid ({pri_err}) and backup does not show a committed update for slot {slot} on {label}",
+                file=sys.stderr,
+            )
+            return 1
         else:
             pre_update_entries = bytearray(bak_entries)
             pre_update_entries[target_off] &= ~GPT_AB_FLAG_SUCCESSFUL
             pre_update_crc = zlib.crc32(pre_update_entries) & 0xFFFFFFFF
 
             if parsed_pri_hdr is not None:
-                pri_hdr_matches_static = (
-                    parsed_pri_hdr["reserved"] == 0
-                    and parsed_pri_hdr["my_lba"] == 1
-                    and parsed_pri_hdr["alternate_lba"] == last_disk_lba
-                    and all(parsed_pri_hdr[k] == bak_hdr[k] for k in _GPT_STATIC_HEADER_KEYS)
-                    and parsed_pri_hdr["partition_entry_lba"] >= 2
-                    and parsed_pri_hdr["partition_entry_lba"] + arr_sectors <= bak_hdr["first_usable_lba"]
-                )
-                if not pri_hdr_matches_static:
+                if not _gpt_primary_header_matches_static(
+                    parsed_pri_hdr,
+                    bak_hdr,
+                    last_disk_lba=last_disk_lba,
+                    arr_sectors=arr_sectors,
+                ):
                     print(
                         f"{log_prefix} ERROR: CRC-valid primary GPT header static geometry disagrees with backup on {label}; refusing recovery",
                         file=sys.stderr,
@@ -3685,46 +3654,21 @@ def mark_gpt_ab(
     *,
     log_prefix: str = "[headless-boot-ok]",
 ) -> int:
-    boot_a = find_unique_part_block_device("boot_a", boot_device=boot_device, log_prefix=log_prefix)
-    boot_b = find_unique_part_block_device("boot_b", boot_device=boot_device, log_prefix=log_prefix)
-    if boot_a is None or boot_b is None:
-        return 1
-
-    disk_a = find_parent_disk_for_part(boot_a)
-    disk_b = find_parent_disk_for_part(boot_b)
-    if disk_a is None or disk_b is None:
-        print(f"{log_prefix} ERROR: could not resolve parent disk for {boot_a}/{boot_b}", file=sys.stderr)
-        return 1
-    if disk_a != disk_b:
-        print(
-            f"{log_prefix} ERROR: boot_a ({disk_a}) and boot_b ({disk_b}) reside on different disks",
-            file=sys.stderr,
-        )
-        return 1
-
-    fd = os.open(str(disk_a), _open_flags(writable=not inspect_only))
-    try:
-        st = os.fstat(fd)
-        if not stat.S_ISBLK(st.st_mode):
-            print(f"{log_prefix} ERROR: {disk_a} is not a block device", file=sys.stderr)
-            return 1
-
-        _lock_fd(fd, shared=inspect_only)
-        sector_size = detect_gpt_sector_size(fd, disk_path=disk_a)
+    def _do_mark(fd: int, disk: pathlib.Path) -> int:
+        sector_size = detect_gpt_sector_size(fd, disk_path=disk)
         if sector_size is None:
-            print(f"{log_prefix} ERROR: could not determine GPT sector size on {disk_a}", file=sys.stderr)
+            print(f"{log_prefix} ERROR: could not determine GPT sector size on {disk}", file=sys.stderr)
             return 1
         return mark_gpt_ab_fd(
             fd,
             slot=slot,
             inspect_only=inspect_only,
             sector_size=sector_size,
-            label=str(disk_a),
+            label=str(disk),
             log_prefix=log_prefix,
         )
-    finally:
-        _unlock_fd(fd)
-        os.close(fd)
+
+    return _mark_backend_device("gpt-ab", boot_device, inspect_only, log_prefix, _do_mark)
 
 
 def set_active_slot_gpt_ab_fd(
@@ -3969,7 +3913,7 @@ def set_active_slot_gpt_ab_fd(
 
 
 # ---------------------------------------------------------------------------
-# Unified High-Level API (inspect, mark_successful, set_active_slot)
+# Unified High-Level API (inspect, set_active_slot)
 # ---------------------------------------------------------------------------
 
 
@@ -4151,77 +4095,6 @@ def inspect(
         os.close(fd)
 
 
-def mark_successful(
-    slot: int | str,
-    *,
-    backend: str,
-    boot_device: str = "",
-    allow_bootloaders: str = "",
-    allow_abl_sha256: str | None = None,
-    allow_xbl_sha256: str | None = None,
-    bootloader: str | None = None,
-    bootloader_status: str = "",
-    abl_sha256: str | None = None,
-    xbl_sha256: str | None = None,
-    allow_unverified_bootloader: bool = False,
-    inspect_only: bool = False,
-    log_prefix: str = "[headless-bootctrl]",
-) -> int:
-    """Mark the booted slot successful on the configured backend."""
-    if backend == "none":
-        return 0
-    if backend not in SUPPORTED_BACKENDS:
-        print(f"{log_prefix} ERROR: unsupported backend '{backend}'", file=sys.stderr)
-        return 1
-    try:
-        slot_idx = normalize_slot(slot)
-    except ValueError as exc:
-        print(f"{log_prefix} ERROR: {exc}", file=sys.stderr)
-        return 1
-
-    if backend in ("devinfo", "gpt-ab", "bcb") and not inspect_only:
-        bl_status = bootloader_status
-        if bootloader is not None:
-            bl = bootloader
-        else:
-            bl, bl_status = read_bootloader_version_detailed(log_prefix=log_prefix)
-        eff_allow_abl = allow_abl_sha256 if allow_abl_sha256 is not None else ""
-        eff_allow_xbl = allow_xbl_sha256 if allow_xbl_sha256 is not None else ""
-        eff_abl_sha = abl_sha256
-        eff_xbl_sha = xbl_sha256
-        if (
-            not bl
-            and bl_status == "absent"
-            and eff_allow_abl.strip()
-            and eff_allow_xbl.strip()
-            and (eff_abl_sha is None or eff_xbl_sha is None)
-        ):
-            eff_abl_sha, eff_xbl_sha, _ = read_active_bootchain_digests(
-                slot_idx,
-                boot_device=boot_device,
-                log_prefix=log_prefix,
-            )
-        bl_ok, bl_reason = check_bootloader_allowlist(
-            allow_bootloaders,
-            bl,
-            allow_unverified=allow_unverified_bootloader,
-            allow_abl_sha256_csv=eff_allow_abl,
-            allow_xbl_sha256_csv=eff_allow_xbl,
-            abl_sha256=eff_abl_sha,
-            xbl_sha256=eff_xbl_sha,
-            bootloader_status=bl_status,
-        )
-        if not bl_ok:
-            print(f"{log_prefix} ERROR: {bl_reason}", file=sys.stderr)
-            return 1
-
-    if backend == "devinfo":
-        return mark_devinfo(slot_idx, boot_device=boot_device, inspect_only=inspect_only, log_prefix=log_prefix)
-    if backend == "gpt-ab":
-        return mark_gpt_ab(slot_idx, boot_device=boot_device, inspect_only=inspect_only, log_prefix=log_prefix)
-    return mark_bcb(slot_idx, boot_device=boot_device, inspect_only=inspect_only, log_prefix=log_prefix)
-
-
 def set_active_slot(
     target_slot: int | str,
     tries: int = 3,
@@ -4307,22 +4180,40 @@ def set_active_slot(
         and eff_allow_abl.strip()
         and eff_allow_xbl.strip()
         and (eff_abl_sha is None or eff_xbl_sha is None)
-        and cur_idx is not None
     ):
-        eff_sysfs_dir = (
-            sys_block.parent.parent
-            if (sys_block.name == "block" and sys_block.parent.name == "class")
-            else pathlib.Path("/sys")
-        )
-        eff_abl_sha, eff_xbl_sha, _ = read_active_bootchain_digests(
-            cur_idx,
-            boot_device=eff_boot_dev,
-            sysfs_dir=eff_sysfs_dir,
-            sys_block=sys_block,
-            dev_root=dev_root,
-            boot_lun_path=boot_lun_path,
-            require_blkdev=require_blkdev,
-        )
+        digest_slot_idx = cur_idx
+        if digest_slot_idx is None:
+            boot_suffix = read_slot_suffix()
+            if boot_suffix in ("_a", "_b"):
+                digest_slot_idx = normalize_slot(boot_suffix)
+        if digest_slot_idx is None:
+            inspected = inspect(
+                eff_backend,
+                boot_device=eff_boot_dev,
+                device_path=device_path,
+                boot_lun_path=boot_lun_path,
+                require_blkdev=require_blkdev,
+                sys_block=sys_block,
+                dev_root=dev_root,
+            )
+            if inspected.get("active_slot") in (0, 1):
+                digest_slot_idx = inspected["active_slot"]
+        if digest_slot_idx is not None:
+            eff_sysfs_dir = (
+                sys_block.parent.parent
+                if (sys_block.name == "block" and sys_block.parent.name == "class")
+                else pathlib.Path("/sys")
+            )
+            eff_abl_sha, eff_xbl_sha, _ = read_active_bootchain_digests(
+                digest_slot_idx,
+                boot_device=eff_boot_dev,
+                sysfs_dir=eff_sysfs_dir,
+                sys_block=sys_block,
+                dev_root=dev_root,
+                disk_path=device_path if (eff_backend == "gpt-ab" and device_path is not None) else None,
+                boot_lun_path=boot_lun_path,
+                require_blkdev=require_blkdev,
+            )
     bl_ok, bl_reason = check_bootloader_allowlist(
         eff_allow_bl,
         bl,

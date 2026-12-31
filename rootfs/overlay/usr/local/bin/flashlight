@@ -45,23 +45,36 @@ try:
 except ImportError:  # Non-POSIX hosts running unit tests
     fcntl = None  # type: ignore[assignment]
 
+for _lib_dir in (
+    pathlib.Path(__file__).resolve().parent.parent / "lib" / "headless-phone",
+    pathlib.Path(__file__).resolve().parent.parent / "lib",
+    pathlib.Path("/usr/lib/headless-phone"),
+    pathlib.Path("/usr/local/lib"),
+):
+    if (_lib_dir / "headless_sysfs.py").is_file():
+        if str(_lib_dir) not in sys.path:
+            sys.path.insert(0, str(_lib_dir))
+        break
+
+import headless_sysfs as _hsys
+
 DEFAULT_DEV_DIR = pathlib.Path("/dev")
 DEFAULT_DEVICE = pathlib.Path("/dev/lwis-flash-lm3644")
 DEFAULT_LEDS_SYSFS = pathlib.Path("/sys/class/leds")
-DEFAULT_LWIS_SYSFS = pathlib.Path("/sys/module/lwis")
+DEFAULT_LWIS_SYSFS = _hsys.DEFAULT_LWIS_SYSFS
 DEFAULT_PIDFILE = pathlib.Path("/run/headless-torch.pid")
 DEFAULT_WATCHDOG_LOCK_DIR = pathlib.Path("/run")
 
 # Google LWIS ioctl ABI (#pragma pack(4) in lwis_commands.h)
-LWIS_CMD_PACKET = 0xC0104C64
-LWIS_CMD_ID_GET_DEVICE_INFO = 0x10000
-LWIS_CMD_ID_DEVICE_ENABLE = 0x10100
-LWIS_CMD_ID_DEVICE_DISABLE = 0x10200
-LWIS_CMD_ID_REG_IO = 0x30000
+LWIS_CMD_PACKET = _hsys.LWIS_CMD_PACKET
+LWIS_CMD_ID_GET_DEVICE_INFO = _hsys.LWIS_CMD_ID_GET_DEVICE_INFO
+LWIS_CMD_ID_DEVICE_ENABLE = _hsys.LWIS_CMD_ID_DEVICE_ENABLE
+LWIS_CMD_ID_DEVICE_DISABLE = _hsys.LWIS_CMD_ID_DEVICE_DISABLE
+LWIS_CMD_ID_REG_IO = _hsys.LWIS_CMD_ID_REG_IO
 
-LWIS_IO_ENTRY_READ = 0
-LWIS_IO_ENTRY_WRITE = 2
-LWIS_IO_ENTRY_SIZE = 40  # int32 type + int32 bid + uint64 offset + uint64 val + 16B union pad
+LWIS_IO_ENTRY_READ = _hsys.LWIS_IO_ENTRY_READ
+LWIS_IO_ENTRY_WRITE = _hsys.LWIS_IO_ENTRY_WRITE
+LWIS_IO_ENTRY_SIZE = _hsys.LWIS_IO_ENTRY_SIZE
 
 # TI LM3644 / LM3644TT I2C registers
 LM3644_REG_ENABLE = 0x01
@@ -114,8 +127,7 @@ def build_enable_reg(led1_pct: int, led2_pct: int) -> int:
 
 def is_lwis_loaded(lwis_sysfs: pathlib.Path | None = None) -> bool:
     """Return True if the Google LWIS driver sysfs entry (/sys/module/lwis) is present."""
-    sysfs = DEFAULT_LWIS_SYSFS if lwis_sysfs is None else lwis_sysfs
-    return sysfs.is_dir()
+    return _hsys.is_lwis_loaded(DEFAULT_LWIS_SYSFS if lwis_sysfs is None else lwis_sysfs)
 
 
 def discover_flash_devices(dev_dir: pathlib.Path | None = None) -> list[pathlib.Path]:
@@ -196,11 +208,7 @@ class LWISFlash:
 
     def _ioctl_pkt(self, buf: bytearray) -> int:
         assert self._fd is not None and fcntl is not None
-        fcntl.ioctl(self._fd, LWIS_CMD_PACKET, buf, True)
-        _cmd_id, ret_code, _next = struct.unpack_from("<IiQ", buf, 0)
-        if ret_code != 0:
-            raise OSError(f"LWIS command failed with ret_code={ret_code}")
-        return ret_code
+        return _hsys.lwis_ioctl_packet(self._fd, buf, ioctl_fn=fcntl.ioctl)
 
     def get_device_info(self) -> dict[str, Any]:
         buf = bytearray(4096)
@@ -226,19 +234,8 @@ class LWISFlash:
 
     def reg_io(self, ops: list[tuple[int, int, int]]) -> list[tuple[int, int]]:
         """Execute batched (op_type, reg_offset, val) I2C register ops."""
-        arr = bytearray()
-        for op_type, offset, val in ops:
-            arr += struct.pack("<iiQQ16x", op_type, 0, offset, val)
-        c_arr = (ctypes.c_ubyte * len(arr)).from_buffer(arr)
-        cmd = bytearray(
-            struct.pack("<IiQIQ", LWIS_CMD_ID_REG_IO, 0, 0, len(ops), ctypes.addressof(c_arr))
-        )
-        self._ioctl_pkt(cmd)
-        results: list[tuple[int, int]] = []
-        for idx in range(len(ops)):
-            _t, _bid, offset, val = struct.unpack_from("<iiQQ", arr, idx * LWIS_IO_ENTRY_SIZE)
-            results.append((offset, val))
-        return results
+        assert self._fd is not None and fcntl is not None
+        return _hsys.lwis_reg_io(self._fd, ops, bid=0, ioctl_fn=fcntl.ioctl)
 
     def read_regs(self, regs: list[int]) -> dict[int, int]:
         pairs = self.reg_io([(LWIS_IO_ENTRY_READ, r, 0) for r in regs])
@@ -272,25 +269,8 @@ class LWISFlash:
         self.write_regs([(LM3644_REG_ENABLE, LM3644_MODE_STANDBY)])
 
 
-def _read_sysfs_text(path: pathlib.Path) -> str | None:
-    try:
-        raw_bytes = path.read_bytes()
-        if not raw_bytes:
-            return None
-        val = raw_bytes.decode("utf-8", errors="replace").strip()
-        return val if val else None
-    except (OSError, TypeError, AttributeError):
-        return None
-
-
-def _read_sysfs_int(path: pathlib.Path) -> int | None:
-    raw = _read_sysfs_text(path)
-    if raw is None:
-        return None
-    try:
-        return int(raw, 0)
-    except ValueError:
-        return None
+_read_sysfs_text = _hsys.read_sysfs_text
+_read_sysfs_int = _hsys.read_sysfs_int
 
 
 def find_sysfs_flash_led(leds_sysfs: pathlib.Path = DEFAULT_LEDS_SYSFS) -> pathlib.Path | None:
@@ -301,20 +281,16 @@ def find_sysfs_flash_led(leds_sysfs: pathlib.Path = DEFAULT_LEDS_SYSFS) -> pathl
         cand = leds_sysfs / preferred
         if cand.is_dir() and (cand / "brightness").exists():
             return cand
-    entries = sorted(e for e in leds_sysfs.iterdir() if e.is_dir() and (e / "brightness").exists())
-    for entry in entries:
+    substr_match: pathlib.Path | None = None
+    for entry in sorted(e for e in leds_sysfs.iterdir() if e.is_dir() and (e / "brightness").exists()):
         lname = entry.name.lower()
         if lname == "vibrator" or lname.startswith("rgb:") or (entry / "multi_intensity").exists():
             continue
-        if lname.endswith(":flash") or lname.endswith(":torch"):
+        if lname.endswith((":flash", ":torch")):
             return entry
-    for entry in entries:
-        lname = entry.name.lower()
-        if lname == "vibrator" or lname.startswith("rgb:") or (entry / "multi_intensity").exists():
-            continue
-        if "flash" in lname or "torch" in lname:
-            return entry
-    return None
+        if substr_match is None and ("flash" in lname or "torch" in lname):
+            substr_match = entry
+    return substr_match
 
 
 def find_sysfs_rgb_led(leds_sysfs: pathlib.Path = DEFAULT_LEDS_SYSFS) -> pathlib.Path | None:
@@ -523,7 +499,16 @@ def _acquire_watchdog_lock(
     replacement handoffs within one shared deadline). Returns `(fd, stopped_any)`.
     """
     if fcntl is None:
-        stopped = _stop_existing_led_holder(lock_path, timeout_s=timeout_s) if stop_holders else False
+        stopped = (
+            _stop_existing_holder_unlocked(
+                lock_path,
+                timeout_s=timeout_s,
+                unlink_stale=False,
+                label="LED torch holder",
+            )
+            if stop_holders
+            else False
+        )
         return None, stopped
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     base_flags = getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NONBLOCK", 0)
@@ -1001,13 +986,20 @@ class SysfsFlash:
         if exc_type is None and teardown_err is not None:
             raise OSError(f"torch hardware shutoff failed: {teardown_err}") from teardown_err
 
-    def start_watchdog(self, duration: float | None = None, *, stop_holders: bool = False) -> None:
+    def start_watchdog(
+        self,
+        duration: float | None = None,
+        *,
+        grace_s: float = 0.5,
+        stop_holders: bool = False,
+    ) -> None:
         if self._watchdog is not None:
             return
         dur = self._watchdog_duration if duration is None else duration
         wd = SysfsTorchWatchdog(
             self.led_dir,
             duration=dur,
+            grace_s=grace_s,
             lock_path=self.watchdog_lock_path,
             stop_holders=stop_holders,
         )
@@ -1041,6 +1033,9 @@ class SysfsFlash:
         }
 
     def set_torch(self, led1_pct: int, led2_pct: int) -> dict[str, Any]:
+        for val in (led1_pct, led2_pct):
+            if val < 0 or val > 100:
+                raise ValueError(f"brightness percent must be in 0..100, got {val}")
         pct = max(led1_pct, led2_pct)
         raw_val = pct_to_sysfs_brightness(pct, self.max_brightness)
         if raw_val > 0:
@@ -1078,7 +1073,7 @@ def _open_flash_backend(args: argparse.Namespace) -> LWISFlash | SysfsFlash:
     """Select TI LM3644 LWIS backend or Linux LED class sysfs backend."""
     if args.device:
         dev = pathlib.Path(args.device)
-        if dev.is_dir() and (dev / "brightness").exists():
+        if dev.is_dir():
             return SysfsFlash(dev)
         return LWISFlash(dev)
     discovered = discover_flash_devices()
@@ -1101,17 +1096,8 @@ def _validate_duration(duration: float) -> float:
 
 def _read_proc_starttime(pid: int) -> str | None:
     """Return kernel process starttime ticks (field 22 of /proc/<pid>/stat)."""
-    try:
-        stat_txt = pathlib.Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return None
-    rparen = stat_txt.rfind(")")
-    if rparen < 0:
-        return None
-    rest = stat_txt[rparen + 2 :].split()
-    if len(rest) < 20:
-        return None
-    return rest[19]
+    val = _hsys.read_proc_starttime(pid)
+    return str(val) if val is not None else None
 
 
 def _is_torch_holder_process(pid: int, expected_start: str | None) -> bool:
@@ -1137,31 +1123,8 @@ def _is_torch_holder_process(pid: int, expected_start: str | None) -> bool:
 def _pidfile_lock(pidfile: pathlib.Path, *, nonblocking: bool = False) -> Iterator[bool]:
     """Serialize pidfile reads/writes with an exclusive flock on a sibling lockfile."""
     lock_path = pidfile.parent / f".{pidfile.name}.lock"
-    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
-    fd = os.open(str(lock_path), flags, 0o600)
-    locked = False
-    try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
-            raise RuntimeError(f"refusing non-regular lock file {lock_path}")
-        if fcntl is not None:
-            mode = fcntl.LOCK_EX | (fcntl.LOCK_NB if nonblocking else 0)
-            try:
-                fcntl.flock(fd, mode)
-                locked = True
-            except BlockingIOError:
-                yield False
-                return
-        else:
-            locked = True
-        yield True
-    finally:
-        if fcntl is not None and locked:
-            try:
-                fcntl.flock(fd, fcntl.LOCK_UN)
-            except OSError:
-                pass
-        os.close(fd)
+    with _hsys.file_lock(lock_path, blocking=not nonblocking, raise_on_busy=False) as acquired:
+        yield acquired
 
 
 def _read_pidfile_entry(pidfile: pathlib.Path) -> tuple[int, str | None] | None:
@@ -1190,28 +1153,7 @@ def _read_pidfile_entry(pidfile: pathlib.Path) -> tuple[int, str | None] | None:
 
 def _write_pidfile_entry(pidfile: pathlib.Path, pid: int) -> None:
     start = _read_proc_starttime(pid) or ""
-    payload = f"{pid} {start}\n".encode("utf-8")
-    tmp = pidfile.parent / f".{pidfile.name}.{pid}.{time.monotonic_ns()}.tmp"
-    flags = os.O_CREAT | os.O_WRONLY | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
-    fd = os.open(str(tmp), flags, 0o600)
-    try:
-        try:
-            view = memoryview(payload)
-            written = 0
-            while written < len(payload):
-                n = os.write(fd, view[written:])
-                if n <= 0:
-                    raise OSError("short write to torch pidfile")
-                written += n
-        finally:
-            os.close(fd)
-        os.replace(tmp, pidfile)
-    except BaseException:
-        try:
-            tmp.unlink(missing_ok=True)
-        except OSError:
-            pass
-        raise
+    _hsys.atomic_write_bytes(pidfile, f"{pid} {start}\n".encode("utf-8"), mode=0o600)
 
 
 def _remove_own_pidfile(pidfile: pathlib.Path, pid: int) -> None:
@@ -1226,66 +1168,47 @@ def _remove_own_pidfile(pidfile: pathlib.Path, pid: int) -> None:
         pass
 
 
-def _stop_existing_holder_unlocked(pidfile: pathlib.Path, *, timeout_s: float = 2.0) -> bool:
-    """Stop any verified running torch holder (caller must hold _pidfile_lock)."""
+def _stop_existing_holder_unlocked(
+    pidfile: pathlib.Path,
+    *,
+    timeout_s: float = 2.0,
+    unlink_stale: bool = True,
+    label: str = "torch holder",
+) -> bool:
+    """Stop any verified running torch holder recorded in `pidfile`."""
     entry = _read_pidfile_entry(pidfile)
     if entry is None:
-        try:
-            if pidfile.exists() and not pidfile.is_symlink():
-                pidfile.unlink(missing_ok=True)
-        except OSError:
-            pass
+        if unlink_stale:
+            try:
+                if pidfile.exists() and not pidfile.is_symlink():
+                    pidfile.unlink(missing_ok=True)
+            except OSError:
+                pass
         return False
     pid, start = entry
     if not _is_torch_holder_process(pid, start):
-        pidfile.unlink(missing_ok=True)
-        return False
-    try:
-        os.kill(pid, signal.SIGTERM)
-    except ProcessLookupError:
-        pidfile.unlink(missing_ok=True)
-        return False
-    deadline = time.monotonic() + max(0.0, timeout_s)
-    while time.monotonic() < deadline:
-        if not _is_torch_holder_process(pid, start):
+        if unlink_stale:
             pidfile.unlink(missing_ok=True)
-            return True
-        time.sleep(0.05)
-    if not _is_torch_holder_process(pid, start):
-        pidfile.unlink(missing_ok=True)
-        return True
-    raise TimeoutError(
-        f"timed out waiting for existing torch holder (pid={pid}) to exit; preserving {pidfile}"
-    )
-
-
-def _stop_existing_holder(pidfile: pathlib.Path) -> bool:
-    with _pidfile_lock(pidfile):
-        return _stop_existing_holder_unlocked(pidfile)
-
-
-def _stop_existing_led_holder(lock_path: pathlib.Path, *, timeout_s: float = 2.0) -> bool:
-    """Stop any verified running torch holder recorded in the per-LED watchdog lock file."""
-    entry = _read_pidfile_entry(lock_path)
-    if entry is None:
-        return False
-    pid, start = entry
-    if not _is_torch_holder_process(pid, start):
         return False
     try:
         os.kill(pid, signal.SIGTERM)
     except ProcessLookupError:
+        if unlink_stale:
+            pidfile.unlink(missing_ok=True)
         return False
     deadline = time.monotonic() + max(0.0, timeout_s)
     while time.monotonic() < deadline:
         if not _is_torch_holder_process(pid, start):
+            if unlink_stale:
+                pidfile.unlink(missing_ok=True)
             return True
         time.sleep(0.05)
     if not _is_torch_holder_process(pid, start):
+        if unlink_stale:
+            pidfile.unlink(missing_ok=True)
         return True
-    raise TimeoutError(
-        f"timed out waiting for existing LED torch holder (pid={pid}) to exit ({lock_path})"
-    )
+    suffix = f"; preserving {pidfile}" if unlink_stale else f" ({pidfile})"
+    raise TimeoutError(f"timed out waiting for existing {label} (pid={pid}) to exit{suffix}")
 
 
 def _resolve_led_levels(args: argparse.Namespace) -> tuple[int, int]:
@@ -1405,6 +1328,44 @@ def cmd_info(args: argparse.Namespace) -> int:
 cmd_status = cmd_info
 
 
+@contextlib.contextmanager
+def _stop_signals() -> Iterator[Any]:
+    """Install SIGINT/SIGTERM/SIGHUP handlers and yield a `is_stopped()` predicate."""
+    stop = False
+
+    def _on_signal(_signum: int, _frame: Any) -> None:
+        nonlocal stop
+        stop = True
+
+    prev_handlers: list[tuple[int, Any]] = []
+    for sig_name in ("SIGINT", "SIGTERM", "SIGHUP"):
+        sig = getattr(signal, sig_name, None)
+        if sig is not None:
+            prev_handlers.append((sig, signal.signal(sig, _on_signal)))
+    try:
+        yield (lambda: stop)
+    finally:
+        for sig, prev in prev_handlers:
+            signal.signal(sig, prev)
+
+
+def _prepare_torch_backend_locked(
+    flash: LWISFlash | SysfsFlash,
+    pidfile: pathlib.Path,
+    *,
+    watchdog_duration: float,
+    watchdog_grace_s: float = 0.5,
+) -> None:
+    """Stop any existing holder, enable backend, read LM3644 chip_id, and start sysfs watchdog."""
+    _stop_existing_holder_unlocked(pidfile)
+    flash.device_enable()
+    if hasattr(flash, "read_regs"):
+        regs = flash.read_regs([LM3644_REG_DEVICE_ID])
+        flash.chip_id = regs[LM3644_REG_DEVICE_ID] & 0x07
+    if isinstance(flash, SysfsFlash):
+        flash.start_watchdog(duration=watchdog_duration, grace_s=watchdog_grace_s, stop_holders=True)
+
+
 def cmd_on(args: argparse.Namespace) -> int:
     _validate_duration(args.duration)
     led1_pct, led2_pct = _resolve_led_levels(args)
@@ -1453,84 +1414,65 @@ def cmd_on(args: argparse.Namespace) -> int:
         except OSError:
             pass
 
-    stop = False
-
-    def _on_signal(_signum: int, _frame: Any) -> None:
-        nonlocal stop
-        stop = True
-
-    prev_handlers: list[tuple[int, Any]] = []
-    for sig_name in ("SIGINT", "SIGTERM", "SIGHUP"):
-        sig = getattr(signal, sig_name, None)
-        if sig is not None:
-            prev_handlers.append((sig, signal.signal(sig, _on_signal)))
-
     my_pid = os.getpid()
     registered = False
-    try:
-        with _open_flash_backend(args) as flash:
-            with _pidfile_lock(pidfile):
-                _stop_existing_holder_unlocked(pidfile)
-                flash.device_enable()
-                if hasattr(flash, "read_regs"):
-                    regs = flash.read_regs([LM3644_REG_DEVICE_ID])
-                    flash.chip_id = regs[LM3644_REG_DEVICE_ID] & 0x07
-                if isinstance(flash, SysfsFlash):
-                    flash.start_watchdog(duration=args.duration, stop_holders=True)
-                if stop:
-                    if ready_w >= 0:
-                        os.write(ready_w, b"ERR:interrupted\n")
-                        os.close(ready_w)
-                        ready_w = -1
-                    return 0
-                state = flash.set_torch(led1_pct, led2_pct)
-                _write_pidfile_entry(pidfile, my_pid)
-                registered = True
+    with _stop_signals() as is_stopped:
+        try:
+            with _open_flash_backend(args) as flash:
+                with _pidfile_lock(pidfile):
+                    _prepare_torch_backend_locked(flash, pidfile, watchdog_duration=args.duration)
+                    if is_stopped():
+                        if ready_w >= 0:
+                            os.write(ready_w, b"ERR:interrupted\n")
+                            os.close(ready_w)
+                            ready_w = -1
+                        return 0
+                    state = flash.set_torch(led1_pct, led2_pct)
+                    _write_pidfile_entry(pidfile, my_pid)
+                    registered = True
+                if ready_w >= 0:
+                    os.write(ready_w, f"OK:{my_pid}\n".encode("utf-8"))
+                    os.close(ready_w)
+                    ready_w = -1
+                if not args.daemon:
+                    if args.json:
+                        print(json.dumps({"status": "on", **state}), flush=True)
+                    elif state.get("backend") == "sysfs":
+                        print(
+                            f"Torch ON ({state['led']}): {state['brightness_pct']}% "
+                            f"(raw {state['brightness_raw']}/{state['max_brightness']})",
+                            flush=True,
+                        )
+                    else:
+                        print(
+                            f"Torch ON: led1={led1_pct}% ({state['led1_ma']} mA), "
+                            f"led2={led2_pct}% ({state['led2_ma']} mA)",
+                            flush=True,
+                        )
+                deadline = time.monotonic() + args.duration if args.duration > 0 else None
+                while not is_stopped():
+                    if deadline is not None and time.monotonic() >= deadline:
+                        break
+                    time.sleep(0.05)
+        except BaseException as exc:
             if ready_w >= 0:
-                os.write(ready_w, f"OK:{my_pid}\n".encode("utf-8"))
-                os.close(ready_w)
+                try:
+                    os.write(ready_w, f"ERR:{exc}\n".encode("utf-8"))
+                except OSError:
+                    pass
+                try:
+                    os.close(ready_w)
+                except OSError:
+                    pass
                 ready_w = -1
-            if not args.daemon:
-                if args.json:
-                    print(json.dumps({"status": "on", **state}), flush=True)
-                elif state.get("backend") == "sysfs":
-                    print(
-                        f"Torch ON ({state['led']}): {state['brightness_pct']}% "
-                        f"(raw {state['brightness_raw']}/{state['max_brightness']})",
-                        flush=True,
-                    )
-                else:
-                    print(
-                        f"Torch ON: led1={led1_pct}% ({state['led1_ma']} mA), "
-                        f"led2={led2_pct}% ({state['led2_ma']} mA)",
-                        flush=True,
-                    )
-            deadline = time.monotonic() + args.duration if args.duration > 0 else None
-            while not stop:
-                if deadline is not None and time.monotonic() >= deadline:
-                    break
-                time.sleep(0.05)
-    except BaseException as exc:
-        if ready_w >= 0:
-            try:
-                os.write(ready_w, f"ERR:{exc}\n".encode("utf-8"))
-            except OSError:
-                pass
-            try:
-                os.close(ready_w)
-            except OSError:
-                pass
-            ready_w = -1
-        if args.daemon:
+            if args.daemon:
+                if registered:
+                    _remove_own_pidfile(pidfile, my_pid)
+                os._exit(1)
+            raise
+        finally:
             if registered:
                 _remove_own_pidfile(pidfile, my_pid)
-            os._exit(1)
-        raise
-    finally:
-        if registered:
-            _remove_own_pidfile(pidfile, my_pid)
-        for sig, prev in prev_handlers:
-            signal.signal(sig, prev)
     return 0
 
 
@@ -1567,53 +1509,40 @@ def cmd_blink(args: argparse.Namespace) -> int:
         raise ValueError("at least one LED brightness must be > 0")
     pidfile = pathlib.Path(args.pidfile)
 
-    stop = False
-
-    def _on_signal(_signum: int, _frame: Any) -> None:
-        nonlocal stop
-        stop = True
-
-    prev_handlers: list[tuple[int, Any]] = []
-    for sig_name in ("SIGINT", "SIGTERM", "SIGHUP"):
-        sig = getattr(signal, sig_name, None)
-        if sig is not None:
-            prev_handlers.append((sig, signal.signal(sig, _on_signal)))
-
-    def _sleep_interruptible(sec: float) -> None:
-        end = time.monotonic() + sec
-        while not stop and time.monotonic() < end:
-            time.sleep(min(0.05, max(0.0, end - time.monotonic())))
-
     my_pid = os.getpid()
     registered = False
     completed = 0
-    try:
-        with _open_flash_backend(args) as flash:
-            with _pidfile_lock(pidfile):
-                _stop_existing_holder_unlocked(pidfile)
-                flash.device_enable()
-                if hasattr(flash, "read_regs"):
-                    regs = flash.read_regs([LM3644_REG_DEVICE_ID])
-                    flash.chip_id = regs[LM3644_REG_DEVICE_ID] & 0x07
-                if isinstance(flash, SysfsFlash):
+    with _stop_signals() as is_stopped:
+        def _sleep_interruptible(sec: float) -> None:
+            end = time.monotonic() + sec
+            while not is_stopped() and time.monotonic() < end:
+                time.sleep(min(0.05, max(0.0, end - time.monotonic())))
+
+        try:
+            with _open_flash_backend(args) as flash:
+                with _pidfile_lock(pidfile):
                     blink_duration = (args.count * args.on_ms + max(0, args.count - 1) * args.off_ms) / 1000.0
-                    flash.start_watchdog(duration=blink_duration, stop_holders=True)
-                _write_pidfile_entry(pidfile, my_pid)
-                registered = True
-            for i in range(args.count):
-                if stop:
-                    break
-                flash.set_torch(led1_pct, led2_pct)
-                _sleep_interruptible(args.on_ms / 1000.0)
-                flash.set_off()
-                completed += 1
-                if i + 1 < args.count and not stop:
-                    _sleep_interruptible(args.off_ms / 1000.0)
-    finally:
-        if registered:
-            _remove_own_pidfile(pidfile, my_pid)
-        for sig, prev in prev_handlers:
-            signal.signal(sig, prev)
+                    blink_grace_s = max(0.5, 0.5 + args.count * 0.1)
+                    _prepare_torch_backend_locked(
+                        flash,
+                        pidfile,
+                        watchdog_duration=blink_duration,
+                        watchdog_grace_s=blink_grace_s,
+                    )
+                    _write_pidfile_entry(pidfile, my_pid)
+                    registered = True
+                for i in range(args.count):
+                    if is_stopped():
+                        break
+                    flash.set_torch(led1_pct, led2_pct)
+                    _sleep_interruptible(args.on_ms / 1000.0)
+                    flash.set_off()
+                    completed += 1
+                    if i + 1 < args.count and not is_stopped():
+                        _sleep_interruptible(args.off_ms / 1000.0)
+        finally:
+            if registered:
+                _remove_own_pidfile(pidfile, my_pid)
     if args.json:
         print(json.dumps({"status": "done", "count": completed, "led1_pct": led1_pct, "led2_pct": led2_pct}))
     else:

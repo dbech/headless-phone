@@ -23,7 +23,6 @@ from __future__ import annotations
 import argparse
 import ctypes
 import dataclasses
-import errno
 import glob
 import json
 import mmap
@@ -38,10 +37,8 @@ import stat
 import struct
 import subprocess
 import sys
-import termios
 import threading
 import time
-import tty
 import urllib.error
 import urllib.request
 from typing import Any
@@ -50,10 +47,23 @@ try:
     import fcntl
     import grp
     import pwd
+    import termios
+    import tty
 except ImportError:  # Non-POSIX hosts running unit tests
     fcntl = None  # type: ignore[assignment]
     grp = None  # type: ignore[assignment]
     pwd = None  # type: ignore[assignment]
+    termios = None  # type: ignore[assignment]
+    tty = None  # type: ignore[assignment]
+
+_THIS_DIR = str(pathlib.Path(__file__).resolve().parent)
+if _THIS_DIR not in sys.path:
+    sys.path.insert(0, _THIS_DIR)
+
+import kismet_config as _kismet_config
+
+_NO_REDIRECT_OPENER = _kismet_config.NO_REDIRECT_OPENER
+_SignalSafeWake = _kismet_config.SignalSafeWake
 
 DEFAULT_KISMET_URL = "http://127.0.0.1:2501"
 DEFAULT_LOG_DIR = pathlib.Path("/var/lib/headless-kismet/logs")
@@ -222,45 +232,12 @@ def sanitize_display_text(text: str, max_len: int = 48) -> str:
 
 
 def load_api_key(api_key: str | None, api_key_file: pathlib.Path | None) -> str | None:
-    """Read an optional Kismet API key without following symlinks."""
+    """Read an optional Kismet API key without following symlinks or blocking on FIFOs."""
     if api_key and api_key.strip():
         return api_key.strip()
     if not api_key_file:
         return None
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-    try:
-        fd = os.open(str(api_key_file), flags)
-    except OSError:
-        return None
-    try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode) or st.st_size > 4096:
-            return None
-        # When running as root, refuse to load credentials owned by non-root accounts.
-        if hasattr(os, "geteuid") and os.geteuid() == 0 and st.st_uid != 0:
-            return None
-        with os.fdopen(fd, "r", encoding="utf-8", errors="replace") as fh:
-            fd = -1
-            key = fh.read(4096).strip()
-            return key if key else None
-    except OSError:
-        return None
-    finally:
-        if fd >= 0:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
-
-
-class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
-    """Reject HTTP redirects so API credentials are never forwarded cross-origin."""
-
-    def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> Any:
-        raise urllib.error.HTTPError(req.full_url, code, f"redirect refused ({msg})", headers, fp)
-
-
-_NO_REDIRECT_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirectHandler())
+    return _kismet_config.read_trusted_token(api_key_file)
 
 
 def _http_get_json(
@@ -387,6 +364,18 @@ def poll_kismet_api(
     return snap
 
 
+def _effective_db_mtime(db_path: pathlib.Path, base_mtime: float) -> float:
+    """Return latest mtime across a SQLite DB and its non-symlink `-wal` sibling."""
+    wal_path = pathlib.Path(f"{db_path}-wal")
+    try:
+        wst = os.lstat(wal_path)
+        if stat.S_ISREG(wst.st_mode) and wst.st_mtime > base_mtime:
+            return wst.st_mtime
+    except OSError:
+        pass
+    return base_mtime
+
+
 def find_latest_kismet_db(log_dir: pathlib.Path) -> pathlib.Path | None:
     """Locate the newest non-symlink `.kismet` database inside `log_dir`."""
     try:
@@ -405,15 +394,14 @@ def find_latest_kismet_db(log_dir: pathlib.Path) -> pathlib.Path | None:
 
     for p in entries:
         try:
-            if p.is_symlink():
-                continue
             st = os.lstat(p)
             if not stat.S_ISREG(st.st_mode):
                 continue
             if p.resolve().parent != resolved_root:
                 continue
-            if st.st_mtime > newest_mtime:
-                newest_mtime = st.st_mtime
+            eff_mtime = _effective_db_mtime(p, st.st_mtime)
+            if eff_mtime > newest_mtime:
+                newest_mtime = eff_mtime
                 newest_path = p
         except OSError:
             continue
@@ -439,7 +427,7 @@ def poll_kismet_sqlite(
         st = os.lstat(db_path)
         if not stat.S_ISREG(st.st_mode):
             return None
-        mtime = st.st_mtime
+        mtime = _effective_db_mtime(db_path, st.st_mtime)
     except OSError:
         return None
 
@@ -547,9 +535,8 @@ def _resolve_unprivileged_credentials(sqlite_user: str) -> tuple[int, int, list[
     if grp is not None:
         try:
             kgrp = grp.getgrnam("kismet")
-            if kgrp.gr_gid != 0 and (sqlite_user in kgrp.gr_mem or kgrp.gr_gid == primary_gid):
-                if kgrp.gr_gid != primary_gid:
-                    extra_gids.append(kgrp.gr_gid)
+            if kgrp.gr_gid != 0 and kgrp.gr_gid != primary_gid and sqlite_user in kgrp.gr_mem:
+                extra_gids.append(kgrp.gr_gid)
         except KeyError:
             pass
     return pw.pw_uid, primary_gid, extra_gids
@@ -725,6 +712,7 @@ class RgbLedController:
         self.led_dir = self._find_rgb_led(leds_sysfs) if enabled else None
         self.available = self.led_dir is not None and bool(self._flashlight)
         self._last_cmd: tuple[int, int, int, int] | None = None
+        self._lock = threading.Lock()
 
     @staticmethod
     def _find_rgb_led(leds_sysfs: pathlib.Path) -> pathlib.Path | None:
@@ -739,34 +727,35 @@ class RgbLedController:
         return None
 
     def set_color(self, r: int, g: int, b: int, brightness: int = 20) -> bool:
-        if not self.available or self.quiet or not self._flashlight:
-            return False
-        key = (r, g, b, brightness)
-        if key == self._last_cmd:
-            return True
-        try:
-            proc = subprocess.run(
-                [
-                    self._flashlight,
-                    "rgb",
-                    "set",
-                    f"{r},{g},{b}",
-                    "--brightness",
-                    str(max(0, min(100, int(brightness)))),
-                ],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=3,
-                check=False,
-            )
-            if proc.returncode == 0:
-                self._last_cmd = key
+        with self._lock:
+            if not self.available or self.quiet or not self._flashlight:
+                return False
+            key = (r, g, b, brightness)
+            if key == self._last_cmd:
                 return True
-        except (OSError, subprocess.SubprocessError):
-            pass
-        return False
+            try:
+                proc = subprocess.run(
+                    [
+                        self._flashlight,
+                        "rgb",
+                        "set",
+                        f"{r},{g},{b}",
+                        "--brightness",
+                        str(max(0, min(100, int(brightness)))),
+                    ],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=3,
+                    check=False,
+                )
+                if proc.returncode == 0:
+                    self._last_cmd = key
+                    return True
+            except (OSError, subprocess.SubprocessError):
+                pass
+            return False
 
-    def off(self) -> None:
+    def _off_locked(self) -> None:
         if not self.available or not self._flashlight:
             return
         self._last_cmd = None
@@ -781,11 +770,16 @@ class RgbLedController:
         except (OSError, subprocess.SubprocessError):
             pass
 
+    def off(self) -> None:
+        with self._lock:
+            self._off_locked()
+
     def toggle_quiet(self) -> bool:
-        self.quiet = not self.quiet
-        if self.quiet:
-            self.off()
-        return self.quiet
+        with self._lock:
+            self.quiet = not self.quiet
+            if self.quiet:
+                self._off_locked()
+            return self.quiet
 
 
 # Compact 5x7 monochrome bitmap font for printable ASCII (zero external libs).
@@ -865,10 +859,6 @@ class PixelCanvas:
         self.height = max(1, int(height))
         self.pixels = bytearray(self.width * self.height)
 
-    def set_px(self, x: int, y: int, val: int = 1) -> None:
-        if 0 <= x < self.width and 0 <= y < self.height:
-            self.pixels[y * self.width + x] = 1 if val else 0
-
     def fill_rect(self, x: int, y: int, w: int, h: int, val: int = 1) -> None:
         x0 = max(0, x)
         y0 = max(0, y)
@@ -897,43 +887,36 @@ class PixelCanvas:
                         self.fill_rect(cx + col_idx * sc, y + row_idx * sc, sc, sc, val)
             cx += 6 * sc
 
-    def to_ppm_bytes(self, *, dark_theme: bool = True) -> bytes:
-        bg = bytes((10, 12, 16)) if dark_theme else bytes((242, 240, 232))
-        fg = bytes((232, 246, 255)) if dark_theme else bytes((18, 20, 24))
+    def to_ppm_bytes(self) -> bytes:
+        bg = bytes((10, 12, 16))
+        fg = bytes((232, 246, 255))
         out = bytearray(f"P6\n{self.width} {self.height}\n255\n".encode("ascii"))
         for p in self.pixels:
             out.extend(fg if p else bg)
         return bytes(out)
 
-    def to_xrgb8888(self, *, stride: int | None = None, dark_theme: bool = True, bgr: bool = False) -> bytes:
-        row_bytes = stride if stride is not None else self.width * 4
-        if bgr:
-            bg = struct.pack("<I", 0x00100C0A if dark_theme else 0x00E8F0F2)
-            fg = struct.pack("<I", 0x00FFF6E8 if dark_theme else 0x00181412)
-        else:
-            bg = struct.pack("<I", 0x000A0C10 if dark_theme else 0x00F2F0E8)
-            fg = struct.pack("<I", 0x00E8F6FF if dark_theme else 0x00121418)
+    def _pack_rows(self, bg: bytes, fg: bytes, row_bytes: int) -> bytes:
+        bpp = len(bg)
         buf = bytearray(row_bytes * self.height)
         for y in range(self.height):
             src_off = y * self.width
             dst_off = y * row_bytes
             for x in range(self.width):
                 px = fg if self.pixels[src_off + x] else bg
-                buf[dst_off + x * 4 : dst_off + x * 4 + 4] = px
+                buf[dst_off + x * bpp : dst_off + (x + 1) * bpp] = px
         return bytes(buf)
 
-    def to_rgb565(self, *, stride: int | None = None, dark_theme: bool = True) -> bytes:
+    def to_xrgb8888(self, *, stride: int | None = None, bgr: bool = False) -> bytes:
+        row_bytes = stride if stride is not None else self.width * 4
+        if bgr:
+            bg, fg = struct.pack("<I", 0x00100C0A), struct.pack("<I", 0x00FFF6E8)
+        else:
+            bg, fg = struct.pack("<I", 0x000A0C10), struct.pack("<I", 0x00E8F6FF)
+        return self._pack_rows(bg, fg, row_bytes)
+
+    def to_rgb565(self, *, stride: int | None = None) -> bytes:
         row_bytes = stride if stride is not None else self.width * 2
-        bg = struct.pack("<H", 0x0862 if dark_theme else 0xF79D)
-        fg = struct.pack("<H", 0xE7BF if dark_theme else 0x10A3)
-        buf = bytearray(row_bytes * self.height)
-        for y in range(self.height):
-            src_off = y * self.width
-            dst_off = y * row_bytes
-            for x in range(self.width):
-                px = fg if self.pixels[src_off + x] else bg
-                buf[dst_off + x * 2 : dst_off + x * 2 + 2] = px
-        return bytes(buf)
+        return self._pack_rows(struct.pack("<H", 0x0862), struct.pack("<H", 0xE7BF), row_bytes)
 
 
 def parse_drm_mode_geometry(mode_bytes: bytes) -> tuple[int, int]:
@@ -1123,6 +1106,24 @@ class DisplayBackend:
                     pass
             return False
 
+    @staticmethod
+    def _cleanup_drm(fd: int, fb_id: int, handle: int) -> None:
+        if fcntl is not None:
+            if fb_id:
+                try:
+                    fcntl.ioctl(fd, DRM_IOCTL_MODE_RMFB, bytearray(struct.pack("<I", fb_id)))
+                except OSError:
+                    pass
+            if handle:
+                try:
+                    fcntl.ioctl(fd, DRM_IOCTL_MODE_DESTROY_DUMB, bytearray(struct.pack("<I", handle)))
+                except OSError:
+                    pass
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
     def _try_open_drm(self, drm_glob: str) -> bool:
         for card in sorted(glob.glob(drm_glob)):
             fd = -1
@@ -1176,30 +1177,9 @@ class DisplayBackend:
                 self.height = h
                 self.kind = f"drm:{card}"
                 return True
-            except (OSError, ValueError) as exc:
+            except (OSError, ValueError):
                 if fd >= 0:
-                    if fb_id and fcntl is not None:
-                        try:
-                            fcntl.ioctl(fd, DRM_IOCTL_MODE_RMFB, bytearray(struct.pack("<I", fb_id)))
-                        except OSError:
-                            pass
-                    if handle and fcntl is not None:
-                        try:
-                            fcntl.ioctl(fd, DRM_IOCTL_MODE_DESTROY_DUMB, bytearray(struct.pack("<I", handle)))
-                        except OSError:
-                            pass
-                    try:
-                        os.close(fd)
-                    except OSError:
-                        pass
-                if isinstance(exc, OSError) and exc.errno in (
-                    errno.EOPNOTSUPP,
-                    errno.ENOTSUP,
-                    errno.EINVAL,
-                    errno.EACCES,
-                    errno.EPERM,
-                ):
-                    continue
+                    self._cleanup_drm(fd, fb_id, handle)
         return False
 
     @staticmethod
@@ -1341,24 +1321,11 @@ class DisplayBackend:
             except OSError:
                 pass
             self._drm_mm = None
-        if self._drm_fd is not None and fcntl is not None:
-            if self._drm_fb_id:
-                try:
-                    fcntl.ioctl(self._drm_fd, DRM_IOCTL_MODE_RMFB, bytearray(struct.pack("<I", self._drm_fb_id)))
-                except OSError:
-                    pass
-            if self._drm_handle:
-                try:
-                    fcntl.ioctl(
-                        self._drm_fd, DRM_IOCTL_MODE_DESTROY_DUMB, bytearray(struct.pack("<I", self._drm_handle))
-                    )
-                except OSError:
-                    pass
-            try:
-                os.close(self._drm_fd)
-            except OSError:
-                pass
+        if self._drm_fd is not None:
+            self._cleanup_drm(self._drm_fd, self._drm_fb_id, self._drm_handle)
             self._drm_fd = None
+            self._drm_fb_id = 0
+            self._drm_handle = 0
 
 
 def format_tui_frame(
@@ -1367,13 +1334,11 @@ def format_tui_frame(
     mood: PetMood,
     *,
     kismet_port: int = 2501,
-    led_quiet: bool = False,
 ) -> str:
     """Format a clean retro ANSI status frame for SSH/serial terminal TUI."""
     batt = f"{telemetry.battery_pct}%" if telemetry.battery_pct is not None else "n/a"
     temp = f"{telemetry.temp_c:.1f}C" if telemetry.temp_c is not None else "n/a"
     srcs = ", ".join(snap.active_sources) if snap.active_sources else "none"
-    led_str = "quiet" if led_quiet else "active"
     w = 64
     sep = "+" + "-" * (w - 2) + "+"
 
@@ -1386,7 +1351,7 @@ def format_tui_frame(
         row(f"KISMET RF OBSERVER [{telemetry.codename}]      BAT:{batt}  TEMP:{temp}"),
         sep,
         row(f"  {mood.face}   {mood.quip}"),
-        row(f"  State: {mood.state:<10}  Backend: {snap.source_backend:<6}  LED: {led_str}"),
+        row(f"  State: {mood.state:<10}  Backend: {snap.source_backend}"),
         sep,
         row(
             f"TOTAL: {snap.total_devices:<5} WIFI: {snap.wifi_devices:<5} "
@@ -1408,7 +1373,7 @@ def format_tui_frame(
     lines.extend(
         [
             sep,
-            row(f"Web UI: http://127.0.0.1:{kismet_port}  Keys: [r]efresh [l]ed [q]uit"),
+            row(f"Web UI: http://127.0.0.1:{kismet_port}  Keys: [r]efresh [q]uit"),
             sep,
         ]
     )
@@ -1423,6 +1388,7 @@ class ButtonListener:
         self._bin = hw_buttons_bin if hw_buttons_bin is not None else shutil.which("hw-buttons")
         self._enabled = enabled and bool(self._bin)
         self._stop = threading.Event()
+        self._lock = threading.Lock()
         self._proc: subprocess.Popen[str] | None = None
         self._thread: threading.Thread | None = None
 
@@ -1446,42 +1412,57 @@ class ButtonListener:
                 )
             except OSError:
                 return
-            self._proc = proc
+            with self._lock:
+                stopping = self._stop.is_set()
+                if not stopping:
+                    self._proc = proc
             try:
-                assert proc.stdout is not None
-                for line in proc.stdout:
-                    if self._stop.is_set():
-                        break
-                    line = line.strip()
-                    if not line:
-                        continue
-                    try:
-                        ev = json.loads(line)
-                    except ValueError:
-                        continue
-                    if isinstance(ev, dict):
-                        self._on_event(ev)
+                if not stopping:
+                    assert proc.stdout is not None
+                    for line in proc.stdout:
+                        if self._stop.is_set():
+                            break
+                        line = line.strip()
+                        if not line:
+                            continue
+                        try:
+                            ev = json.loads(line)
+                        except ValueError:
+                            continue
+                        if isinstance(ev, dict):
+                            self._on_event(ev)
             finally:
                 if proc.poll() is None:
-                    proc.terminate()
+                    try:
+                        proc.terminate()
+                    except OSError:
+                        pass
                     try:
                         proc.wait(timeout=2.0)
                     except subprocess.TimeoutExpired:
-                        proc.kill()
+                        try:
+                            proc.kill()
+                            proc.wait(timeout=2.0)
+                        except (OSError, subprocess.TimeoutExpired):
+                            pass
                 if proc.stdout is not None:
                     try:
                         proc.stdout.close()
                     except OSError:
                         pass
-                self._proc = None
+                with self._lock:
+                    if self._proc is proc:
+                        self._proc = None
             if not self._stop.is_set():
                 self._stop.wait(10.0)
 
     def stop(self) -> None:
         self._stop.set()
-        if self._proc is not None and self._proc.poll() is None:
+        with self._lock:
+            proc = self._proc
+        if proc is not None and proc.poll() is None:
             try:
-                self._proc.terminate()
+                proc.terminate()
             except OSError:
                 pass
         if self._thread is not None:
@@ -1540,43 +1521,35 @@ class AlertTracker:
         return is_new
 
 
-class _SignalSafeWake:
-    """Self-pipe wake primitive safe to trigger from both signal handlers and worker threads."""
+class _SnapshotPoller:
+    """Stateful snapshot, telemetry, delta, alert, and mood poller shared by daemon/TUI/CLI."""
 
-    def __init__(self) -> None:
-        self._r, self._w = os.pipe()
-        os.set_blocking(self._r, False)
-        os.set_blocking(self._w, False)
+    def __init__(self, args: argparse.Namespace) -> None:
+        self.kismet_url = args.kismet_url
+        self.api_key = load_api_key(args.api_key, pathlib.Path(args.api_key_file) if args.api_key_file else None)
+        self.log_dir = pathlib.Path(args.log_dir)
+        self.sqlite_user = args.sqlite_user
+        self.stale_after_s = args.stale_after
+        self._prev_devices = 0
+        self._initialized = False
+        self._alerts = AlertTracker()
 
-    def set(self) -> None:
-        try:
-            os.write(self._w, b"\x01")
-        except OSError:
-            pass
-
-    def wait(self, timeout: float) -> bool:
-        try:
-            ready, _, _ = select.select([self._r], [], [], max(0.0, timeout))
-        except (InterruptedError, OSError):
-            return True
-        return bool(ready)
-
-    def clear(self) -> None:
-        while True:
-            try:
-                if not os.read(self._r, 256):
-                    break
-            except BlockingIOError:
-                break
-            except OSError:
-                break
-
-    def close(self) -> None:
-        for fd in (self._r, self._w):
-            try:
-                os.close(fd)
-            except OSError:
-                pass
+    def poll(self) -> tuple[KismetSnapshot, DeviceTelemetry, PetMood]:
+        snap = collect_snapshot(
+            kismet_url=self.kismet_url,
+            api_key=self.api_key,
+            log_dir=self.log_dir,
+            sqlite_user=self.sqlite_user,
+            stale_after_s=self.stale_after_s,
+        )
+        tel = read_device_telemetry()
+        new_dev = max(0, snap.total_devices - self._prev_devices) if self._initialized and snap.online else 0
+        new_alert = self._alerts.observe(snap)
+        if snap.online:
+            self._prev_devices = snap.total_devices
+            self._initialized = True
+        mood = evaluate_mood(snap, tel, new_devices=new_dev, new_alert=new_alert)
+        return snap, tel, mood
 
 
 def run_daemon(args: argparse.Namespace) -> int:
@@ -1592,8 +1565,7 @@ def run_daemon(args: argparse.Namespace) -> int:
     prev_int = signal.signal(signal.SIGINT, _on_signal)
     prev_term = signal.signal(signal.SIGTERM, _on_signal)
 
-    api_key = load_api_key(args.api_key, pathlib.Path(args.api_key_file) if args.api_key_file else None)
-    log_dir = pathlib.Path(args.log_dir)
+    poller = _SnapshotPoller(args)
     led = RgbLedController(enabled=not args.no_led)
     display = DisplayBackend(enabled=not args.no_display)
     buttons = ButtonListener(
@@ -1603,32 +1575,15 @@ def run_daemon(args: argparse.Namespace) -> int:
     buttons_started = buttons.start()
 
     print(
-        f"[kismet-companion] started (url={args.kismet_url}, log_dir={log_dir}, "
+        f"[kismet-companion] started (url={args.kismet_url}, log_dir={poller.log_dir}, "
         f"sqlite_user={args.sqlite_user or 'current'}, led={led.available}, "
         f"display={display.kind}, buttons={buttons_started})",
         flush=True,
     )
 
-    prev_devices = 0
-    initialized = False
-    alert_tracker = AlertTracker()
     try:
         while not stop_flag[0]:
-            snap = collect_snapshot(
-                kismet_url=args.kismet_url,
-                api_key=api_key,
-                log_dir=log_dir,
-                sqlite_user=args.sqlite_user,
-                stale_after_s=args.stale_after,
-            )
-            tel = read_device_telemetry()
-            new_dev = max(0, snap.total_devices - prev_devices) if initialized and snap.online else 0
-            new_alert = alert_tracker.observe(snap)
-            if snap.online:
-                prev_devices = snap.total_devices
-                initialized = True
-
-            mood = evaluate_mood(snap, tel, new_devices=new_dev, new_alert=new_alert)
+            snap, tel, mood = poller.poll()
             led.set_color(*mood.led_rgb, brightness=mood.led_brightness)
 
             if display.kind != "none":
@@ -1656,43 +1611,25 @@ def run_daemon(args: argparse.Namespace) -> int:
 
 
 def run_tui(args: argparse.Namespace) -> int:
-    api_key = load_api_key(args.api_key, pathlib.Path(args.api_key_file) if args.api_key_file else None)
-    log_dir = pathlib.Path(args.log_dir)
-    led = RgbLedController(enabled=False)
-
-    is_tty = sys.stdin.isatty() and sys.stdout.isatty()
+    poller = _SnapshotPoller(args)
+    is_tty = bool(termios is not None and tty is not None and sys.stdin.isatty() and sys.stdout.isatty())
     old_term = termios.tcgetattr(sys.stdin.fileno()) if is_tty else None
     stop = False
-    prev_devices = 0
-    initialized = False
-    alert_tracker = AlertTracker()
 
     def _on_sig(_s: int, _f: object) -> None:
         nonlocal stop
         stop = True
 
-    signal.signal(signal.SIGINT, _on_sig)
-    signal.signal(signal.SIGTERM, _on_sig)
+    prev_int = signal.signal(signal.SIGINT, _on_sig)
+    prev_term = signal.signal(signal.SIGTERM, _on_sig)
 
     try:
         if is_tty:
+            assert tty is not None
             tty.setcbreak(sys.stdin.fileno())
         while not stop:
-            snap = collect_snapshot(
-                kismet_url=args.kismet_url,
-                api_key=api_key,
-                log_dir=log_dir,
-                sqlite_user=args.sqlite_user,
-                stale_after_s=args.stale_after,
-            )
-            tel = read_device_telemetry()
-            new_dev = max(0, snap.total_devices - prev_devices) if initialized and snap.online else 0
-            new_alert = alert_tracker.observe(snap)
-            if snap.online:
-                prev_devices = snap.total_devices
-                initialized = True
-            mood = evaluate_mood(snap, tel, new_devices=new_dev, new_alert=new_alert)
-            frame = format_tui_frame(snap, tel, mood, kismet_port=args.kismet_port, led_quiet=led.quiet)
+            snap, tel, mood = poller.poll()
+            frame = format_tui_frame(snap, tel, mood, kismet_port=args.kismet_port)
             if is_tty:
                 sys.stdout.write("\x1b[2J\x1b[H" + frame + "\n")
             else:
@@ -1712,11 +1649,10 @@ def run_tui(args: argparse.Namespace) -> int:
                     break
                 if ch == "r":
                     break
-                if ch == "l":
-                    led.toggle_quiet()
-                    break
     finally:
-        if old_term is not None:
+        signal.signal(signal.SIGINT, prev_int)
+        signal.signal(signal.SIGTERM, prev_term)
+        if old_term is not None and termios is not None:
             termios.tcsetattr(sys.stdin.fileno(), termios.TCSADRAIN, old_term)
     return 0
 
@@ -1753,16 +1689,7 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(dataclasses.asdict(snap)))
         return 0
     if args.status_json or args.render_preview:
-        api_key = load_api_key(args.api_key, pathlib.Path(args.api_key_file) if args.api_key_file else None)
-        snap = collect_snapshot(
-            kismet_url=args.kismet_url,
-            api_key=api_key,
-            log_dir=pathlib.Path(args.log_dir),
-            sqlite_user=args.sqlite_user,
-            stale_after_s=args.stale_after,
-        )
-        tel = read_device_telemetry()
-        mood = evaluate_mood(snap, tel)
+        snap, tel, mood = _SnapshotPoller(args).poll()
         if args.render_preview:
             canvas = render_status_canvas(snap, tel, mood, kismet_port=args.kismet_port)
             out_path = pathlib.Path(args.render_preview)

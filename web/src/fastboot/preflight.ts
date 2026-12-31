@@ -24,7 +24,9 @@ import {
   assertValidBootImageSet,
   assertValidSlot,
   FastbootGuardrailError,
+  getRequiredBootPartitionSpecs,
   type BootImageSetPayloads,
+  type BootLayoutFlags,
   type BootPartitionKind,
   type SlotName,
 } from "./guardrails";
@@ -90,15 +92,8 @@ export function parseFastbootSize(raw: string | null, fallback: number): number 
 /**
  * Return the ordered boot partition kinds required by a device profile.
  */
-export function getRequiredBootPartitions(
-  device: Pick<DeviceProfile, "hasInitBoot" | "hasVendorBoot" | "hasVendorKernelBoot" | "hasDtbo">
-): BootPartitionKind[] {
-  const parts: BootPartitionKind[] = ["boot"];
-  if (device.hasInitBoot) parts.push("init_boot");
-  if (device.hasVendorBoot) parts.push("vendor_boot");
-  if (device.hasVendorKernelBoot) parts.push("vendor_kernel_boot");
-  if (device.hasDtbo) parts.push("dtbo");
-  return parts;
+export function getRequiredBootPartitions(device: BootLayoutFlags): BootPartitionKind[] {
+  return getRequiredBootPartitionSpecs(device).map((spec) => spec.kind);
 }
 
 /**
@@ -167,11 +162,8 @@ export function evaluatePreflight(input: PreflightEvalInput): PreflightReport {
 
   if (!input.unlocked) {
     const unlockHint =
-      device.usbVendorId === "0fce"
-        ? "Unlock the bootloader with Sony's unlock code (`fastboot oem unlock 0x<KEY>`) first."
-        : device.codename === "xun"
-          ? "Enable OEM unlocking in Android Developer Options and unlock the bootloader via Xiaomi Mi Unlock first."
-          : "Enable OEM unlocking in Android Developer Options and run `fastboot flashing unlock` first.";
+      device.unlockHint ??
+      "Enable OEM unlocking in Android Developer Options and run `fastboot flashing unlock` first.";
     baseBlockingErrors.push(`Bootloader is locked (unlocked != yes). ${unlockHint}`);
   }
 
@@ -455,7 +447,6 @@ export function buildValidatedSlotBoundFlashPlan(params: BuildValidatedFlashPlan
   });
 
   const steps: FlashStepSpec[] = [];
-  const sizeChecks: Array<{ partition: string; byteLength: number }> = [];
 
   if (vbmetaStep) {
     const vbPart = `vbmeta_${slot}`;
@@ -472,30 +463,20 @@ export function buildValidatedSlotBoundFlashPlan(params: BuildValidatedFlashPlan
       totalBytes: vbmetaStep.rawBytes.byteLength,
       rawBytes: vbmetaStep.rawBytes,
     });
-    sizeChecks.push({ partition: vbPart, byteLength: vbmetaStep.rawBytes.byteLength });
   }
 
-  const bootPayloadByKind: Record<BootPartitionKind, Uint8Array | undefined> = {
-    boot: bootImages.bootImg,
-    init_boot: bootImages.initBootImg,
-    vendor_boot: bootImages.vendorBootImg,
-    vendor_kernel_boot: bootImages.vendorKernelBootImg,
-    dtbo: bootImages.dtboImg,
-  };
-
-  for (const kind of getRequiredBootPartitions(device)) {
-    const rawBytes = bootPayloadByKind[kind];
+  for (const spec of getRequiredBootPartitionSpecs(device)) {
+    const rawBytes = bootImages[spec.payloadKey];
     if (!rawBytes) {
-      throw new FastbootGuardrailError(`Missing required ${kind}.img for device '${device.codename}'.`);
+      throw new FastbootGuardrailError(`Missing required ${spec.filename} for device '${device.codename}'.`);
     }
-    const partition = `${kind}_${slot}`;
+    const partition = `${spec.kind}_${slot}`;
     steps.push({
       partition,
       label: partition,
       totalBytes: rawBytes.byteLength,
       rawBytes,
     });
-    sizeChecks.push({ partition, byteLength: rawBytes.byteLength });
   }
 
   if (userdataStep) {
@@ -505,39 +486,23 @@ export function buildValidatedSlotBoundFlashPlan(params: BuildValidatedFlashPlan
       totalBytes: userdataStep.totalEncodedBytes,
       sparsePieces: userdataStep.sparsePieces,
     });
-    sizeChecks.push({ partition: "userdata", byteLength: userdataStep.logicalByteSize });
   }
 
-  const staticLimits: Record<string, number> = {
-    [`boot_${slot}`]: device.partitionLimits.boot,
-    [`init_boot_${slot}`]: device.partitionLimits.init_boot,
-    [`vendor_boot_${slot}`]: device.partitionLimits.vendor_boot,
-    [`vendor_kernel_boot_${slot}`]: device.partitionLimits.vendor_kernel_boot,
-    [`dtbo_${slot}`]: device.partitionLimits.dtbo,
-  };
-
   for (const st of steps) {
-    if (st.rawBytes) {
-      if (st.rawBytes.byteLength === 0) {
-        throw new FastbootGuardrailError(`Refusing to flash empty (0-byte) image for '${st.partition}'.`);
-      }
-      const staticCap = staticLimits[st.partition];
-      if (staticCap !== undefined && st.rawBytes.byteLength > staticCap) {
-        throw new FastbootGuardrailError(
-          `Image for '${st.partition}' (${st.rawBytes.byteLength} B) exceeds device.env partition limit (${staticCap} B).`
-        );
-      }
-      if (st.rawBytes.byteLength > preflight.maxDownloadSize) {
-        throw new FastbootGuardrailError(
-          `Raw image for '${st.partition}' (${st.rawBytes.byteLength} B) exceeds live max-download-size (${preflight.maxDownloadSize} B).`
-        );
-      }
+    if (st.rawBytes && st.rawBytes.byteLength > preflight.maxDownloadSize) {
+      throw new FastbootGuardrailError(
+        `Raw image for '${st.partition}' (${st.rawBytes.byteLength} B) exceeds live max-download-size (${preflight.maxDownloadSize} B).`
+      );
     }
   }
 
-  const sizeErrors = validateImageSizesAgainstPartitions(preflight, slot, sizeChecks);
-  if (sizeErrors.length > 0) {
-    throw new FastbootGuardrailError(sizeErrors.join(" "));
+  if (userdataStep) {
+    const sizeErrors = validateImageSizesAgainstPartitions(preflight, slot, [
+      { partition: "userdata", byteLength: userdataStep.logicalByteSize },
+    ]);
+    if (sizeErrors.length > 0) {
+      throw new FastbootGuardrailError(sizeErrors.join(" "));
+    }
   }
 
   return {

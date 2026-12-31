@@ -100,23 +100,24 @@ class ArchRootfsTests(unittest.TestCase):
     def test_device_staging_and_vendor_policy(self):
         for distro in ("debian", "arch"):
             with tempfile.TemporaryDirectory() as td:
-                subprocess.run(["bash", "-c", """
+                subprocess.run(["bash", "-euo", "pipefail", "-c", """
                     source rootfs/build.sh
+                    source packages/_pkg_common.sh
                     REPO_ROOT="$PWD"
-                    DEFAULT_USER=operator
                     DEVICE=xun
                     ALLOW_UNSUPPORTED_DISTRO=1
                     load_device_profile
-                    stage_device_config
-                """], check=True, cwd=ROOT, env={**os.environ, "DISTRO": distro, "CONF_STAGE": td})
+                    mkdir -p "$PKG_ROOT/etc/headless-phone"
+                    pkg_stage_device_metadata "$DISTRO" "$REPO_ROOT" "$DEVICE" "$PKG_ROOT"
+                    pkg_stage_device_modprobe "$DEVICE" "$PKG_ROOT"
+                """], check=True, cwd=ROOT, env={**os.environ, "DISTRO": distro, "PKG_ROOT": td})
                 d = Path(td)
-                self.assertEqual((d / "distro").read_text(), distro + "\n")
-                self.assertEqual((d / "distro").stat().st_mode & 0o777, 0o644)
-                self.assertEqual((d / "factory-user").read_text(), "operator\n")
-                self.assertIn(f"OS_DISTRO={distro}\n", (d / "device.conf").read_text())
-                self.assertIn("BOOTCTRL_BACKEND=none", (d / "bootctrl.conf").read_text())
-                self.assertIn("QCOM_FIRMWARE_SUBDIR=qcom/sm6225/", (d / "vendor.conf").read_text())
-                self.assertIn("blacklist ath10k_snoc", (d / "90-headless-vendor-fw.conf").read_text())
+                self.assertEqual((d / "etc/headless-phone/device").read_text(), "xun\n")
+                self.assertEqual((d / "etc/headless-phone/device.conf").stat().st_mode & 0o777, 0o644)
+                self.assertIn(f"OS_DISTRO={distro}\n", (d / "etc/headless-phone/device.conf").read_text())
+                self.assertIn("BOOTCTRL_BACKEND=none", (d / "etc/headless-phone/bootctrl.conf").read_text())
+                self.assertIn("QCOM_FIRMWARE_SUBDIR=qcom/sm6225/", (d / "etc/headless-phone/vendor.conf").read_text())
+                self.assertIn("blacklist ath10k_snoc", (d / "usr/lib/modprobe.d/90-headless-vendor-fw.conf").read_text())
 
     def test_experimental_arch_gets_no_bootctrl_writes(self):
         digest = "a" * 64
@@ -128,13 +129,16 @@ class ArchRootfsTests(unittest.TestCase):
         def stage(script, **env):
             with tempfile.TemporaryDirectory() as td:
                 subprocess.run(["bash", "-euo", "pipefail", "-c", script], check=True, cwd=ROOT,
-                               env={**os.environ, "DEFAULT_USER": "admin", "CONF_STAGE": td, **env})
-                lines = (Path(td) / "bootctrl.conf").read_text().splitlines()
+                               env={**os.environ, "PKG_ROOT": td, **env})
+                lines = (Path(td) / "etc/headless-phone/bootctrl.conf").read_text().splitlines()
             conf = dict(line.split("=", 1) for line in lines)
             self.assertTrue(conf.pop("BOOT_DEVICE"))
             return conf
 
-        script = "source rootfs/build.sh; stage_device_config"
+        script = (
+            'source packages/_pkg_common.sh; mkdir -p "$PKG_ROOT/etc/headless-phone"; '
+            'pkg_stage_device_metadata "$DISTRO" "$PWD" "$DEVICE" "$PKG_ROOT"'
+        )
         common = {"DEVICE": "test", "BOOT_DEVICE": "1.ufs", **profile}
         for distro, status, want in (
             ("arch", {"ARCH_VERIFICATION_STATUS": "experimental"}, blocked),
@@ -148,7 +152,11 @@ class ArchRootfsTests(unittest.TestCase):
 
         # Real Debian-verified profiles. The caller's environment cannot promote experimental Arch,
         # while Arch-verified profiles (flame, raven) receive their real bootctrl configuration.
-        script = 'source rootfs/build.sh; REPO_ROOT="$PWD"; load_device_profile; stage_device_config'
+        script = (
+            'source rootfs/build.sh; source packages/_pkg_common.sh; REPO_ROOT="$PWD"; '
+            'load_device_profile; mkdir -p "$PKG_ROOT/etc/headless-phone"; '
+            'pkg_stage_device_metadata "$DISTRO" "$REPO_ROOT" "$DEVICE" "$PKG_ROOT"'
+        )
         for device, backend, bootloader, slot_switch, arch_verified in (
             ("pdx223", "gpt-ab", "8450-0001_X_Boot_SM8450_LA2.0_U_205", "0", False),
             ("flame", "gpt-ab", "c2f2-0.5-8906123", "0", True),
@@ -255,9 +263,6 @@ class ArchRootfsTests(unittest.TestCase):
     def stage_build(self, device, tmp, **env):
         """Run the real Arch rootfs builder with a fake compiler up to its first download;
         return the captured stage directory and packaged runtime files inside headless-phone-device-<dev>."""
-        import io
-        import tarfile
-
         out, captured, tools = tmp / "out", tmp / "captured", tmp / "tools"
         for path in (out / "boot", captured, tools):
             path.mkdir(parents=True)
@@ -361,27 +366,26 @@ class ArchRootfsTests(unittest.TestCase):
                              ["btop", "qcom-userspace"])
 
     def test_runtime_defaults_match_debian(self):
-        # All three builders pick the runtimes from DEVICE_SOC. Compare them without running a build.
-        debian = (ROOT / "packages/device/build-deb.sh").read_text(encoding="utf-8")
-        debian = 'SKIP_RUNTIMES="0"\n' + debian[debian.index("accel=0 lga=0"):debian.index('for rname in "${RUNTIMES[@]}"')]
-        arch_pkg = (ROOT / "packages/device/build-arch-pkg.sh").read_text(encoding="utf-8")
-        arch_pkg = 'SKIP_RUNTIMES="0"\n' + arch_pkg[arch_pkg.index("accel=0 lga=0"):arch_pkg.index('for rname in "${RUNTIMES[@]}"')]
-        arch = (ARCH / "build.sh").read_text(encoding="utf-8")
-        arch = arch[arch.index("accel=0 lga=0"):arch.index('if [[ "$BOOTSTRAP_MODE" == auto')]
-        debian += 'for name in "${RUNTIMES[@]}"; do echo "$name"; done\n'
-        arch_pkg += 'for name in "${RUNTIMES[@]}"; do echo "$name"; done\n'
-        arch += 'for name in "${runtimes[@]}"; do echo "$name"; done\n'
+        # All three builders share pkg_select_device_runtimes via packages/_pkg_common.sh.
+        for path in (
+            ROOT / "packages/device/build-deb.sh",
+            ROOT / "packages/device/build-arch-pkg.sh",
+            ARCH / "build.sh",
+        ):
+            self.assertIn("pkg_select_device_runtimes", path.read_text(encoding="utf-8"))
         env = {key: value for key, value in os.environ.items() if not key.startswith("BUILD_")}
+        script = 'source packages/_pkg_common.sh; pkg_select_device_runtimes 1; printf "%s\\n" "${RUNTIMES[@]}"\n'
         for soc, count in (("gs101", 5), ("lga", 8), ("sm8150", 0), ("sm6225", 0)):
             with self.subTest(soc=soc):
-                want, got_pkg, got_rootfs = (
-                    subprocess.run(["bash", "-euo", "pipefail", "-s"], input=script.encode(), check=True,
-                                   capture_output=True, env={**env, "DEVICE_SOC": soc}).stdout.split()
-                    for script in (debian, arch_pkg, arch)
-                )
-                self.assertEqual(len(want), count)
-                self.assertEqual(got_pkg, want)
-                self.assertEqual(got_rootfs, want)
+                got = subprocess.run(
+                    ["bash", "-euo", "pipefail", "-s"],
+                    input=script.encode(),
+                    check=True,
+                    capture_output=True,
+                    cwd=ROOT,
+                    env={**env, "DEVICE_SOC": soc},
+                ).stdout.split()
+                self.assertEqual(len(got), count)
 
     def test_source_report_and_invalid_records(self):
         with tempfile.TemporaryDirectory() as td:
@@ -433,12 +437,11 @@ class ArchRootfsTests(unittest.TestCase):
                 self.assertIn(hashlib.sha256(path.read_bytes()).hexdigest(), report)
 
     def test_license_classification_strict_and_fail_closed(self):
-        def rec(name, licenses, pkgbase=None, repo="core", legacy=False):
+        def rec(name, licenses, pkgbase=None, repo="core"):
             parts = tuple(p.strip() for p in licenses.split(";")) if ";" in licenses else (licenses,)
             return collect_arch_sources.PackageRecord(
                 name=name, version="1-1", licenses_raw=licenses, licenses=parts,
                 url="", pkgbase=pkgbase or name, builddate="100", repo=repo, arch="aarch64",
-                legacy_licenses=legacy,
             )
 
         # Valid copyleft classifications (including dual OR licenses and WITH exceptions).
@@ -815,10 +818,13 @@ class ArchRootfsTests(unittest.TestCase):
 
             # Multi-part splitting when max_archive_bytes is smaller than combined payload.
             out_split = tmp / "out-split"
+            split_limit = max(35_000, res1["archives"][0]["size"] - 8_192)
             res_split = collect_arch_sources.collect(
-                "raven", manifest, out_split, local_dir, max_archive_bytes=80_000, **common_kwargs
+                "raven", manifest, out_split, local_dir, max_archive_bytes=split_limit, **common_kwargs
             )
             self.assertGreaterEqual(len(res_split["archives"]), 2)
+            for a in res_split["archives"]:
+                self.assertLessEqual(a["size"], split_limit)
             self.assertEqual(res_split["archives"][0]["name"], "rootfs-arch-source-raven-part01.tar")
             self.assertEqual(res_split["archives"][1]["name"], "rootfs-arch-source-raven-part02.tar")
             split_report = Path(res_split["report"]).read_text(encoding="utf-8")
@@ -827,11 +833,17 @@ class ArchRootfsTests(unittest.TestCase):
 
             # Fail-closed #1: checksum mismatch on upstream tarball.
             bad_routes = {**routes, "https://upstream.example/alarm-head-1.0.tar.gz": b"tampered"}
+
+            def fake_bad_get(url: str) -> bytes:
+                if url in bad_routes:
+                    return bad_routes[url]
+                raise urllib.error.HTTPError(url, 404, "Not Found", {}, None)
+
             with self.assertRaisesRegex(collect_arch_sources.SourceCollectionError, "checksum mismatch"):
                 collect_arch_sources.collect(
                     "raven", manifest, tmp / "fail-sum", local_dir,
-                    **{**common_kwargs, "http_get_bytes": lambda u: bad_routes[u],
-                       "http_download_file": lambda u, d: d.write_bytes(bad_routes[u])},
+                    **{**common_kwargs, "http_get_bytes": fake_bad_get,
+                       "http_download_file": lambda u, d: d.write_bytes(fake_bad_get(u))},
                 )
 
             # Fail-closed #2: ALARM override missing requested version refuses to silently fall back.
@@ -868,7 +880,7 @@ class ArchRootfsTests(unittest.TestCase):
             )
             with tarfile.open(fileobj=io.BytesIO(evil_tar), mode="r:gz") as tf:
                 with self.assertRaisesRegex(collect_arch_sources.SourceCollectionError, "symlink escapes"):
-                    collect_arch_sources._safe_extract_tar(tf, tmp / "evil-out", strip_components=1, allow_symlinks=True)
+                    collect_arch_sources._safe_extract_tar(tf, tmp / "evil-out", strip_components=1)
 
             # Fail-closed #5: floating git #branch= and unpinned bare git+ submodule fail closed.
             m_branch = tmp / "bad-branch.tsv"
@@ -1082,16 +1094,6 @@ class ArchRootfsTests(unittest.TestCase):
             fake_hg.write_text("#!/bin/sh\necho 'Mercurial Distributed SCM (version 7.2.6)'\n", encoding="utf-8")
             self.assertEqual(collect_arch_sources._detect_hg_version(str(fake_hg)), (7, 2, 6))
             self.assertGreaterEqual(collect_arch_sources._detect_hg_version(str(fake_hg)), collect_arch_sources.MIN_ARCH_HG_VERSION)
-            pinned_key = (
-                "https://pagure.io/newt/archive/r0-52-25/newt-r0-52-25.tar.gz",
-                "blake2b",
-                "d6bdc09589e409687cc56a0a7e4e3d943e8026c769d9f95ef1e9af693b51c818"
-                "af32700270d117c5796b52ed3f14417753e6db1e7377118054960721c3b9bb15",
-            )
-            self.assertEqual(
-                collect_arch_sources.PINNED_SUNSET_GIT_SOURCES[pinned_key],
-                ("https://pagure.io/newt.git", "r0-52-25", "9b9e7e8936f51f83a7259c5f0a9b4ff909cbd39a"),
-            )
             # parse_pkgbuild restricted sandbox blocks external commands, redirection, PATH mutation, and cd.
             for bad_pb in (
                 "pkgname=bad\npkgver=1\npkgrel=1\n/bin/echo pwned\n",
@@ -1179,8 +1181,13 @@ class ArchRootfsTests(unittest.TestCase):
             (units / "template@.service").write_text("[Install]\n")
             (units / "static.service").write_text("[Unit]\n")
             found = subprocess.run(
-                ["bash", "-euo", "pipefail", "-c", 'source rootfs/build.sh; for d in "$@"; do overlay_services "$d"; done',
-                 "_", "devices/xun/overlay", tmp / "overlay", "no/such/overlay"],
+                [
+                    "bash", "-euo", "pipefail", "-c",
+                    'source packages/_pkg_common.sh; '
+                    'pkg_stage_device_overlays debian "$1" "$3/a"; printf "%s\\n" "${DEVICE_SERVICES[@]}"; '
+                    'pkg_stage_device_overlays debian "$2" "$3/b"; printf "%s\\n" "${DEVICE_SERVICES[@]}"',
+                    "_", "devices/xun", tmp, tmp / "staged",
+                ],
                 check=True, cwd=ROOT, capture_output=True, text=True,
             ).stdout.split()
             self.assertEqual(found, ["xun-firmware.service"])
@@ -1305,6 +1312,192 @@ class ArchRootfsTests(unittest.TestCase):
             paths = {entry["path"]: entry for entry in manifest["files"]}
             self.assertIn("/etc/modprobe.d/10-zram-gs.conf", paths)
             self.assertEqual(paths["/etc/modprobe.d/10-zram-gs.conf"]["mode"], "0644")
+
+
+    def test_bug290_069_125_120_121_141_shell_hardening_regressions(self):
+        pkg_common = ROOT / "packages/_pkg_common.sh"
+
+        # BUG069: pkg_fetch_verify_btop_tarball rejects tampered cached file & re-fetches cleanly
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            payload = b"upstream-btop-tarball-bytes"
+            sha = hashlib.sha256(payload).hexdigest()
+            src_file = tmp / "server.tar.gz"
+            src_file.write_bytes(payload)
+            work_dir = tmp / "work"
+            work_dir.mkdir()
+            cache_dir = tmp / "cache"
+            cache_dir.mkdir()
+            poisoned = cache_dir / "btop-1.4.8.tar.gz"
+            poisoned.write_bytes(b"POISONED-CACHE")
+            res = subprocess.run(
+                [
+                    "bash", "-c",
+                    'set -euo pipefail; source "$1"; TARBALL_CACHE="$5" pkg_fetch_verify_btop_tarball "$2" "$3" "$4" "$6"',
+                    "_", str(pkg_common), str(work_dir), "1.4.8", f"file://{src_file}", str(cache_dir), sha,
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual((work_dir / "btop-1.4.8.tar.gz").read_bytes(), payload)
+            self.assertEqual(poisoned.read_bytes(), payload)
+
+    def test_bug126_to_138_collect_arch_sources_regressions(self):
+        # BUG126: reject leading '-' and non-hex #commit= values on git VCS entries
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            collector = collect_arch_sources.ArchSourceCollector(
+                work_dir=tmp / "work",
+                alarm_repo=str(tmp / "unused"),
+                gitlab_base_url="https://gitlab.example/packages",
+                sources_base_url="https://sources.example/packages",
+                allow_local_vcs=True,
+            )
+            fake_repo = tmp / "fake.git"
+            fake_repo.mkdir()
+            lock = collect_arch_sources.threading.Lock()
+            for bad_kind, bad_val in (
+                ("commit", "--upload-pack=id"),
+                ("commit", "not-a-hex-sha"),
+                ("tag", "--upload-pack=id"),
+            ):
+                with self.assertRaises(collect_arch_sources.SourceCollectionError):
+                    collector._fetch_git_ref(fake_repo, lock, bad_kind, bad_val, "evil-pkg")
+
+        # BUG129: _parse_retry_after_seconds handles None, numeric, negative, clamping, and HTTP-date
+        self.assertEqual(collect_arch_sources._parse_retry_after_seconds(None, 2.5), 2.5)
+        self.assertEqual(collect_arch_sources._parse_retry_after_seconds({"Retry-After": "5"}, 2.5), 5.0)
+        self.assertEqual(collect_arch_sources._parse_retry_after_seconds({"Retry-After": "-3"}, 2.5), 0.0)
+        self.assertEqual(collect_arch_sources._parse_retry_after_seconds({"Retry-After": "9999"}, 2.5), 30.0)
+        self.assertEqual(collect_arch_sources._parse_retry_after_seconds({"Retry-After": "garbage"}, 2.5), 2.5)
+        self.assertEqual(
+            collect_arch_sources._parse_retry_after_seconds({"Retry-After": "Wed, 21 Oct 2015 07:28:00 GMT"}, 2.5),
+            0.0,
+        )
+
+        # BUG131 + BUG134: _static_pkgbuild_version_hint ignores indented overrides, bails on +=, omits epoch=0
+        self.assertEqual(
+            collect_arch_sources._static_pkgbuild_version_hint("epoch=0\npkgver=1.2.3\npkgrel=4\n"),
+            "1.2.3-4",
+        )
+        self.assertIsNone(
+            collect_arch_sources._static_pkgbuild_version_hint("pkgver=1.2.3\npkgrel=4\nif true; then\n  epoch=1\nfi\n")
+        )
+        self.assertIsNone(
+            collect_arch_sources._static_pkgbuild_version_hint("pkgver=1.2.3\npkgrel=4\npkgrel+=.1\n")
+        )
+
+        # BUG135: '::' only splits rename prefix when it occurs before any '/'
+        parsed_pb = collect_arch_sources.ParsedPkgbuild(
+            pkgbase="demo",
+            full_version="1.0-1",
+            arch=("aarch64",),
+            source=("https://example.org/path/foo::bar-1.0.tar.gz", "renamed.tar.gz::https://example.org/a.tar.gz"),
+            source_aarch64=(),
+            checksums={},
+            checksums_aarch64={},
+            raw_text="",
+        )
+        parsed_entries = collect_arch_sources.parse_source_entries(parsed_pb)
+        self.assertEqual(parsed_entries[0].url, "https://example.org/path/foo::bar-1.0.tar.gz")
+        self.assertEqual(parsed_entries[0].dest, "foo::bar-1.0.tar.gz")
+        self.assertEqual(parsed_entries[1].dest, "renamed.tar.gz")
+        self.assertEqual(parsed_entries[1].url, "https://example.org/a.tar.gz")
+
+        # BUG127: ensure_alarm_repo refreshes persistent --work-dir clones when upstream advances
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            upstream = tmp / "alarm-up"
+            upstream.mkdir()
+            env = {
+                **os.environ,
+                "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t",
+                "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t",
+            }
+            subprocess.run(["git", "init", "-q", "-b", "master", str(upstream)], check=True, env=env)
+            (upstream / "core/foo").mkdir(parents=True)
+            (upstream / "core/foo/PKGBUILD").write_text("pkgname=foo\npkgver=1.0\npkgrel=1\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(upstream), "add", "."], check=True, env=env)
+            subprocess.run(["git", "-C", str(upstream), "commit", "-qm", "v1"], check=True, env=env)
+            work = tmp / "work"
+            c1 = collect_arch_sources.ArchSourceCollector(
+                work_dir=work, alarm_repo=str(upstream),
+                gitlab_base_url="https://g", sources_base_url="https://s", allow_local_vcs=True,
+            )
+            c1.ensure_alarm_repo()
+            self.assertIn("foo", c1._alarm_index)
+            self.assertNotIn("bar", c1._alarm_index)
+            # Push new package commit to upstream and run fresh collector against SAME work_dir!
+            (upstream / "core/bar").mkdir(parents=True)
+            (upstream / "core/bar/PKGBUILD").write_text("pkgname=bar\npkgver=1.0\npkgrel=1\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(upstream), "add", "."], check=True, env=env)
+            subprocess.run(["git", "-C", str(upstream), "commit", "-qm", "v2"], check=True, env=env)
+            c2 = collect_arch_sources.ArchSourceCollector(
+                work_dir=work, alarm_repo=str(upstream),
+                gitlab_base_url="https://g", sources_base_url="https://s", allow_local_vcs=True,
+            )
+            c2.ensure_alarm_repo()
+            self.assertIn("bar", c2._alarm_index)
+
+        # BUG133 + BUG138: pack_source_archives preserves sibling device prefix archives & enforces single-pkg reserve
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            out = tmp / "out"
+            out.mkdir()
+            sibling = out / "rootfs-arch-source-raven-pro.tar"
+            sibling.write_bytes(b"sibling-device")
+            stale = out / "rootfs-arch-source-raven-part01.tar"
+            stale.write_bytes(b"stale-part")
+            stage = tmp / "stage"
+            stage.mkdir()
+            (stage / "file.bin").write_bytes(b"x" * 2048)
+            rec = collect_arch_sources.ArchivedPackageResult(
+                pkgbase="demo", version="1.0-1", safe_dir_name="demo-1.0-1",
+                classification="copyleft", origin="local", origin_ref="local", origin_url="",
+                binaries=["demo"], licenses=["GPL-2.0-only"], files=["file.bin"], stage_dir=stage,
+            )
+            emitted = collect_arch_sources.pack_source_archives("raven", [rec], out, max_archive_bytes=200_000)
+            self.assertEqual(len(emitted), 1)
+            self.assertTrue(sibling.is_file(), "sibling device archive MUST NOT be deleted")
+            self.assertFalse(stale.exists(), "stale part archive for exact device MUST be deleted")
+            with self.assertRaisesRegex(collect_arch_sources.SourceCollectionError, "exceeds max_archive_bytes"):
+                collect_arch_sources.pack_source_archives("raven", [rec], out, max_archive_bytes=10_000)
+
+        # BUG136: --mode local-only validates licenses (fails closed on missing/malformed license) & forwards git_sha/repo_url
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            bad_manifest = tmp / "bad.tsv"
+            bad_manifest.write_text(
+                "name\tversion\tlicenses\turl\tpkgbase\tbuilddate\trepo\tarch\n"
+                "unlicensed\t1.0-1\t\thttps://example.org\tunlicensed\t100\tcore\taarch64\n",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "missing license"):
+                collect_arch_sources.collect(
+                    "raven", bad_manifest, tmp / "out", None, mode="local-only",
+                    git_sha="deadbeef", repo_url="https://example.org/repo",
+                )
+            bad_expr_manifest = tmp / "bad-expr.tsv"
+            bad_expr_manifest.write_text(
+                "name\tversion\tlicenses\turl\tpkgbase\tbuilddate\trepo\tarch\n"
+                "broken\t1.0-1\tGPL-2.0-only AND (\thttps://example.org\tbroken\t100\tcore\taarch64\n",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "license expression"):
+                collect_arch_sources.collect("raven", bad_expr_manifest, tmp / "out-expr", None, mode="local-only")
+
+            good_manifest = tmp / "good.tsv"
+            good_manifest.write_text(
+                "name\tversion\tlicenses\turl\tpkgbase\tbuilddate\trepo\tarch\n"
+                "headless-btop\t1.4.8-1\tApache-2.0\thttps://example.org\theadless-btop\t100\theadless-phone\taarch64\n",
+                encoding="utf-8",
+            )
+            res_loc = collect_arch_sources.collect(
+                "raven", good_manifest, tmp / "out-ok", None, mode="local-only",
+                git_sha="deadbeef1234", repo_url="https://example.org/custom-repo",
+            )
+            notice = Path(res_loc["report"]).read_text(encoding="utf-8")
+            self.assertIn("https://example.org/custom-repo/tree/deadbeef1234/packages/btop", notice)
 
 
 if __name__ == "__main__":

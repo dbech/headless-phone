@@ -28,6 +28,88 @@
 #                       uname -r for safe side-by-side APT/Pacman kernel co-installation & rollback;
 #                       set KERNEL_LOCALVERSION="" explicitly to opt out)
 
+resolve_kmod_tool() {
+  local tool="$1"
+  local bin=""
+  bin="$(command -v "${tool}" 2>/dev/null || true)"
+  if [[ -z "${bin}" && -x "/usr/sbin/${tool}" ]]; then
+    bin="/usr/sbin/${tool}"
+  elif [[ -z "${bin}" && -x "/sbin/${tool}" ]]; then
+    bin="/sbin/${tool}"
+  fi
+  printf '%s' "${bin}"
+}
+
+# Verify that every module under mod_dir shares a consistent vermagic (optionally
+# matching expected_kver) and that kernel_path contains that exact vermagic.
+# Sets VERIFIED_VERMAGIC and VERIFIED_KO_COUNT on success.
+verify_kernel_vermagic() {
+  local mod_dir="$1" kernel_path="$2" expected_kver="${3:-}"
+  VERIFIED_VERMAGIC=""
+  VERIFIED_KO_COUNT=0
+
+  local modinfo_bin
+  modinfo_bin="$(resolve_kmod_tool modinfo)"
+  if [[ -z "${modinfo_bin}" ]]; then
+    echo "ERROR: modinfo not found (install kmod) — cannot verify kernel module vermagic" >&2
+    return 1
+  fi
+
+  local expected_vm="" vm_mismatch=0 ko_count=0 ko_path="" ko_vm=""
+  while IFS= read -r ko_path; do
+    [[ -z "${ko_path}" ]] && continue
+    ko_count=$((ko_count + 1))
+    ko_vm="$("${modinfo_bin}" -F vermagic "${ko_path}" 2>/dev/null | sed 's/[[:space:]]*$//' || true)"
+    if [[ -z "${ko_vm}" ]]; then
+      echo "ERROR: empty vermagic in module $(basename "${ko_path}")" >&2
+      vm_mismatch=$((vm_mismatch + 1))
+    elif [[ -n "${expected_kver}" && "${ko_vm%% *}" != "${expected_kver}" ]]; then
+      echo "ERROR: module $(basename "${ko_path}") vermagic release '${ko_vm%% *}' != KVER '${expected_kver}'" >&2
+      vm_mismatch=$((vm_mismatch + 1))
+    elif [[ -z "${expected_vm}" ]]; then
+      expected_vm="${ko_vm}"
+    elif [[ "${ko_vm}" != "${expected_vm}" ]]; then
+      echo "ERROR: module vermagic mismatch in $(basename "${ko_path}"): '${ko_vm}' != '${expected_vm}'" >&2
+      vm_mismatch=$((vm_mismatch + 1))
+    fi
+  done < <(find "${mod_dir}" -type f \( -name '*.ko' -o -name '*.ko.*' \) | sort)
+
+  if [[ "${vm_mismatch}" -gt 0 || -z "${expected_vm}" ]]; then
+    echo "ERROR: ${vm_mismatch}/${ko_count} module(s) have invalid or mismatched vermagic (refusing to continue)" >&2
+    return 1
+  fi
+  if [[ ! -f "${kernel_path}" ]]; then
+    echo "ERROR: kernel image not found for vermagic verification: ${kernel_path}" >&2
+    return 1
+  fi
+
+  local -a decomp=()
+  case "${kernel_path}" in
+    *.lz4) decomp=(lz4 -dc) ;;
+    *.gz)  decomp=(gzip -dc) ;;
+    *.zst) decomp=(zstd -dc) ;;
+  esac
+  local vm_ok=0
+  if [[ "${#decomp[@]}" -gt 0 ]]; then
+    if "${decomp[@]}" "${kernel_path}" | grep -aF -- "${expected_vm}" >/dev/null; then
+      vm_ok=1
+    fi
+  elif grep -aF -- "${expected_vm}" "${kernel_path}" >/dev/null; then
+    vm_ok=1
+  fi
+  if [[ "${vm_ok}" -ne 1 ]]; then
+    echo "ERROR: packed kernel ${kernel_path} does not match module vermagic '${expected_vm}'" >&2
+    return 1
+  fi
+
+  VERIFIED_VERMAGIC="${expected_vm}"
+  VERIFIED_KO_COUNT="${ko_count}"
+}
+
+if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then
+  return 0
+fi
+
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -102,6 +184,10 @@ resolve_mainline_dtb_targets() {
 }
 
 BUILD_MODE="${BUILD_MODE:-custom}"
+if [[ "${BUILD_MODE}" != "custom" && "${BUILD_MODE}" != "baseline" ]]; then
+  echo "ERROR: invalid BUILD_MODE='${BUILD_MODE}' (expected custom or baseline)" >&2
+  exit 1
+fi
 BUILD_WORKDIR="${BUILD_WORKDIR:-/tmp/headless-build}"
 OUT_DIR="${OUT_DIR:-${REPO_ROOT}/out/${DEVICE}}"
 DEFAULT_JOBS="$(resolve_default_jobs)"
@@ -200,6 +286,77 @@ echo "  localversion : ${KERNEL_LOCALVERSION:-<none>}"
 echo "  jobs         : ${CI_JOBS}"
 echo "  workdir      : ${BUILD_WORKDIR}"
 echo "  out          : ${KERNEL_OUT}"
+
+validate_kernel_release() {
+  local kver="$1"
+  if [[ "${#kver}" -gt 64 ]]; then
+    echo "ERROR: kernel release '${kver}' exceeds 64-byte Linux UTS_RELEASE limit (${#kver} chars)" >&2
+    exit 1
+  fi
+  if [[ -n "${KERNEL_LOCALVERSION}" && "${kver}" != *"${KERNEL_LOCALVERSION}"* ]]; then
+    echo "ERROR: kernel release '${kver}' missing expected KERNEL_LOCALVERSION '${KERNEL_LOCALVERSION}'" >&2
+    exit 1
+  fi
+}
+
+finalize_kernel_build() {
+  local patch_manifest="$1" mod_cnt="$2"
+  shift 2
+  if [[ -f "${KERNEL_OUT}/kernel.config" ]]; then
+    local check_cfg="${CHECK_CONFIG_SH:-/opt/headless-phone/check-config.sh}"
+    if [[ -x "${check_cfg}" ]]; then
+      echo "--- Running Docker check-config.sh ---"
+      "${check_cfg}" "${KERNEL_OUT}/kernel.config" > "${KERNEL_OUT}/check-config.txt" 2>&1 || true
+      cat "${KERNEL_OUT}/check-config.txt"
+    fi
+  fi
+  if [[ -f "${patch_manifest}" ]]; then
+    cp -a "${patch_manifest}" "${KERNEL_OUT}/patches-manifest.tsv"
+  fi
+  local scratch_kb
+  scratch_kb="$(du -sk "${BUILD_WORKDIR}" 2>/dev/null | awk 'NR==1{print $1}' || true)"
+  scratch_kb="${scratch_kb:-0}"
+  {
+    printf 'DEVICE=%s\n' "${DEVICE}"
+    printf 'KERNEL_BACKEND=%s\n' "${KERNEL_BACKEND}"
+    printf 'BUILD_MODE=%s\n' "${BUILD_MODE}"
+    printf 'KERNEL_LOCALVERSION=%s\n' "${KERNEL_LOCALVERSION}"
+    local kv
+    for kv in "$@"; do
+      printf '%s\n' "${kv}"
+    done
+    printf 'MODULE_COUNT=%s\n' "${mod_cnt}"
+    printf 'SCRATCH_MIB=%s\n' "$((scratch_kb / 1024))"
+  } > "${KERNEL_OUT}/build-info.txt"
+  echo "=== Kernel build complete ==="
+  cat "${KERNEL_OUT}/build-info.txt"
+}
+
+reset_kleaf_worktrees_before_sync() {
+  local src_dir="$1" ack_dir="$2" ack_rel="$3" dir_name="$4"
+  rm -f "${ack_dir}/headless_defconfig"
+  if [[ ( -d "${src_dir}/.git" || -f "${src_dir}/.git" ) && ( -d "${ack_dir}/.git" || -f "${ack_dir}/.git" ) ]]; then
+    local reset_args=()
+    if git -C "${ack_dir}" cat-file -e HEAD:BUILD.bazel 2>/dev/null; then
+      reset_args+=(--ack-reset-path "BUILD.bazel")
+    fi
+    python3 "${REPO_ROOT}/kernel/apply_patches.py" \
+      --ack-dir "${ack_dir}" \
+      --src-dir "${src_dir}" \
+      --ack-label "${ack_rel}" \
+      --src-label "${dir_name}" \
+      --mode baseline \
+      ${reset_args[@]+"${reset_args[@]}"}
+  fi
+  if [[ -z "${KERNEL_SRC_DIR:-}" ]]; then
+    local repo_dir
+    for repo_dir in "${src_dir}" "${ack_dir}"; do
+      if [[ -d "${repo_dir}/.git" || -f "${repo_dir}/.git" ]] && git -C "${repo_dir}" rev-parse --verify HEAD >/dev/null 2>&1; then
+        git -C "${repo_dir}" reset --hard HEAD
+      fi
+    done
+  fi
+}
 
 clone_or_checkout_git() {
   local repo="$1" branch="$2" commit="$3" dest="$4"
@@ -341,11 +498,12 @@ build_mainline() {
       echo "ERROR: KERNEL_BACKEND=mainline requires KERNEL_SRC_DIR, DEVICE_KERNEL_REPO, or MAINLINE_KERNEL_REPO" >&2
       exit 1
     fi
-    # Reset cached clone BEFORE checkout when this device has patches (or switching to baseline)
-    # so bumping DEVICE_KERNEL_COMMIT never fails with "local changes would be overwritten".
-    if [[ -d "${src_dir}/.git" && ( "${#device_patches[@]}" -gt 0 || "${BUILD_MODE}" == "baseline" ) ]]; then
-      git -C "${src_dir}" checkout -- .
-      git -C "${src_dir}" clean -fd -- arch/ drivers/ include/ fs/ net/ kernel/
+    # Reset managed cached clone BEFORE checkout so commit bumps, removed patches,
+    # or mode switches never fail with local changes or leftover untracked files
+    # (e.g. sound/soc/codecs/fs1815.c created by xun patches).
+    if [[ -d "${src_dir}/.git" ]] && git -C "${src_dir}" rev-parse --verify HEAD >/dev/null 2>&1; then
+      git -C "${src_dir}" reset --hard HEAD
+      git -C "${src_dir}" clean -fd
     fi
     clone_or_checkout_git "${repo}" "${branch}" "${commit}" "${src_dir}"
   elif [[ ! -d "${src_dir}" ]]; then
@@ -428,9 +586,7 @@ build_mainline() {
   if [[ "${enable_ccache}" == "1" ]]; then
     local cc_bin="${cross}gcc"
     if [[ -n "${LLVM:-}" ]]; then
-      if [[ "${LLVM}" == "1" ]]; then
-        cc_bin="clang"
-      elif [[ "${LLVM}" == -* ]]; then
+      if [[ "${LLVM}" == -* ]]; then
         cc_bin="clang${LLVM}"
       elif [[ "${LLVM}" == */ ]]; then
         cc_bin="${LLVM}clang"
@@ -487,9 +643,6 @@ build_mainline() {
       rm -f "${lv_frag}"
     fi
     make "${make_args[@]}" olddefconfig
-  elif [[ "${BUILD_MODE}" != "baseline" ]]; then
-    echo "ERROR: invalid BUILD_MODE='${BUILD_MODE}' (expected custom or baseline)" >&2
-    exit 1
   fi
 
   local dtb_targets=()
@@ -509,14 +662,7 @@ build_mainline() {
   local kver
   kver="$(make -s "${make_args[@]}" kernelrelease)"
   echo "  kernelrelease : ${kver}"
-  if [[ "${#kver}" -gt 64 ]]; then
-    echo "ERROR: kernelrelease '${kver}' exceeds 64-byte Linux UTS_RELEASE limit (${#kver} chars)" >&2
-    exit 1
-  fi
-  if [[ -n "${KERNEL_LOCALVERSION}" && "${kver}" != *"${KERNEL_LOCALVERSION}"* ]]; then
-    echo "ERROR: kernelrelease '${kver}' missing expected KERNEL_LOCALVERSION '${KERNEL_LOCALVERSION}'" >&2
-    exit 1
-  fi
+  validate_kernel_release "${kver}"
 
   echo "--- Staging mainline kernel artifacts -> ${KERNEL_OUT} ---"
   rm -rf "${KERNEL_OUT:?}"/*
@@ -557,18 +703,19 @@ build_mainline() {
     fi
     rm -f "${KERNEL_OUT}/${DTBO_FILE}"
     local dtbo_inputs=()
-    local dtbo_unpack_dir=""
+    DTBO_UNPACK_DIR=""
     local staged_prebuilt_dtbo=""
     if [[ -n "${PREBUILT_DTBO:-}" ]]; then
       if [[ ! -f "${PREBUILT_DTBO}" ]]; then
         echo "ERROR: PREBUILT_DTBO does not exist: ${PREBUILT_DTBO}" >&2
         exit 1
       fi
-      dtbo_unpack_dir="$(mktemp -d "${KERNEL_OUT}/dtbs/.prebuilt-dtbo-XXXXXX")"
-      staged_prebuilt_dtbo="${dtbo_unpack_dir}/staged-dtbo.img"
+      DTBO_UNPACK_DIR="$(mktemp -d "${KERNEL_OUT}/dtbs/.prebuilt-dtbo-XXXXXX")"
+      trap '[[ -n "${DTBO_UNPACK_DIR:-}" ]] && rm -rf -- "${DTBO_UNPACK_DIR}"' EXIT
+      staged_prebuilt_dtbo="${DTBO_UNPACK_DIR}/staged-dtbo.img"
       cp "${PREBUILT_DTBO}" "${staged_prebuilt_dtbo}"
       local unpack_list=""
-      if ! unpack_list="$(python3 - "${staged_prebuilt_dtbo}" "${dtbo_unpack_dir}" <<'PY'
+      unpack_list="$(python3 - "${staged_prebuilt_dtbo}" "${DTBO_UNPACK_DIR}" <<'PY'
 import pathlib, struct, sys
 
 src = pathlib.Path(sys.argv[1]).read_bytes()
@@ -599,10 +746,7 @@ for idx in range(entry_cnt):
     p.write_bytes(src[off : off + sz])
     print(p)
 PY
-      )"; then
-        rm -rf "${dtbo_unpack_dir}"
-        exit 1
-      fi
+      )"
       mapfile -t dtbo_inputs <<< "${unpack_list}"
     elif [[ -n "${DTBO_FILES:-}" || -n "${DTBO_DTS_FILES:-}" ]]; then
       for ovl in ${DTBO_FILES:-}; do
@@ -644,7 +788,6 @@ PY
 
     if [[ "${BUILD_MODE}" != "baseline" && -n "${REQUIRED_DTB_SYMBOLS:-}" ]]; then
       if ! command -v fdtget >/dev/null 2>&1; then
-        [[ -n "${dtbo_unpack_dir}" ]] && rm -rf "${dtbo_unpack_dir}"
         echo "ERROR: REQUIRED_DTB_SYMBOLS check requires fdtget (device-tree-compiler)" >&2
         exit 1
       fi
@@ -655,7 +798,6 @@ PY
           sym_checked_dtbs=$((sym_checked_dtbs + 1))
           for sym in ${REQUIRED_DTB_SYMBOLS}; do
             if ! fdtget -t s "${base_dtb}" /__symbols__ "${sym}" >/dev/null 2>&1; then
-              [[ -n "${dtbo_unpack_dir}" ]] && rm -rf "${dtbo_unpack_dir}"
               echo "ERROR: required /__symbols__/${sym} missing in ${base_dtb}" >&2
               exit 1
             fi
@@ -663,19 +805,16 @@ PY
         fi
       done
       if [[ "${sym_checked_dtbs}" -eq 0 ]]; then
-        [[ -n "${dtbo_unpack_dir}" ]] && rm -rf "${dtbo_unpack_dir}"
         echo "ERROR: REQUIRED_DTB_SYMBOLS configured but no base DTB was found to verify" >&2
         exit 1
       fi
     fi
 
     if ! command -v fdtoverlay >/dev/null 2>&1; then
-      [[ -n "${dtbo_unpack_dir}" ]] && rm -rf "${dtbo_unpack_dir}"
       echo "ERROR: fdtoverlay (device-tree-compiler) is required to verify DTBO overlays" >&2
       exit 1
     fi
     if [[ "${#dtbo_inputs[@]}" -eq 0 || -z "${dtbo_inputs[0]}" ]]; then
-      [[ -n "${dtbo_unpack_dir}" ]] && rm -rf "${dtbo_unpack_dir}"
       echo "ERROR: no DTBO overlay entries found to verify for ${DTBO_FILE}" >&2
       exit 1
     fi
@@ -688,7 +827,6 @@ PY
         for ovl_in in "${dtbo_inputs[@]}"; do
           if ! fdtoverlay -i "${base_dtb}" -o "${merged_check}" "${ovl_in}"; then
             rm -f "${merged_check}"
-            [[ -n "${dtbo_unpack_dir}" ]] && rm -rf "${dtbo_unpack_dir}"
             echo "ERROR: fdtoverlay failed applying ${ovl_in} onto ${base_dtb}" >&2
             exit 1
           fi
@@ -697,14 +835,14 @@ PY
       fi
     done
     if [[ "${ovl_checked_dtbs}" -eq 0 ]]; then
-      [[ -n "${dtbo_unpack_dir}" ]] && rm -rf "${dtbo_unpack_dir}"
       echo "ERROR: HAS_DTBO=1 but no base DTB was found for fdtoverlay verification" >&2
       exit 1
     fi
 
     if [[ -n "${PREBUILT_DTBO:-}" ]]; then
       cp "${staged_prebuilt_dtbo}" "${KERNEL_OUT}/${DTBO_FILE}"
-      rm -rf "${dtbo_unpack_dir}"
+      rm -rf -- "${DTBO_UNPACK_DIR}"
+      DTBO_UNPACK_DIR=""
     else
       if command -v mkdtimg >/dev/null 2>&1; then
         mkdtimg create "${KERNEL_OUT}/${DTBO_FILE}" "${dtbo_inputs[@]}"
@@ -748,37 +886,15 @@ PY
   local mod_cnt
   mod_cnt="$(find "${KERNEL_OUT}/lib/modules/${kver}" -name '*.ko*' 2>/dev/null | wc -l | tr -d '[:space:]')"
 
-  local check_cfg="${CHECK_CONFIG_SH:-/opt/headless-phone/check-config.sh}"
-  if [[ -x "${check_cfg}" ]]; then
-    echo "--- Running Docker check-config.sh ---"
-    "${check_cfg}" "${KERNEL_OUT}/kernel.config" > "${KERNEL_OUT}/check-config.txt" 2>&1 || true
-    cat "${KERNEL_OUT}/check-config.txt"
-  fi
-
-  if [[ -f "${patch_manifest}" ]]; then
-    cp -a "${patch_manifest}" "${KERNEL_OUT}/patches-manifest.tsv"
-  fi
   local src_sha="local"
   if [[ -d "${src_dir}/.git" ]]; then
     src_sha="$(git -C "${src_dir}" rev-parse HEAD)"
   fi
-  local scratch_kb
-  scratch_kb="$(du -sk "${BUILD_WORKDIR}" 2>/dev/null | awk 'NR==1{print $1}' || true)"
-  scratch_kb="${scratch_kb:-0}"
-  cat > "${KERNEL_OUT}/build-info.txt" <<EOF
-DEVICE=${DEVICE}
-KERNEL_BACKEND=${KERNEL_BACKEND}
-MAINLINE_DEFCONFIG=${defconfig}
-MAINLINE_TRIM_CONFIG=${trim_cfg}
-BUILD_MODE=${BUILD_MODE}
-KERNEL_LOCALVERSION=${KERNEL_LOCALVERSION}
-KERNEL_RELEASE=${kver}
-KERNEL_SHA=${src_sha}
-MODULE_COUNT=${mod_cnt}
-SCRATCH_MIB=$((scratch_kb / 1024))
-EOF
-  echo "=== Kernel build complete ==="
-  cat "${KERNEL_OUT}/build-info.txt"
+  finalize_kernel_build "${patch_manifest}" "${mod_cnt}" \
+    "MAINLINE_DEFCONFIG=${defconfig}" \
+    "MAINLINE_TRIM_CONFIG=${trim_cfg}" \
+    "KERNEL_RELEASE=${kver}" \
+    "KERNEL_SHA=${src_sha}"
 }
 
 build_kleaf_grapheneos() {
@@ -792,14 +908,27 @@ build_kleaf_grapheneos() {
   echo "  sync mode    : ${sync_mode}"
 
   local src_dir="${KERNEL_SRC_DIR:-${BUILD_WORKDIR}/${dir_name}}"
+  local ack_rel="${KLEAF_ACK_DIR:-${default_ack_rel}}"
+  local ack_dir="${src_dir}/${ack_rel}"
   local bazel_home="${BUILD_WORKDIR}/home"
   mkdir -p "${bazel_home}"
 
+  # Reset previously patched worktrees and BUILD.bazel BEFORE checkout/sync so warm
+  # Kleaf rebuilds across upstream commit bumps never choke on uncommitted local edits.
   if [[ -z "${KERNEL_SRC_DIR:-}" ]]; then
+    if [[ -d "${src_dir}/.git" ]]; then
+      local cur_origin
+      cur_origin="$(git -C "${src_dir}" remote get-url origin 2>/dev/null || true)"
+      if [[ "${cur_origin}" == "${repo}" ]]; then
+        reset_kleaf_worktrees_before_sync "${src_dir}" "${ack_dir}" "${ack_rel}" "${dir_name}"
+      fi
+    fi
     clone_or_checkout_git "${repo}" "${branch}" "${commit}" "${src_dir}"
   elif [[ ! -d "${src_dir}" ]]; then
     echo "ERROR: KERNEL_SRC_DIR does not exist: ${src_dir}" >&2
     exit 1
+  elif [[ "${SKIP_SYNC:-0}" != "1" ]]; then
+    reset_kleaf_worktrees_before_sync "${src_dir}" "${ack_dir}" "${ack_rel}" "${dir_name}"
   fi
   cd "${src_dir}"
 
@@ -821,22 +950,19 @@ build_kleaf_grapheneos() {
       for attempt in 1 2 3; do
         local resolved_manifest="${sync_manifest}"
         if [[ -f "${sync_manifest}" ]]; then
-          if resolved_manifest="$(python3 "${REPO_ROOT}/kernel/resolve_manifest_refs.py" --input "${sync_manifest}" --output "${staged_manifest}")"; then
-            :
-          else
+          if ! resolved_manifest="$(python3 "${REPO_ROOT}/kernel/resolve_manifest_refs.py" --input "${sync_manifest}" --output "${staged_manifest}")"; then
             echo "WARN: resolve_manifest_refs.py failed on attempt ${attempt}/3; retrying..." >&2
             sleep 10
             continue
           fi
         fi
         if [[ "${resolved_manifest}" != "$(realpath "${sync_manifest}" 2>/dev/null || printf '%s' "${sync_manifest}")" ]]; then
-          if (cd "${src_dir}" && \
-              repo init --standalone-manifest -u "file://${resolved_manifest}" --groups=dependencies --partial-clone && \
-              repo sync --current-branch --no-tags "-j${CI_JOBS}"); then
+          if repo init --standalone-manifest -u "file://${resolved_manifest}" --groups=dependencies --partial-clone && \
+              repo sync --current-branch --no-tags "-j${CI_JOBS}"; then
             sync_ok=1
             break
           fi
-        elif (cd "${src_dir}" && bash "${src_dir}/sync.sh" "-j${CI_JOBS}"); then
+        elif bash "${src_dir}/sync.sh" "-j${CI_JOBS}"; then
           sync_ok=1
           break
         fi
@@ -870,8 +996,6 @@ build_kleaf_grapheneos() {
     exit 1
   fi
 
-  local ack_rel="${KLEAF_ACK_DIR:-${default_ack_rel}}"
-  local ack_dir="${src_dir}/${ack_rel}"
   if [[ ! -d "${ack_dir}" || ! -f "${ack_dir}/BUILD.bazel" ]]; then
     echo "ERROR: expected common kernel tree missing after sync: ${ack_dir}" >&2
     exit 1
@@ -910,7 +1034,6 @@ build_kleaf_grapheneos() {
     --src-label "${dir_name}" \
     --mode "${BUILD_MODE}" \
     --patches-root "${REPO_ROOT}/kernel/patches" \
-    --ack-reset-path "arch/arm64/configs/gki_defconfig" \
     --ack-reset-path "BUILD.bazel" \
     --manifest "${patch_manifest}" \
     -- ${patch_files[@]+"${patch_files[@]}"}
@@ -951,11 +1074,8 @@ build_kleaf_grapheneos() {
       "--nokmi_symbol_list_strict_mode"
       "--nokmi_symbol_list_violations_check"
     )
-  elif [[ "${BUILD_MODE}" == "baseline" ]]; then
-    echo "--- Building unmodified GrapheneOS baseline ---"
   else
-    echo "ERROR: invalid BUILD_MODE='${BUILD_MODE}' (expected custom or baseline)" >&2
-    exit 1
+    echo "--- Building unmodified GrapheneOS baseline ---"
   fi
 
   local kleaf_pkg="${KLEAF_PACKAGE:-//private/devices/google/${KLEAF_TARGET}}"
@@ -985,13 +1105,10 @@ build_kleaf_grapheneos() {
 
   echo "--- Signing kernel modules with GKI (${ack_rel}) key ---"
   local sign_key=""
-  local cand=""
-  for cand in "${src_dir}/bazel-bin/${ack_rel}/kernel_aarch64/certs/signing_key.pem"; do
-    if [[ -f "${cand}" && -f "$(dirname "${cand}")/signing_key.x509" ]]; then
-      sign_key="${cand}"
-      break
-    fi
-  done
+  local cand="${src_dir}/bazel-bin/${ack_rel}/kernel_aarch64/certs/signing_key.pem"
+  if [[ -f "${cand}" && -f "$(dirname "${cand}")/signing_key.x509" ]]; then
+    sign_key="${cand}"
+  fi
   if [[ -z "${sign_key}" ]]; then
     while IFS= read -r cand; do
       [[ -z "${cand}" ]] && continue
@@ -1046,65 +1163,11 @@ build_kleaf_grapheneos() {
   fi
   echo "  Verified ${total_ko}/${total_ko} signed .ko modules"
 
-  local modinfo_bin=""
-  modinfo_bin="$(command -v modinfo 2>/dev/null || true)"
-  if [[ -z "${modinfo_bin}" && -x /usr/sbin/modinfo ]]; then
-    modinfo_bin="/usr/sbin/modinfo"
-  elif [[ -z "${modinfo_bin}" && -x /sbin/modinfo ]]; then
-    modinfo_bin="/sbin/modinfo"
-  fi
-  if [[ -z "${modinfo_bin}" ]]; then
-    echo "ERROR: modinfo not found (install kmod) — cannot verify module vermagic consistency" >&2
-    exit 1
-  fi
-
-  echo "--- Verifying module vermagic consistency with Image ---"
-  local expected_vm="" vm_mismatch=0 ko_vm=""
-  while IFS= read -r ko; do
-    ko_vm="$("${modinfo_bin}" -F vermagic "${ko}" 2>/dev/null | sed 's/[[:space:]]*$//' || true)"
-    if [[ -z "${ko_vm}" ]]; then
-      echo "ERROR: empty vermagic in $(basename "${ko}")" >&2
-      vm_mismatch=$((vm_mismatch + 1))
-    elif [[ -z "${expected_vm}" ]]; then
-      expected_vm="${ko_vm}"
-    elif [[ "${ko_vm}" != "${expected_vm}" ]]; then
-      echo "ERROR: vermagic mismatch in $(basename "${ko}"): '${ko_vm}' != '${expected_vm}'" >&2
-      vm_mismatch=$((vm_mismatch + 1))
-    fi
-  done < <(find "${KERNEL_OUT}" -type f -name '*.ko' | sort)
-  if [[ "${vm_mismatch}" -gt 0 || -z "${expected_vm}" ]]; then
-    echo "ERROR: ${vm_mismatch}/${total_ko} modules have invalid or mismatched vermagic (e.g. stale RANDSTRUCT seed)" >&2
-    exit 1
-  fi
-  if [[ -f "${KERNEL_OUT}/Image" ]]; then
-    if ! grep -aF -- "${expected_vm}" "${KERNEL_OUT}/Image" >/dev/null; then
-      echo "ERROR: Image does not contain module vermagic '${expected_vm}'" >&2
-      exit 1
-    fi
-  elif [[ -f "${KERNEL_OUT}/Image.lz4" ]]; then
-    if ! lz4 -dc "${KERNEL_OUT}/Image.lz4" | grep -aF -- "${expected_vm}" >/dev/null; then
-      echo "ERROR: Image.lz4 does not contain module vermagic '${expected_vm}'" >&2
-      exit 1
-    fi
-  elif [[ -f "${KERNEL_OUT}/Image.gz" ]]; then
-    if ! gzip -dc "${KERNEL_OUT}/Image.gz" | grep -aF -- "${expected_vm}" >/dev/null; then
-      echo "ERROR: Image.gz does not contain module vermagic '${expected_vm}'" >&2
-      exit 1
-    fi
-  else
-    echo "ERROR: no kernel Image found in ${KERNEL_OUT} to verify against module vermagic '${expected_vm}'" >&2
-    exit 1
-  fi
-  echo "  Verified vermagic across Image + ${total_ko} modules: ${expected_vm}"
-  local expected_kver="${expected_vm%% *}"
-  if [[ "${#expected_kver}" -gt 64 ]]; then
-    echo "ERROR: kernel release '${expected_kver}' exceeds 64-byte Linux UTS_RELEASE limit (${#expected_kver} chars)" >&2
-    exit 1
-  fi
-  if [[ -n "${KERNEL_LOCALVERSION}" && "${expected_kver}" != *"${KERNEL_LOCALVERSION}"* ]]; then
-    echo "ERROR: kernel release '${expected_kver}' missing expected KERNEL_LOCALVERSION '${KERNEL_LOCALVERSION}'" >&2
-    exit 1
-  fi
+  local target_kimg="${KERNEL_IMAGE:-Image}"
+  echo "--- Verifying module vermagic consistency with ${target_kimg} ---"
+  verify_kernel_vermagic "${KERNEL_OUT}" "${KERNEL_OUT}/${target_kimg}"
+  echo "  Verified vermagic across ${target_kimg} + ${VERIFIED_KO_COUNT} modules: ${VERIFIED_VERMAGIC}"
+  validate_kernel_release "${VERIFIED_VERMAGIC%% *}"
 
   if [[ -d "${src_dir}/tools/mkbootimg" ]]; then
     cp -a "${src_dir}/tools/mkbootimg" "${KERNEL_OUT}/mkbootimg"
@@ -1155,42 +1218,19 @@ build_kleaf_grapheneos() {
   if [[ -n "${resolved_cfg}" ]]; then
     cp "${resolved_cfg}" "${KERNEL_OUT}/kernel.config"
     echo "--- Saved resolved kernel config: ${KERNEL_OUT}/kernel.config (from ${resolved_cfg}) ---"
-
-    local check_cfg="${CHECK_CONFIG_SH:-/opt/headless-phone/check-config.sh}"
-    if [[ -x "${check_cfg}" ]]; then
-      echo "--- Running Docker check-config.sh ---"
-      "${check_cfg}" "${KERNEL_OUT}/kernel.config" > "${KERNEL_OUT}/check-config.txt" 2>&1 || true
-      cat "${KERNEL_OUT}/check-config.txt"
-    fi
   else
     echo "WARN: resolved .config not found in dist or bazel-bin" >&2
   fi
 
-  local scratch_kb
-  scratch_kb="$(du -sk "${BUILD_WORKDIR}" 2>/dev/null | awk 'NR==1{print $1}' || true)"
-  scratch_kb="${scratch_kb:-0}"
   local common_sha=""
   if [[ -d "${ack_dir}/.git" || -f "${ack_dir}/.git" ]]; then
     common_sha="$(git -C "${ack_dir}" rev-parse HEAD)"
   fi
-  if [[ -f "${patch_manifest}" ]]; then
-    cp -a "${patch_manifest}" "${KERNEL_OUT}/patches-manifest.tsv"
-  fi
-  cat > "${KERNEL_OUT}/build-info.txt" <<EOF
-DEVICE=${DEVICE}
-KERNEL_BACKEND=${KERNEL_BACKEND}
-KLEAF_TARGET=${KLEAF_TARGET}
-BUILD_MODE=${BUILD_MODE}
-KERNEL_LOCALVERSION=${KERNEL_LOCALVERSION}
-LTO_MODE=${LTO_MODE}
-KERNEL_PIXEL_SHA=$(git rev-parse HEAD)
-KERNEL_COMMON_SHA=${common_sha}
-MODULE_COUNT=${total_ko}
-SCRATCH_MIB=$((scratch_kb / 1024))
-EOF
-
-  echo "=== Kernel build complete ==="
-  cat "${KERNEL_OUT}/build-info.txt"
+  finalize_kernel_build "${patch_manifest}" "${total_ko}" \
+    "KLEAF_TARGET=${KLEAF_TARGET}" \
+    "LTO_MODE=${LTO_MODE}" \
+    "KERNEL_PIXEL_SHA=$(git rev-parse HEAD)" \
+    "KERNEL_COMMON_SHA=${common_sha}"
 }
 
 case "${KERNEL_BACKEND}" in

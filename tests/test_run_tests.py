@@ -19,20 +19,24 @@ REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 
 
 class TestRunTestsRunner(unittest.TestCase):
-    def test_resolve_test_modules_handles_paths_and_inventory(self) -> None:
-        mods = run_tests.resolve_test_modules(
-            ["tests/test_ci_plan.py", "test_lm", "tests.test_vpu"],
-            tests_dir=REPO_ROOT / "tests",
-        )
+    def test_resolve_test_targets_handles_paths_and_inventory(self) -> None:
+        self.assertFalse(hasattr(run_tests, "resolve_test_modules"))
+        mods = [
+            t.name
+            for t in run_tests.resolve_test_targets(
+                ["tests/test_ci_plan.py", "test_lm", "tests.test_vpu"],
+                tests_dir=REPO_ROOT / "tests",
+            )
+        ]
         self.assertEqual(mods, ["tests.test_ci_plan", "tests.test_lm", "tests.test_vpu"])
 
-        all_mods = run_tests.resolve_test_modules([], tests_dir=REPO_ROOT / "tests")
+        all_mods = [t.name for t in run_tests.resolve_test_targets([], tests_dir=REPO_ROOT / "tests")]
         expected = {f"tests.{p.stem}" for p in (REPO_ROOT / "tests").glob("test_*.py")}
         self.assertTrue(expected.issubset(set(all_mods)))
 
         # Paths outside tests_dir must fail closed.
         with self.assertRaises(ValueError):
-            run_tests.resolve_test_modules(["tools/run_tests.py"], tests_dir=REPO_ROOT / "tests")
+            run_tests.resolve_test_targets(["tools/run_tests.py"], tests_dir=REPO_ROOT / "tests")
 
     def test_runner_parallel_workers_errors_skips_unexpected_and_zero_tests(self) -> None:
         with tempfile.TemporaryDirectory() as td:

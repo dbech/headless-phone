@@ -88,7 +88,6 @@ ONNX_MODEL_TYPE="yolo-generic"
 ONNX_WIDTH="320"
 ONNX_HEIGHT="320"
 HAS_ONNX_MODEL_OPT="0"
-SKIP_DOCKER_START="0"
 WIDTH="1600"
 HEIGHT="1200"
 DETECT_WIDTH=""
@@ -110,7 +109,7 @@ DO_TEARDOWN="0"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --cameras)
+    --cameras|--camera)
       if [[ $# -lt 2 ]]; then
         echo "ERROR: $1 requires a value" >&2
         exit 2
@@ -121,20 +120,7 @@ while [[ $# -gt 0 ]]; do
       fi
       CAMERAS_SPEC="$2"
       HAS_CAMERA_FLAG="1"
-      shift 2
-      ;;
-    --camera)
-      if [[ $# -lt 2 ]]; then
-        echo "ERROR: $1 requires a value" >&2
-        exit 2
-      fi
-      if [[ "${HAS_CAMERA_FLAG}" == "1" ]]; then
-        echo "ERROR: specify only one of --cameras or --camera" >&2
-        exit 2
-      fi
-      CAMERAS_SPEC="$2"
-      HAS_CAMERA_FLAG="1"
-      SINGLE_CAMERA_ONLY="1"
+      [[ "$1" == "--camera" ]] && SINGLE_CAMERA_ONLY="1"
       shift 2
       ;;
     --width)        WIDTH="${2:?--width requires a value}"; shift 2 ;;
@@ -313,26 +299,6 @@ if [[ "${HAS_CAMERA_FLAG}" == "1" && "${HAS_NO_CAMERA_FLAG}" == "1" ]]; then
   exit 2
 fi
 
-HOST_DEVICE=""
-HOST_SOC=""
-DEVICE_FILE="${HEADLESS_DEVICE_FILE:-/etc/headless-phone/device}"
-DEVICE_CONF="${HEADLESS_DEVICE_CONF:-/etc/headless-phone/device.conf}"
-if [[ -r "${DEVICE_FILE}" ]]; then
-  HOST_DEVICE="$(tr -d '[:space:]' < "${DEVICE_FILE}")"
-fi
-if [[ -r "${DEVICE_CONF}" ]]; then
-  while IFS='=' read -r k v; do
-    v="${v%\"}"
-    v="${v#\"}"
-    v="${v%\'}"
-    v="${v#\'}"
-    case "${k}" in
-      DEVICE_CODENAME|DEVICE) [[ -z "${HOST_DEVICE}" ]] && HOST_DEVICE="${v}" ;;
-      DEVICE_SOC) HOST_SOC="${v}" ;;
-    esac
-  done < "${DEVICE_CONF}"
-fi
-
 ENABLE_CAMERA="1"
 if [[ "${HAS_CAMERA_FLAG}" == "1" ]]; then
   if [[ "${HAS_GS101_CAMERA}" != "1" ]]; then
@@ -386,25 +352,17 @@ normalize_uint() {
 }
 
 normalize_int() {
-  local raw="$1"
-  if [[ ! "${raw}" =~ ^-?[0-9]+$ ]]; then
-    return 1
-  fi
-  local sign=""
-  local body="${raw}"
+  local sign="" body="$1" stripped
   if [[ "${body}" == -* ]]; then
     sign="-"
     body="${body#-}"
   fi
-  local stripped="${body#"${body%%[!0]*}"}"
-  if [[ -z "${stripped}" ]]; then
+  stripped="$(normalize_uint "${body}")" || return 1
+  if [[ "${stripped}" == "0" ]]; then
     printf '0\n'
-    return 0
+  else
+    printf '%s%s\n' "${sign}" "${stripped}"
   fi
-  if (( ${#stripped} > 10 )); then
-    return 1
-  fi
-  printf '%s%s\n' "${sign}" "${stripped}"
 }
 
 # Normalize integer options to canonical base-10 before range checks and systemd forwarding
@@ -600,59 +558,7 @@ case "${NIGHT_MODE}" in
     ;;
 esac
 if [[ -n "${FOCUS_DISTANCE}" ]]; then
-  if ! FOCUS_KIND="$(python3 - "${FOCUS_DISTANCE}" <<'PYEOF'
-from decimal import Decimal, InvalidOperation
-import re, sys
-
-raw = sys.argv[1].strip()
-if not raw:
-    sys.exit(2)
-
-cam_spec_re = re.compile(r"^(0|[1-9][0-9]*)(?:\.(0|[1-9][0-9]*))?$")
-cam_name_re = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,63}$")
-
-def valid_diopter(s: str) -> bool:
-    t = s.strip()
-    if not t or "_" in t or not re.match(r"^-?[0-9]+(?:\.[0-9]+)?$", t):
-        return False
-    try:
-        v = Decimal(t)
-    except InvalidOperation:
-        return False
-    if not v.is_finite() or v < 0 or v > Decimal("15"):
-        return False
-    if v == 0:
-        return True
-    return v >= Decimal("1e-6")
-
-if "=" not in raw and "," not in raw:
-    if raw.lower() == "auto":
-        print("auto")
-        sys.exit(0)
-    if valid_diopter(raw):
-        print("scalar")
-        sys.exit(0)
-    sys.exit(2)
-
-parts = raw.split(",")
-if len(parts) > 2:
-    sys.exit(2)
-for part in parts:
-    item = part.strip()
-    if not item or "=" not in item:
-        sys.exit(2)
-    k, v = item.split("=", 1)
-    if "=" in v:
-        sys.exit(2)
-    k = k.strip()
-    v = v.strip()
-    if not (cam_spec_re.match(k) or cam_name_re.match(k)):
-        sys.exit(2)
-    if v.lower() != "auto" and not valid_diopter(v):
-        sys.exit(2)
-print("per")
-PYEOF
-  )"; then
+  if ! FOCUS_KIND="$(python3 "${SCRIPT_DIR}/frigate_config.py" check-focus --focus-distance "${FOCUS_DISTANCE}" 2>/dev/null)"; then
     echo "ERROR: --focus-distance must be 0, 0.000001..15.0, auto, or CAM=D|auto,... (got '${FOCUS_DISTANCE}')" >&2
     exit 2
   fi
@@ -722,16 +628,11 @@ if [[ "${ENABLE_CAMERA}" == "1" ]]; then
     CAMERA_SPECS+=("${cam_spec}")
     STREAM_ARGS+=(--stream "${cam_spec}=rtsp://127.0.0.1:8554/${cam_name}")
   done <<< "${RESOLVED_LINES}"
-  if [[ "${SINGLE_CAMERA_ONLY}" == "1" && "${#CAMERA_NAMES[@]}" -ne 1 ]]; then
-    echo "ERROR: --camera accepts a single camera only (got ${#CAMERA_NAMES[@]})" >&2
-    exit 2
-  fi
   if [[ -n "${FOCUS_DISTANCE}" ]]; then
     RESOLVED_FOCUS_DISTANCE="$(python3 "${SCRIPT_DIR}/frigate_config.py" resolve-focus --cameras "${CAMERAS_SPEC}" --focus-distance "${FOCUS_DISTANCE}")"
   fi
 fi
 
-RTSP_RENDER_ARGS=()
 if [[ "${#RTSP_CAMERAS[@]}" -gt 0 ]]; then
   for rtsp_entry in "${RTSP_CAMERAS[@]}"; do
     RTSP_RENDER_ARGS+=(--rtsp-camera "${rtsp_entry}")
@@ -911,13 +812,11 @@ if [[ "${FORCE_CONFIG}" == "0" && -f "${CONFIG_PATH}" ]]; then
     exit 2
   fi
   if [[ "${ENABLE_CAMERA}" == "0" ]]; then
-    if disabled="$(python3 "${SCRIPT_DIR}/frigate_config.py" disable-internal "${CONFIG_PATH}")"; then
+    if python3 "${SCRIPT_DIR}/frigate_config.py" disable-internal --dry-run "${CONFIG_PATH}" >/dev/null; then
       :
     else
       rc=$?
-      if [[ "${rc}" -eq 10 ]]; then
-        echo "Disabled internal camera(s) (${disabled}) in ${CONFIG_PATH}"
-      else
+      if [[ "${rc}" -ne 10 ]]; then
         exit "${rc}"
       fi
     fi
@@ -1040,13 +939,9 @@ if [[ "${NEED_POSITIVE_FOCUS_CHECK}" == "1" && "${FOCUS_VALIDATED}" == "0" ]]; t
     FOCUS_PROBE_PID=$!
     set +m
   fi
-  if [[ -n "${PENDING_FOCUS_SIG}" ]]; then
-    trap '' INT TERM HUP
-    FOCUS_PROBE_LAUNCHING="0"
-    on_focus_probe_signal "${PENDING_FOCUS_SIG}"
-  fi
   FOCUS_PROBE_LAUNCHING="0"
   if [[ -n "${PENDING_FOCUS_SIG}" ]]; then
+    trap '' INT TERM HUP
     on_focus_probe_signal "${PENDING_FOCUS_SIG}"
   fi
   wait "${FOCUS_PROBE_PID}" || fc_rc=$?
@@ -1103,8 +998,13 @@ install -m 0644 "${SCRIPT_DIR}/docker-compose.yml" "${STATE_DIR}/docker-compose.
 COMPOSE_ARGS=(-f "${STATE_DIR}/docker-compose.yml")
 RETAINED_CONFIG_USES_V4L2M2M="0"
 if [[ "${FORCE_CONFIG}" != "1" && -f "${CONFIG_PATH}" ]]; then
-  if python3 "${SCRIPT_DIR}/frigate_config.py" has-v4l2m2m-hwaccel "${CONFIG_PATH}" >/dev/null 2>&1; then
+  if python3 "${SCRIPT_DIR}/frigate_config.py" has-v4l2m2m-hwaccel "${CONFIG_PATH}" >/dev/null; then
     RETAINED_CONFIG_USES_V4L2M2M="1"
+  else
+    hw_rc=$?
+    if [[ "${hw_rc}" -ne 1 ]]; then
+      exit "${hw_rc}"
+    fi
   fi
 fi
 if [[ "${HWACCEL}" != "none" ]]; then
@@ -1121,15 +1021,9 @@ EOF
   cleanup_legacy_hwaccel_override
   COMPOSE_ARGS+=(-f "${HWACCEL_COMPOSE}")
 elif [[ "${RETAINED_CONFIG_USES_V4L2M2M}" == "1" ]]; then
-  if [[ "${HWACCEL_MODE}" == "none" ]]; then
-    echo "ERROR: existing ${CONFIG_PATH} still configures V4L2 M2M hwaccel (h264_v4l2m2m / hevc_v4l2m2m)." >&2
-    echo "Re-run with --hwaccel none --force-config to regenerate config.yml without hwaccel, or remove hwaccel_args manually." >&2
-    exit 2
-  else
-    echo "ERROR: existing ${CONFIG_PATH} configures V4L2 M2M hwaccel (h264_v4l2m2m / hevc_v4l2m2m), but Qualcomm Venus decoder is currently unavailable." >&2
-    echo "Preserving ${HWACCEL_COMPOSE} untouched; restore the Venus decoder device or re-run with --hwaccel none --force-config." >&2
-    exit 2
-  fi
+  echo "ERROR: existing ${CONFIG_PATH} configures V4L2 M2M hwaccel (h264_v4l2m2m / hevc_v4l2m2m), but Qualcomm Venus decoder is currently unavailable." >&2
+  echo "Preserving ${HWACCEL_COMPOSE} untouched; restore the Venus decoder device or re-run with --hwaccel none --force-config." >&2
+  exit 2
 else
   rm -f "${HWACCEL_COMPOSE}"
   cleanup_legacy_hwaccel_override
@@ -1177,6 +1071,18 @@ if [[ "${FORCE_CONFIG}" == "1" || ! -f "${CONFIG_PATH}" ]]; then
     trap - EXIT
   )
 elif [[ -f "${CONFIG_PATH}" ]]; then
+  if [[ "${ENABLE_CAMERA}" == "0" ]]; then
+    if disabled="$(python3 "${SCRIPT_DIR}/frigate_config.py" disable-internal "${CONFIG_PATH}")"; then
+      :
+    else
+      rc=$?
+      if [[ "${rc}" -eq 10 ]]; then
+        echo "Disabled internal camera(s) (${disabled}) in ${CONFIG_PATH}"
+      else
+        exit "${rc}"
+      fi
+    fi
+  fi
   chmod 0600 "${CONFIG_PATH}"
 fi
 
@@ -1328,9 +1234,9 @@ fi
 
 cleanup_retained_legacy_frigate_clis
 
-LAN_IP="$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src"){print $(i+1); exit}}')"
+LAN_IP="$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src"){print $(i+1); exit}}' || true)"
 if [[ -z "${LAN_IP}" ]]; then
-  LAN_IP="$(hostname -I | awk '{print $1}')"
+  LAN_IP="$(hostname -I 2>/dev/null | awk '{print $1}' || true)"
 fi
 echo "=== Done! ==="
 if [[ "${SKIP_DOCKER_START}" == "1" ]]; then

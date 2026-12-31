@@ -1,8 +1,9 @@
 import { useEffect, useRef } from "react";
 import { formatBytes, rootfsForDistro, type ReleaseSummary } from "../api/releases";
-import { autoBootctrlMinReleaseLabel, supportsAutoBootctrlForSelection } from "../config/schema";
+import { describeBootctrlOrExperimentalNotice, supportsAutoBootctrlForSelection } from "../config/schema";
+import { getRequiredBootPartitionSpecs } from "../fastboot/guardrails";
 import { inspectVbmetaImage } from "../fastboot/vbmeta";
-import { DEVICE_CATALOG, DISTRO_LABELS, getEffectiveVerificationStatus, isExperimentalDistroInstall, type DeviceProfile, type Distro } from "../types/devices";
+import { DEVICE_CATALOG, DISTRO_LABELS, getEffectiveVerificationStatus, type DeviceProfile, type Distro } from "../types/devices";
 import {
   detectLocalUserdataFormat,
   findSelectedRelease,
@@ -53,8 +54,16 @@ export function ImageSource({
   );
   const bundle = release?.devices[device.codename] ?? null;
   const rootfs = rootfsForDistro(bundle, selection.selectedDistro);
-  const experimentalOs = getEffectiveVerificationStatus(device, selection.selectedDistro) === "experimental";
-  const experimentalDistroRootfs = isExperimentalDistroInstall(device, selection.selectedDistro, selection.bootOnly);
+  const bootctrlOrExperimentalNotice = describeBootctrlOrExperimentalNotice({
+    device,
+    distro: selection.selectedDistro,
+    bootOnly: selection.bootOnly,
+    mode: selection.mode,
+    autoBootctrlSupport,
+    selectedReleaseTag: release?.tag ?? null,
+    hasRelease: Boolean(release),
+    context: "notice",
+  });
 
   return (
     <Section title="Phone and image">
@@ -140,35 +149,8 @@ export function ImageSource({
         </Field>
       </div>
 
-      {experimentalOs && device.verificationStatus === "verified" && (
-        <p className="mt-3 text-sm text-warn">
-          {experimentalDistroRootfs ? (
-            <>
-              {DISTRO_LABELS[selection.selectedDistro]} is experimental on {device.name}. This OS has not been verified on hardware yet and ships with automatic boot-success marking disabled (<code>BOOTCTRL_BACKEND=none</code>).
-            </>
-          ) : (
-            <>
-              Boot-only updates only the shared boot images on {device.name} and keeps your existing rootfs in place. {DISTRO_LABELS[selection.selectedDistro]} is experimental on this device.
-            </>
-          )}
-        </p>
-      )}
-      {!(experimentalOs && device.verificationStatus === "verified") &&
-        (device.verificationStatus === "experimental" ||
-          device.bootctrlBackend === "none" ||
-          autoBootctrlSupport === false ||
-          (autoBootctrlSupport === null && (selection.bootOnly || selection.mode === "local" || Boolean(release)))) && (
-        <p className="mt-3 text-sm text-warn">
-          {device.verificationStatus === "experimental" || device.bootctrlBackend === "none"
-            ? device.statusSummary
-            : autoBootctrlSupport === false
-              ? `Release ${release?.tag ?? "selected"} predates automatic ${device.bootctrlBackend} boot-success marking on ${device.name} (${device.codename}); reboots will count down slot retries until you ${device.bootctrlBackend === "devinfo" ? "reflash a newer release or align both A/B bootloaders and adopt the verified devinfo bootctrl.conf" : `upgrade or enable ${device.bootctrlBackend}`}.`
-              : selection.bootOnly
-                ? `Boot-only installs on ${device.name} (${device.codename}) keep the existing rootfs in place and only mark A/B slot success automatically if that rootfs is ${autoBootctrlMinReleaseLabel(device.codename) ?? "v0.7.0+"} (older rootfs installs keep BOOTCTRL_BACKEND=none and count down slot retries).`
-                : selection.mode === "local"
-                  ? `Local image installs on ${device.name} (${device.codename}) only mark A/B slot success automatically if the rootfs is ${autoBootctrlMinReleaseLabel(device.codename) ?? "v0.7.0+"} (older rootfs installs keep BOOTCTRL_BACKEND=none and count down slot retries).`
-                  : `Release ${release?.tag ?? "selected"} could not be verified as ${autoBootctrlMinReleaseLabel(device.codename) ?? "v0.7.0+"} for automatic ${device.bootctrlBackend} boot-success marking on ${device.name} (${device.codename}); older rootfs builds keep BOOTCTRL_BACKEND=none and count down slot retries.`}
-        </p>
+      {bootctrlOrExperimentalNotice && (
+        <p className="mt-3 text-sm text-warn">{bootctrlOrExperimentalNotice}</p>
       )}
 
       {selection.mode === "release" && bundle?.bootBundle && (
@@ -280,17 +262,9 @@ function ImageOptions({
     }
   };
 
-  const looseBootFields: Array<[keyof LocalImageSelection, string]> = [
-    ["bootImgFile", "boot.img"],
-    ...(device.hasInitBoot ? ([["initBootImgFile", "init_boot.img"]] as Array<[keyof LocalImageSelection, string]>) : []),
-    ...(device.hasVendorBoot
-      ? ([["vendorBootImgFile", "vendor_boot.img"]] as Array<[keyof LocalImageSelection, string]>)
-      : []),
-    ...(device.hasVendorKernelBoot
-      ? ([["vendorKernelBootImgFile", "vendor_kernel_boot.img"]] as Array<[keyof LocalImageSelection, string]>)
-      : []),
-    ...(device.hasDtbo ? ([["dtboImgFile", "dtbo.img"]] as Array<[keyof LocalImageSelection, string]>) : []),
-  ];
+  const looseBootFields = getRequiredBootPartitionSpecs(device).map(
+    (spec): [keyof LocalImageSelection, string] => [spec.localFileKey, spec.filename]
+  );
 
   const userdataFormat = selection.local.userdataFile ? detectLocalUserdataFormat(selection.local.userdataFile) : null;
 
@@ -380,9 +354,7 @@ function ImageOptions({
                 ? "Generates a 4 KiB AVB0 header (flags=3) in your browser to disable verity and verification on the target slot (required on first flash over stock firmware). No stock vbmeta.img needed."
                 : "Generates a minimal AVB0 header in your browser to disable verity and verification on the target slot. No stock vbmeta.img needed."
               : vb.mode === "custom"
-                ? device.soc === "gs101" || device.soc === "lga"
-                  ? "Patches a matching stock or GrapheneOS vbmeta.img in your browser to disable verity and verification on the target slot."
-                  : "Patches a matching stock vbmeta.img in your browser to disable verity and verification on the target slot."
+                ? `Patches a matching ${device.stockOsLabel ?? "stock Android"} vbmeta.img in your browser to disable verity and verification on the target slot.`
                 : "Leaves vbmeta on the target slot untouched. Only use this if AVB is already disabled on that slot."
           }
         >

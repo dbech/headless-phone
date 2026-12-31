@@ -5,23 +5,22 @@ from __future__ import annotations
 
 import contextlib
 import errno
-import importlib.machinery
-import importlib.util
 import io
 import os
 import pathlib
+import sys
 import tempfile
 import unittest
 from unittest import mock
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
-SCRIPT_PATH = REPO_ROOT / "rootfs" / "overlay" / "usr" / "local" / "sbin" / "power-metrics"
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
 
-_loader = importlib.machinery.SourceFileLoader("headless_power_metrics", str(SCRIPT_PATH))
-_spec = importlib.util.spec_from_file_location("headless_power_metrics", SCRIPT_PATH, loader=_loader)
-assert _spec and _spec.loader
-hpm = importlib.util.module_from_spec(_spec)
-_spec.loader.exec_module(hpm)
+from tests._helpers import load_script_module
+
+SCRIPT_PATH = REPO_ROOT / "rootfs" / "overlay" / "usr" / "local" / "sbin" / "power-metrics"
+hpm = load_script_module(SCRIPT_PATH, "headless_power_metrics")
 
 
 class TestHeadlessPowerMetrics(unittest.TestCase):
@@ -181,14 +180,14 @@ class TestHeadlessPowerMetrics(unittest.TestCase):
             (qusb / "type").write_text("USB_PD_DRP\n", encoding="utf-8")
             (qwls / "type").write_text("Wireless\n", encoding="utf-8")
 
-            self.assertEqual(hpm.discover_battery_supply(ps), qbat)
+            self.assertEqual(hpm.discover_battery_supplies(ps)[0], qbat)
             self.assertEqual(hpm.discover_charger_supplies(ps), [qusb, qwls])
 
             # If Pixel `battery` directory is present, it is preferred unchanged.
             pbat = ps / "battery"
             pbat.mkdir()
             (pbat / "type").write_text("Battery\n", encoding="utf-8")
-            self.assertEqual(hpm.discover_battery_supply(ps), pbat)
+            self.assertEqual(hpm.discover_battery_supplies(ps)[0], pbat)
 
     def test_sm8450_no_odpm_qcom_battmgr_and_thermals_prometheus_and_table(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -332,16 +331,16 @@ class TestHeadlessPowerMetrics(unittest.TestCase):
             (bat / "temp").write_text("310\n", encoding="utf-8")
             (bat / "status").write_text("Charging\n", encoding="utf-8")
 
-            orig_read_text = pathlib.Path.read_text
+            orig_read_bytes = pathlib.Path.read_bytes
 
-            def flaky_read_text(self_path: pathlib.Path, *args, **kwargs) -> str:
+            def flaky_read_bytes(self_path: pathlib.Path) -> bytes:
                 if self_path.name == "current_now":
                     raise OSError(errno.ENODATA, "No data available")
                 if self_path.name in ("temp", "status"):
                     raise TypeError("simulated Python 3.13 sysfs TypeError")
-                return orig_read_text(self_path, *args, **kwargs)
+                return orig_read_bytes(self_path)
 
-            with mock.patch.object(pathlib.Path, "read_text", flaky_read_text):
+            with mock.patch.object(pathlib.Path, "read_bytes", flaky_read_bytes):
                 tel = hpm.read_battery_telemetry(bat)
 
             self.assertEqual(tel["capacity_percent"], 72)
@@ -352,8 +351,6 @@ class TestHeadlessPowerMetrics(unittest.TestCase):
             self.assertNotIn("status", tel)
 
             # Python 3.13 sysfs read_bytes() returning None must never raise AttributeError.
-            orig_read_bytes = pathlib.Path.read_bytes
-
             def flaky_none(self_path: pathlib.Path) -> bytes | None:
                 if self_path.name == "status":
                     return None
@@ -401,7 +398,7 @@ class TestHeadlessPowerMetrics(unittest.TestCase):
             (flip / "temp").write_text("325\n", encoding="utf-8")
             (flip / "status").write_text("Discharging\n", encoding="utf-8")
 
-            tel = hpm.read_battery_telemetry(power_supply_root=ps)
+            tel = hpm.read_battery_telemetry(ps_root=ps)
             # Weighted SOC: (80*3 + 60*1) / 4 = 75
             self.assertEqual(tel["capacity_percent"], 75)
             self.assertAlmostEqual(tel["voltage_v"], 4.08)
@@ -446,15 +443,15 @@ class TestHeadlessPowerMetrics(unittest.TestCase):
             (virt / "status").write_text("Unknown\n", encoding="utf-8")
             (virt / "capacity").write_text("50\n", encoding="utf-8")
 
-            orig_read_text = pathlib.Path.read_text
+            orig_read_bytes = pathlib.Path.read_bytes
 
-            def virt_enodata(self_path: pathlib.Path, *args, **kwargs) -> str:
+            def virt_enodata(self_path: pathlib.Path) -> bytes:
                 if self_path.parent.name == "battery" and self_path.name == "capacity":
                     raise OSError(errno.ENODATA, "No data available")
-                return orig_read_text(self_path, *args, **kwargs)
+                return orig_read_bytes(self_path)
 
-            with mock.patch.object(pathlib.Path, "read_text", virt_enodata):
-                tel_fb = hpm.read_battery_telemetry(power_supply_root=ps)
+            with mock.patch.object(pathlib.Path, "read_bytes", virt_enodata):
+                tel_fb = hpm.read_battery_telemetry(ps_root=ps)
             self.assertEqual(tel_fb["capacity_percent"], 75)
             self.assertAlmostEqual(tel_fb["voltage_v"], 4.08)
 
@@ -490,15 +487,15 @@ class TestHeadlessPowerMetrics(unittest.TestCase):
             self.assertIn('chip="google_odpm",rail="VDD_AUX",subsystem="unknown"', prom_text)
 
             # TypeError on energy_value read must be recorded cleanly in errors, not crash.
-            orig_read_text = pathlib.Path.read_text
+            orig_read_bytes = pathlib.Path.read_bytes
 
-            def raise_typeerror(self_path: pathlib.Path, *args, **kwargs) -> str:
+            def raise_typeerror(self_path: pathlib.Path) -> bytes:
                 if self_path.name == "energy_value":
                     raise TypeError("simulated Python 3.13 sysfs TypeError")
-                return orig_read_text(self_path, *args, **kwargs)
+                return orig_read_bytes(self_path)
 
             errs: list[str] = []
-            with mock.patch.object(pathlib.Path, "read_text", raise_typeerror):
+            with mock.patch.object(pathlib.Path, "read_bytes", raise_typeerror):
                 snap = hpm.sample_odpm(iio, errors=errs)
             self.assertEqual(snap, {})
             self.assertTrue(any("failed to read energy_value" in e for e in errs))
@@ -531,10 +528,9 @@ class TestHeadlessPowerMetrics(unittest.TestCase):
             (chg / "device" / "driver").symlink_to(drv)
 
             self.assertEqual(hpm.discover_battery_supplies(ps), [bat])
-            self.assertEqual(hpm.discover_battery_supply(ps), bat)
             self.assertEqual(hpm.discover_charger_supplies(ps), [chg])
 
-            tel = hpm.read_battery_telemetry(power_supply_root=ps)
+            tel = hpm.read_battery_telemetry(ps_root=ps)
             self.assertEqual(tel["supply"], "bq27421-0")
             self.assertEqual(tel["capacity_percent"], 62)
             self.assertAlmostEqual(tel["voltage_v"], 3.95)

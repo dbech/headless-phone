@@ -75,7 +75,6 @@ KISMET_DROPIN="${KISMET_DROPIN_DIR}/headless-phone.conf"
 KISMET_FALLBACK_UNIT="/etc/systemd/system/kismet.service"
 KISMET_FALLBACK_MARKER="# Managed by headless-phone examples/kismet/setup.sh"
 
-PORTABLE_MODE="0"
 AP_MODE="0"
 AP_SSID=""
 AP_PASSPHRASE_FILE=""
@@ -121,7 +120,6 @@ usage() {
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --portable)
-      PORTABLE_MODE="1"
       AP_MODE="1"
       WIFI_SCAN="1"
       ENABLE_BLUETOOTH="1"
@@ -385,6 +383,27 @@ if [[ -f "${SITE_CONF}" && "${FORCE_CONFIG}" == "0" && "${HAS_CONFIG_OVERRIDE_FL
   exit 2
 fi
 
+# Read --ap-passphrase-file (especially '-' from stdin) BEFORE apt-get, dpkg, su, or
+# any other child inherits FD 0, then detach stdin from the passphrase pipe immediately.
+if [[ "${AP_MODE}" == "1" && -n "${AP_PASSPHRASE_FILE}" ]]; then
+  if [[ "${AP_PASSPHRASE_FILE}" == "-" ]]; then
+    IFS= read -r AP_PASSPHRASE || true
+    AP_PASSPHRASE="${AP_PASSPHRASE%$'\r'}"
+    exec </dev/null
+  else
+    if [[ ! -f "${AP_PASSPHRASE_FILE}" || -L "${AP_PASSPHRASE_FILE}" ]]; then
+      echo "ERROR: --ap-passphrase-file must be a regular non-symlink file: ${AP_PASSPHRASE_FILE}" >&2
+      exit 2
+    fi
+    IFS= read -r AP_PASSPHRASE < "${AP_PASSPHRASE_FILE}" || true
+    AP_PASSPHRASE="${AP_PASSPHRASE%$'\r'}"
+  fi
+  if [[ -z "${AP_PASSPHRASE}" ]]; then
+    echo "ERROR: empty passphrase from --ap-passphrase-file ${AP_PASSPHRASE_FILE}" >&2
+    exit 2
+  fi
+fi
+
 # Default to a dedicated unprivileged 'kismet' service account instead of a passwordless-sudo admin user.
 if [[ -z "${KISMET_USER}" ]]; then
   KISMET_USER="kismet"
@@ -439,8 +458,8 @@ if [[ "${SKIP_APT}" == "0" ]]; then
   fi
 
   HAS_RTLSDR="0"
-  if [[ "${SDR_MODE}" == "rtl433" || "${SDR_MODE}" == "auto" ]]; then
-    if python3 "${SCRIPT_DIR}/kismet_config.py" detect --json | python3 -c 'import json, sys; sys.exit(0 if json.load(sys.stdin)["rtlsdr_devices"] else 1)'; then
+  if [[ "${SDR_MODE}" == "auto" ]]; then
+    if python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); import kismet_config as k; sys.exit(0 if k.discover_rtlsdr_devices() else 1)' "${SCRIPT_DIR}"; then
       HAS_RTLSDR="1"
     fi
   fi
@@ -704,9 +723,7 @@ ADMIN_CREDS="${DAEMON_CRED_DIR}/admin.creds"
 KISMET_HTTPD_USER_CONF="${STATE_DIR}/.kismet/kismet_httpd.conf"
 
 echo "=== Detecting capture hardware ==="
-DETECT_JSON="$(python3 "${INSTALL_LIB}/kismet_config.py" detect --json)"
 python3 "${INSTALL_LIB}/kismet_config.py" detect
-DEVICE_CODENAME="$(python3 -c 'import json, sys; print(json.load(sys.stdin)["device"]["codename"])' <<< "${DETECT_JSON}")"
 
 # When an existing site config is being retained (no --force-config), preserve any
 # previously configured auxiliary services (hotspot AP, internal Wi-Fi scanner)
@@ -721,25 +738,10 @@ HOTSPOT_CREDS="${DAEMON_CRED_DIR}/hotspot.creds"
 PRESERVED_EXISTING_AP="0"
 if [[ "${AP_MODE}" == "1" ]]; then
   if [[ -z "${AP_SSID}" ]]; then
+    DEVICE_CODENAME="$(python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); import kismet_config as k; print(k.detect_device_info()["codename"])' "${INSTALL_LIB}")"
     AP_SSID="headless-kismet-${DEVICE_CODENAME}"
   fi
-  if [[ -n "${AP_PASSPHRASE_FILE}" ]]; then
-    if [[ "${AP_PASSPHRASE_FILE}" == "-" ]]; then
-      IFS= read -r AP_PASSPHRASE || true
-      AP_PASSPHRASE="${AP_PASSPHRASE%$'\r'}"
-    else
-      if [[ ! -f "${AP_PASSPHRASE_FILE}" || -L "${AP_PASSPHRASE_FILE}" ]]; then
-        echo "ERROR: --ap-passphrase-file must be a regular non-symlink file: ${AP_PASSPHRASE_FILE}" >&2
-        exit 2
-      fi
-      IFS= read -r AP_PASSPHRASE < "${AP_PASSPHRASE_FILE}" || true
-      AP_PASSPHRASE="${AP_PASSPHRASE%$'\r'}"
-    fi
-    if [[ -z "${AP_PASSPHRASE}" ]]; then
-      echo "ERROR: empty passphrase from --ap-passphrase-file ${AP_PASSPHRASE_FILE}" >&2
-      exit 2
-    fi
-  else
+  if [[ -z "${AP_PASSPHRASE}" ]]; then
     if [[ -f "${HOTSPOT_CREDS}" && ! -L "${HOTSPOT_CREDS}" ]]; then
       AP_PASSPHRASE="$(awk '/^passphrase=/{sub(/^passphrase=/, ""); print; exit}' "${HOTSPOT_CREDS}" || true)"
     fi
@@ -893,10 +895,6 @@ if [[ "${HAS_BIND_FLAG}" == "1" || "${RENDERED_SITE_CONF}" == "1" ]]; then
     echo "ERROR: effective httpd_bind_address '${EFF_BIND}' does not match requested '${BIND_ADDRESS}' (overridden by a drop-in or opt_override under /etc/kismet/). Remove or update the conflicting override." >&2
     exit 2
   fi
-fi
-if ! [[ "${EFF_LOG_DIR}" =~ ^/[A-Za-z0-9._/-]+$ ]]; then
-  echo "ERROR: unsafe log_prefix '${EFF_LOG_DIR}' in ${SITE_CONF}" >&2
-  exit 2
 fi
 
 EFF_IS_LOOPBACK="0"
@@ -1099,89 +1097,6 @@ EOF
 elif [[ "${RETAIN_EXISTING_CONFIG}" == "1" && -f /etc/systemd/system/kismet-wifi-scan.service ]]; then
   PRESERVED_EXISTING_WIFI_SCAN="1"
   echo "=== Preserving existing kismet-wifi-scan.service (pass --force-config to remove or --wifi-scan to reconfigure) ==="
-  # Migrate legacy Wants=kismet.service off retained scanner units so a failed bind rollback
-  # cannot have kismet-wifi-scan.service pull an unverified kismet.service back up on reboot.
-  if [[ ! -L /etc/systemd/system/kismet-wifi-scan.service ]]; then
-    TMP_WIFI_SCAN_UNIT="$(mktemp /etc/systemd/system/.kismet-wifi-scan.service.XXXXXX)"
-    trap 'rm -f "${TMP_WIFI_SCAN_UNIT}"' EXIT
-    MIG_RC=0
-    python3 - /etc/systemd/system/kismet-wifi-scan.service "${TMP_WIFI_SCAN_UNIT}" <<'PYEOF' || MIG_RC=$?
-import pathlib, re, sys
-
-def has_unescaped_trailing_backslash(text: str) -> bool:
-    return ((len(text) - len(text.rstrip("\\"))) % 2) == 1
-
-src, dst = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
-raw_text = src.read_text(encoding="utf-8", errors="replace")
-has_bom = raw_text.startswith("\ufeff")
-if has_bom:
-    raw_text = raw_text[1:]
-raw_lines = raw_text.splitlines(keepends=True)
-out: list[str] = []
-changed = False
-in_unit_section = False
-i = 0
-n = len(raw_lines)
-while i < n:
-    line = raw_lines[i]
-    stripped = line.lstrip(" \t")
-    if stripped.startswith(("#", ";")) or not stripped.strip():
-        out.append(line)
-        i += 1
-        continue
-    if stripped.startswith("[") and stripped.rstrip().endswith("]"):
-        in_unit_section = stripped.strip() == "[Unit]"
-        out.append(line)
-        i += 1
-        continue
-    chunk = [line]
-    parts = [line.rstrip("\r\n")]
-    comments: list[str] = []
-    while has_unescaped_trailing_backslash(parts[-1]):
-        parts[-1] = parts[-1][:-1]
-        i += 1
-        while i < n:
-            nxt = raw_lines[i]
-            chunk.append(nxt)
-            if nxt.lstrip(" \t").startswith(("#", ";")):
-                comments.append(nxt)
-                i += 1
-                continue
-            parts.append(nxt.rstrip("\r\n"))
-            break
-        else:
-            break
-    logical = " ".join(parts)
-    if in_unit_section:
-        m = re.match(r"^([ \t]*)Wants[ \t]*=(.*)$", logical)
-        if m:
-            tokens = m.group(2).split()
-            if "kismet.service" in tokens:
-                changed = True
-                kept = [tok for tok in tokens if tok != "kismet.service"]
-                out.extend(comments)
-                if kept:
-                    out.append(f"{m.group(1)}Wants={' '.join(kept)}\n")
-                i += 1
-                continue
-    out.extend(chunk)
-    i += 1
-
-if changed:
-    dst.write_text(("\ufeff" if has_bom else "") + "".join(out), encoding="utf-8")
-    sys.exit(0)
-sys.exit(10)
-PYEOF
-    if [[ "${MIG_RC}" -eq 0 ]]; then
-      chmod 0644 "${TMP_WIFI_SCAN_UNIT}"
-      mv -f "${TMP_WIFI_SCAN_UNIT}" /etc/systemd/system/kismet-wifi-scan.service
-    elif [[ "${MIG_RC}" -eq 10 ]]; then
-      rm -f "${TMP_WIFI_SCAN_UNIT}"
-    else
-      exit "${MIG_RC}"
-    fi
-    trap - EXIT
-  fi
 else
   systemctl disable --now kismet-wifi-scan.service 2>/dev/null || true
   rm -f /etc/systemd/system/kismet-wifi-scan.service
@@ -1357,16 +1272,16 @@ if [[ "${AP_MODE}" == "1" ]]; then
   echo "Hotspot creds:    sudo cat ${HOTSPOT_CREDS}"
   if [[ "${EFF_IS_LOOPBACK}" == "1" ]]; then
     echo "WARN:             Kismet httpd_bind_address is loopback (${EFF_BIND}); hotspot clients cannot reach port ${EFF_PORT} directly."
-    echo "Kismet Web UI:    http://127.0.0.1:${EFF_PORT} (use SSH forward or --bind-address 0.0.0.0 --force-config)"
+    echo "Kismet Web UI:    ${EFF_KISMET_URL} (use SSH forward or --bind-address 0.0.0.0 --force-config)"
   else
     echo "Kismet Web UI:    http://${AP_IP}:${EFF_PORT} (or http://kismet.local:${EFF_PORT})"
   fi
   if [[ -s "${ADMIN_CREDS}" ]]; then
     echo "Kismet login:     sudo cat ${ADMIN_CREDS}"
   fi
-elif [[ "${EFF_BIND}" == "127.0.0.1" || "${EFF_BIND}" == "localhost" || "${EFF_BIND}" == "::1" ]]; then
-  echo "Kismet Web UI:    http://127.0.0.1:${EFF_PORT} (loopback-only for safe first-boot enrollment)"
-  echo "SSH forward:      ssh -L ${EFF_PORT}:127.0.0.1:${EFF_PORT} ${OPERATOR_USER:-admin}@${DISPLAY_HOST}"
+elif [[ "${EFF_IS_LOOPBACK}" == "1" ]]; then
+  echo "Kismet Web UI:    ${EFF_KISMET_URL} (loopback-only for safe first-boot enrollment)"
+  echo "SSH forward:      ssh -L ${EFF_PORT}:${EFF_LOCAL_HOST}:${EFF_PORT} ${OPERATOR_USER:-admin}@${DISPLAY_HOST}"
 else
   echo "Kismet Web UI:    http://${DISPLAY_HOST}:${EFF_PORT}"
   if [[ -s "${ADMIN_CREDS}" ]]; then

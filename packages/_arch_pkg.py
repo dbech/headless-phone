@@ -25,7 +25,6 @@ import re
 import shutil
 import stat
 import subprocess
-import sys
 import tarfile
 
 _SAFE_PKGNAME_RE = re.compile(r"^[a-z0-9][a-z0-9@._+-]*$")
@@ -62,14 +61,13 @@ def sanitize_arch_version(raw_version: str, pkgrel_override: str | None = None) 
         raise ValueError(f"epoch colons are not supported in --version: {raw_version!r}")
 
     pkgrel = "1"
+    m = _SPLIT_PKGREL_RE.fullmatch(ver)
+    if m:
+        ver, pkgrel = m.group(1), m.group(2)
     if pkgrel_override is not None and pkgrel_override.strip() != "":
         pkgrel = pkgrel_override.strip()
         if not _SAFE_PKGREL_RE.fullmatch(pkgrel):
             raise ValueError(f"invalid --pkgrel {pkgrel!r}")
-    else:
-        m = _SPLIT_PKGREL_RE.fullmatch(ver)
-        if m:
-            ver, pkgrel = m.group(1), m.group(2)
 
     # Remove Debian pre-release tilde so `0.7.0~git...` -> `0.7.0git...` (which sorts
     # strictly below `0.7.0` under libalpm's vercmp alpha-after-digit rule).

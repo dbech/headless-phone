@@ -1,22 +1,21 @@
 /*
- * Minimal liblog.so shim for headless-phone LiteRT-LM runtime.
+ * Minimal liblog.so shim shared by headless-phone LiteRT-LM and Edge TPU runtimes.
  *
  * Routes Android liblog messages to stderr only when HEADLESS_LM_VERBOSE=1
  * (or HEADLESS_TPU_VERBOSE=1 or FATAL priority >= 7), keeping structured
  * JSON/text output clean on vanilla Debian arm64.
  *
+ * Compile with -DHEADLESS_LOG_PREFIX='"tpu"' for the Edge TPU runtime
+ * (defaults to "lm").
+ *
  * License: AGPL-3.0-only
  */
 
-#include <stdarg.h>
-#include <stddef.h>
+#include "../_bionic_common.h"
 
-extern int fprintf(void *stream, const char *fmt, ...);
-extern int vfprintf(void *stream, const char *fmt, va_list ap);
-extern int fflush(void *stream);
-extern char *getenv(const char *name);
-extern void abort(void);
-extern void *stderr;
+#ifndef HEADLESS_LOG_PREFIX
+#define HEADLESS_LOG_PREFIX "lm"
+#endif
 
 static int should_log(int prio) {
     if (prio >= 7) {
@@ -32,7 +31,8 @@ static int should_log(int prio) {
 
 int __android_log_write(int prio, const char *tag, const char *text) {
     if (should_log(prio)) {
-        fprintf(stderr, "[lm-log %d/%s] %s\n", prio, tag ? tag : "", text ? text : "");
+        fprintf(stderr, "[" HEADLESS_LOG_PREFIX "-log %d/%s] %s\n",
+                prio, tag ? tag : "", text ? text : "");
     }
     return 1;
 }
@@ -44,7 +44,7 @@ int __android_log_buf_write(int buf_id, int prio, const char *tag, const char *t
 
 int __android_log_vprint(int prio, const char *tag, const char *fmt, va_list ap) {
     if (should_log(prio)) {
-        fprintf(stderr, "[lm-log %d/%s] ", prio, tag ? tag : "");
+        fprintf(stderr, "[" HEADLESS_LOG_PREFIX "-log %d/%s] ", prio, tag ? tag : "");
         if (fmt) {
             vfprintf(stderr, fmt, ap);
         }
@@ -65,7 +65,8 @@ int __android_log_print(int prio, const char *tag, const char *fmt, ...) {
 }
 
 void __android_log_assert(const char *cond, const char *tag, const char *fmt, ...) {
-    fprintf(stderr, "[lm-assert %s] %s", tag ? tag : "", cond ? cond : "(null)");
+    fprintf(stderr, "[" HEADLESS_LOG_PREFIX "-assert %s] %s",
+            tag ? tag : "", cond ? cond : "(null)");
     if (fmt) {
         fprintf(stderr, ": ");
         va_list ap;

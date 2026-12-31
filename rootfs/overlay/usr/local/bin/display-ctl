@@ -19,6 +19,19 @@ import sys
 import tempfile
 from typing import Any
 
+for _lib_dir in (
+    pathlib.Path(__file__).resolve().parent.parent / "lib" / "headless-phone",
+    pathlib.Path(__file__).resolve().parent.parent / "lib",
+    pathlib.Path("/usr/lib/headless-phone"),
+    pathlib.Path("/usr/local/lib"),
+):
+    if (_lib_dir / "headless_sysfs.py").is_file():
+        if str(_lib_dir) not in sys.path:
+            sys.path.insert(0, str(_lib_dir))
+        break
+
+import headless_sysfs as _hsys
+
 DEFAULT_DISPLAY_CONF = "/etc/headless-phone/display.conf"
 DEFAULT_SYSFS_ROOT = "/sys"
 DEFAULT_DEV_ROOT = "/dev"
@@ -50,18 +63,8 @@ def _entries(path: pathlib.Path) -> list[pathlib.Path]:
     return sorted(path.iterdir(), key=lambda p: p.name) if path.is_dir() else []
 
 
-def _read_text(path: pathlib.Path) -> str | None:
-    try:
-        return path.read_text(encoding="utf-8").strip()
-    except (OSError, UnicodeDecodeError):
-        return None
-
-
-def _read_int(path: pathlib.Path) -> int | None:
-    try:
-        return int(_read_text(path) or "")
-    except ValueError:
-        return None
+_read_text = _hsys.read_sysfs_text
+_read_int = _hsys.read_sysfs_int
 
 
 def boot_policy() -> dict[str, Any]:
@@ -210,12 +213,18 @@ def cmd_brightness(percent: int, device: str | None) -> None:
 
 def cmd_on(percent: int | None, device: str | None) -> None:
     _require_display()
-    _blank_framebuffers(POWER_ON)
     _require_live_output()
     if percent is not None:
-        cmd_brightness(percent, device)
+        backlights = [bl for bl in list_backlights(device) if bl["max_brightness"]]
+        if not backlights:
+            raise DisplayError("this device has no controllable backlight")
+        _blank_framebuffers(POWER_ON)
+        for bl in backlights:
+            _set_level(bl, max(1, round(bl["max_brightness"] * percent / 100)) if percent else 0)
         return
-    for bl in list_backlights(device):
+    backlights = list_backlights(device)
+    _blank_framebuffers(POWER_ON)
+    for bl in backlights:
         if bl["max_brightness"]:
             _set_level(bl, bl["brightness"] or round(bl["max_brightness"] * DEFAULT_LEVEL))
 

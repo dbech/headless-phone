@@ -42,6 +42,19 @@ try:
 except ImportError:
     fcntl = None  # type: ignore[assignment]
 
+for _lib_dir in (
+    pathlib.Path(__file__).resolve().parent.parent / "lib" / "headless-phone",
+    pathlib.Path(__file__).resolve().parent.parent / "lib",
+    pathlib.Path("/usr/lib/headless-phone"),
+    pathlib.Path("/usr/local/lib"),
+):
+    if (_lib_dir / "headless_sysfs.py").is_file():
+        if str(_lib_dir) not in sys.path:
+            sys.path.insert(0, str(_lib_dir))
+        break
+
+import headless_sysfs as _hsys
+
 
 DEFAULT_DEVICE = "/dev/st21nfc"
 DEFAULT_NFC_SYSFS = pathlib.Path("/sys/class/nfc")
@@ -62,60 +75,52 @@ GPIO_V2_LINE_FLAG_OUTPUT = 1 << 3
 _GPIO_V2_LINE_REQ_SIZE = 592
 
 # Pixel 4 (flame/coral SM8150) ST54J hardware topology on mainline Linux
-PIXEL4_ST54J_COMPATS: tuple[str, ...] = ("google,flame", "google,coral")
-PIXEL4_ST54J_I2C_PARENT = "a84000.i2c"
-PIXEL4_ST54J_I2C_ADDR = 0x08
-PIXEL4_ST54J_PINCTRL = "3100000.pinctrl"
-PIXEL4_ST54J_RESET_GPIO = 21
-PIXEL4_ST54J_IRQ_GPIO = 47
+PIXEL4_ST54J_COMPATS = _hsys.PIXEL4_ST54J_COMPATS
+PIXEL4_ST54J_I2C_PARENT = _hsys.PIXEL4_ST54J_I2C_PARENT
+PIXEL4_ST54J_I2C_ADDR = _hsys.PIXEL4_ST54J_I2C_ADDR
+PIXEL4_ST54J_PINCTRL = _hsys.PIXEL4_ST54J_PINCTRL
+PIXEL4_ST54J_RESET_GPIO = _hsys.PIXEL4_ST54J_RESET_GPIO
+PIXEL4_ST54J_IRQ_GPIO = _hsys.PIXEL4_ST54J_IRQ_GPIO
 
 # Linux Netlink / Generic Netlink UAPI constants (include/uapi/linux/{netlink,genetlink,nfc}.h)
 AF_NETLINK = getattr(socket, "AF_NETLINK", 16)
-NETLINK_GENERIC = getattr(socket, "NETLINK_GENERIC", 16)
+NETLINK_GENERIC = getattr(socket, "NETLINK_GENERIC", _hsys.NETLINK_GENERIC)
 SOL_NETLINK = 270
 NETLINK_ADD_MEMBERSHIP = 1
 
 NLMSG_NOOP = 1
-NLMSG_ERROR = 2
+NLMSG_ERROR = _hsys.NLMSG_ERROR
 NLMSG_DONE = 3
-NLMSG_OVERRUN = 4
 
-NLM_F_REQUEST = 0x0001
+NLM_F_REQUEST = _hsys.NLM_F_REQUEST
 NLM_F_MULTI = 0x0002
 NLM_F_ACK = 0x0004
 NLM_F_ROOT = 0x0100
 NLM_F_MATCH = 0x0200
 NLM_F_DUMP = NLM_F_ROOT | NLM_F_MATCH
 
-GENL_ID_CTRL = 0x10
-CTRL_CMD_GETFAMILY = 3
-CTRL_ATTR_FAMILY_ID = 1
-CTRL_ATTR_FAMILY_NAME = 2
-CTRL_ATTR_MCAST_GROUPS = 7
-CTRL_ATTR_MCAST_GRP_NAME = 1
-CTRL_ATTR_MCAST_GRP_ID = 2
+GENL_ID_CTRL = _hsys.GENL_ID_CTRL
+CTRL_CMD_GETFAMILY = _hsys.CTRL_CMD_GETFAMILY
+CTRL_ATTR_FAMILY_ID = _hsys.CTRL_ATTR_FAMILY_ID
+CTRL_ATTR_FAMILY_NAME = _hsys.CTRL_ATTR_FAMILY_NAME
+CTRL_ATTR_MCAST_GROUPS = _hsys.CTRL_ATTR_MCAST_GROUPS
+CTRL_ATTR_MCAST_GRP_NAME = _hsys.CTRL_ATTR_MCAST_GRP_NAME
+CTRL_ATTR_MCAST_GRP_ID = _hsys.CTRL_ATTR_MCAST_GRP_ID
 
 NFC_GENL_NAME = "nfc"
 NFC_GENL_VERSION = 1
 NFC_GENL_MCAST_EVENT_NAME = "events"
 
 # Exact enum nfc_commands from include/uapi/linux/nfc.h
-NFC_CMD_UNSPEC = 0
 NFC_CMD_GET_DEVICE = 1
 NFC_CMD_DEV_UP = 2
 NFC_CMD_DEV_DOWN = 3
-NFC_CMD_DEP_LINK_UP = 4
-NFC_CMD_DEP_LINK_DOWN = 5
 NFC_CMD_START_POLL = 6
 NFC_CMD_STOP_POLL = 7
 NFC_CMD_GET_TARGET = 8
 NFC_EVENT_TARGETS_FOUND = 9
-NFC_EVENT_DEVICE_ADDED = 10
-NFC_EVENT_DEVICE_REMOVED = 11
-NFC_EVENT_TARGET_LOST = 12
 
 # Exact enum nfc_attrs from include/uapi/linux/nfc.h
-NFC_ATTR_UNSPEC = 0
 NFC_ATTR_DEVICE_INDEX = 1
 NFC_ATTR_DEVICE_NAME = 2
 NFC_ATTR_PROTOCOLS = 3
@@ -125,11 +130,9 @@ NFC_ATTR_TARGET_SEL_RES = 6
 NFC_ATTR_TARGET_NFCID1 = 7
 NFC_ATTR_TARGET_SENSB_RES = 8
 NFC_ATTR_TARGET_SENSF_RES = 9
-NFC_ATTR_COMM_MODE = 10
 NFC_ATTR_RF_MODE = 11
 NFC_ATTR_DEVICE_POWERED = 12
 NFC_ATTR_IM_PROTOCOLS = 13
-NFC_ATTR_TM_PROTOCOLS = 14
 NFC_ATTR_FIRMWARE_NAME = 20
 NFC_ATTR_TARGET_ISO15693_DSFID = 26
 NFC_ATTR_TARGET_ISO15693_UID = 27
@@ -216,12 +219,16 @@ def parse_core_reset_ntf(pkt: bytes) -> dict[str, object]:
 
 def parse_core_init_rsp(pkt: bytes) -> dict[str, object]:
     """Decode NCI 2.0 CORE_INIT_RSP (40 01 len status features[4] max_conns max_routing[2] max_ctrl max_data_hi max_data_lo num_ifaces ...)."""
-    if len(pkt) < 15 or pkt[0] != 0x40 or pkt[1] != 0x01:
+    if len(pkt) < 4 or pkt[0] != 0x40 or pkt[1] != 0x01:
         raise ValueError(f"not a CORE_INIT_RSP packet: {pkt.hex()}")
     body = pkt[3 : 3 + pkt[2]]
+    if len(body) < 1:
+        raise ValueError(f"truncated CORE_INIT_RSP body: {pkt.hex()}")
     status = body[0]
     if status != 0:
         raise RuntimeError(f"NCI CORE_INIT failed with status 0x{status:02X}")
+    if len(body) < 9:
+        raise ValueError(f"truncated CORE_INIT_RSP body ({len(body)} bytes): {pkt.hex()}")
     features = body[1:5].hex()
     max_conns = body[5]
     max_ctrl_payload = body[8]
@@ -287,64 +294,34 @@ def parse_rf_intf_activated_ntf(pkt: bytes) -> dict[str, object]:
     return tag
 
 
-class St21NfcClient:
-    def __init__(self, device: str = DEFAULT_DEVICE) -> None:
-        if fcntl is None:
-            raise RuntimeError("ST21NFC hardware access requires Linux")
-        self.device = device
-        self.fd = -1
+_RF_DISCOVER_MAP_PAYLOAD = b"\x05\x01\x01\x01\x02\x01\x01\x03\x01\x01\x04\x01\x02\x06\x01\x01"
+_RF_DISCOVER_PAYLOAD = b"\x04\x00\x01\x01\x01\x02\x01\x06\x01"
 
-    def __enter__(self) -> "St21NfcClient":
-        self.fd = os.open(self.device, os.O_RDWR | os.O_NONBLOCK)
-        try:
-            arg = ctypes.c_uint32(0)
-            fcntl.ioctl(self.fd, ST21NFC_SET_POLARITY_RISING, arg)
-            fcntl.ioctl(self.fd, ST21NFC_PULSE_RESET, arg)
-            time.sleep(0.15)
-            while self.read_packet(0.1):
-                pass
-        except BaseException:
-            os.close(self.fd)
-            self.fd = -1
-            raise
-        return self
+
+class _NciClientBase:
+    """Shared NCI 2.0 framing, initialization, discovery, and teardown base."""
+
+    def _tx_fd(self) -> int:
+        raise NotImplementedError
+
+    def _close_transport(self) -> None:
+        raise NotImplementedError
+
+    def read_packet(self, timeout: float = 0.5) -> bytes:
+        raise NotImplementedError
 
     def __exit__(self, *_exc) -> None:
-        if self.fd >= 0:
+        if self._tx_fd() >= 0:
             try:
                 self.send_cmd(0x21, 0x06, b"\x00", timeout=0.3)  # RF_DEACTIVATE IDLE
             except Exception:
                 pass
-            os.close(self.fd)
-            self.fd = -1
-
-    def read_packet(self, timeout: float = 0.5) -> bytes:
-        r, _, _ = select.select([self.fd], [], [], timeout)
-        if not r:
-            return b""
-        hdr = os.read(self.fd, 3)
-        if len(hdr) < 3:
-            return hdr
-        plen = hdr[2]
-        body = bytearray()
-        deadline = time.monotonic() + max(0.2, timeout)
-        while len(body) < plen:
-            rem = deadline - time.monotonic()
-            if rem <= 0:
-                break
-            r2, _, _ = select.select([self.fd], [], [], rem)
-            if not r2:
-                break
-            chunk = os.read(self.fd, plen - len(body))
-            if not chunk:
-                break
-            body.extend(chunk)
-        return hdr + bytes(body)
+        self._close_transport()
 
     def send_cmd(self, mt_gid: int, oid: int, payload: bytes = b"", timeout: float = 1.0) -> tuple[bytes, list[bytes]]:
         """Send an NCI command and wait for its matching response, collecting any notifications."""
         pkt = bytes((mt_gid, oid, len(payload))) + payload
-        os.write(self.fd, pkt)
+        os.write(self._tx_fd(), pkt)
         expected_rsp_hdr = bytes(((mt_gid & 0x0F) | 0x40, oid))
         ntfs: list[bytes] = []
         deadline = time.monotonic() + timeout
@@ -374,19 +351,72 @@ class St21NfcClient:
             info.update(parse_core_reset_ntf(reset_ntf))
         return info
 
-    def start_discovery(self) -> None:
+    def _discover_map_and_start(self, *, map_err_ctx: str = "") -> bytes:
         # Map T1T/T2T/T3T/ISO-DEP/T5T -> Frame / ISO-DEP interfaces
-        rsp_map, _ = self.send_cmd(
-            0x21,
-            0x00,
-            b"\x05\x01\x01\x01\x02\x01\x01\x03\x01\x01\x04\x01\x02\x06\x01\x01",
-        )
+        rsp_map, _ = self.send_cmd(0x21, 0x00, _RF_DISCOVER_MAP_PAYLOAD)
         if len(rsp_map) < 4 or rsp_map[3] != 0:
-            raise RuntimeError(f"RF_DISCOVER_MAP failed: {rsp_map.hex()}")
+            raise RuntimeError(f"RF_DISCOVER_MAP failed{map_err_ctx}: {rsp_map.hex()}")
         # Poll NFC-A, NFC-B, NFC-F, NFC-V
-        rsp_disc, _ = self.send_cmd(0x21, 0x03, b"\x04\x00\x01\x01\x01\x02\x01\x06\x01")
+        rsp_disc, _ = self.send_cmd(0x21, 0x03, _RF_DISCOVER_PAYLOAD)
+        return rsp_disc
+
+    def start_discovery(self) -> None:
+        rsp_disc = self._discover_map_and_start()
         if len(rsp_disc) < 4 or rsp_disc[3] != 0:
             raise RuntimeError(f"RF_DISCOVER failed: {rsp_disc.hex()}")
+
+
+class St21NfcClient(_NciClientBase):
+    def __init__(self, device: str = DEFAULT_DEVICE) -> None:
+        if fcntl is None:
+            raise RuntimeError("ST21NFC hardware access requires Linux")
+        self.device = device
+        self.fd = -1
+
+    def _tx_fd(self) -> int:
+        return self.fd
+
+    def _close_transport(self) -> None:
+        if self.fd >= 0:
+            os.close(self.fd)
+            self.fd = -1
+
+    def __enter__(self) -> "St21NfcClient":
+        self.fd = os.open(self.device, os.O_RDWR | os.O_NONBLOCK)
+        try:
+            arg = ctypes.c_uint32(0)
+            fcntl.ioctl(self.fd, ST21NFC_SET_POLARITY_RISING, arg)
+            fcntl.ioctl(self.fd, ST21NFC_PULSE_RESET, arg)
+            time.sleep(0.15)
+            while self.read_packet(0.1):
+                pass
+        except BaseException:
+            self._close_transport()
+            raise
+        return self
+
+    def read_packet(self, timeout: float = 0.5) -> bytes:
+        r, _, _ = select.select([self.fd], [], [], timeout)
+        if not r:
+            return b""
+        hdr = os.read(self.fd, 3)
+        if len(hdr) < 3:
+            return hdr
+        plen = hdr[2]
+        body = bytearray()
+        deadline = time.monotonic() + max(0.2, timeout)
+        while len(body) < plen:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                break
+            r2, _, _ = select.select([self.fd], [], [], rem)
+            if not r2:
+                break
+            chunk = os.read(self.fd, plen - len(body))
+            if not chunk:
+                break
+            body.extend(chunk)
+        return hdr + bytes(body)
 
 
 # --- Pure-Python Pixel 4 ST54J I2C + GPIO cdev v2 NCI 2.0 backend ---
@@ -403,68 +433,20 @@ def _pack_gpio_v2_line_request(offset: int, flags: int, consumer: str = "nfc-ctl
     return buf
 
 
-def _read_dt_compatibles(root: pathlib.Path = pathlib.Path("/")) -> list[str]:
-    for rel in (
-        pathlib.Path("proc") / "device-tree" / "compatible",
-        pathlib.Path("sys") / "firmware" / "devicetree" / "base" / "compatible",
-    ):
-        p = root / rel
-        try:
-            if p.is_file():
-                raw = p.read_bytes()
-                return [s.decode("ascii", errors="ignore").strip().lower() for s in raw.split(b"\x00") if s]
-        except OSError:
-            continue
-    return []
+_read_dt_compatibles = _hsys.read_dt_compatibles
 
 
 def _find_i2c_dev_for_controller(controller_name: str, root: pathlib.Path = pathlib.Path("/")) -> str | None:
-    i2c_sysfs = root / "sys" / "bus" / "i2c" / "devices"
-    if not i2c_sysfs.is_dir():
-        return None
-    for entry in sorted(i2c_sysfs.glob("i2c-*"), key=lambda p: p.name):
-        try:
-            resolved = str(entry.resolve())
-        except OSError:
-            resolved = str(entry)
-        if controller_name in resolved:
-            dev_node = root / "dev" / entry.name
-            if dev_node.exists():
-                return f"/dev/{entry.name}" if root == pathlib.Path("/") else str(dev_node)
-    return None
+    return _hsys.find_bus_dev_for_controller("i2c", "i2c-*", controller_name, root=root)
 
 
 def _find_gpiochip_for_controller(controller_name: str, root: pathlib.Path = pathlib.Path("/")) -> str | None:
-    gpio_sysfs = root / "sys" / "bus" / "gpio" / "devices"
-    if gpio_sysfs.is_dir():
-        for entry in sorted(gpio_sysfs.glob("gpiochip*"), key=lambda p: p.name):
-            try:
-                resolved = str(entry.resolve())
-            except OSError:
-                resolved = str(entry)
-            if controller_name in resolved:
-                dev_node = root / "dev" / entry.name
-                if dev_node.exists():
-                    return f"/dev/{entry.name}" if root == pathlib.Path("/") else str(dev_node)
-    return None
+    return _hsys.find_bus_dev_for_controller("gpio", "gpiochip*", controller_name, root=root)
 
 
 def find_st54j_i2c_device(root: pathlib.Path = pathlib.Path("/")) -> dict[str, Any] | None:
     """Detect Pixel 4 (`flame` / `coral`) ST54J NFC on mainline Linux `/dev/i2c-*` + GPIO cdev v2."""
-    compats = _read_dt_compatibles(root)
-    if not any(c in compats for c in PIXEL4_ST54J_COMPATS):
-        return None
-    i2c_dev = _find_i2c_dev_for_controller(PIXEL4_ST54J_I2C_PARENT, root=root)
-    gpiochip = _find_gpiochip_for_controller(PIXEL4_ST54J_PINCTRL, root=root)
-    if not i2c_dev or not gpiochip:
-        return None
-    return {
-        "i2c_device": i2c_dev,
-        "i2c_addr": PIXEL4_ST54J_I2C_ADDR,
-        "gpiochip": gpiochip,
-        "reset_gpio": PIXEL4_ST54J_RESET_GPIO,
-        "irq_gpio": PIXEL4_ST54J_IRQ_GPIO,
-    }
+    return _hsys.find_st54j_i2c_device(root=root)
 
 
 def _parse_st54j_spec(spec: str, root: pathlib.Path = pathlib.Path("/")) -> dict[str, Any]:
@@ -486,7 +468,7 @@ def _parse_st54j_spec(spec: str, root: pathlib.Path = pathlib.Path("/")) -> dict
     }
 
 
-class St54jI2cClient:
+class St54jI2cClient(_NciClientBase):
     """Direct NCI 2.0 client for STMicroelectronics ST54J over Linux `/dev/i2c-*` + GPIO cdev v2."""
 
     def __init__(
@@ -510,6 +492,12 @@ class St54jI2cClient:
         self.i2c_fd = -1
         self.reset_fd = -1
         self.irq_fd = -1
+
+    def _tx_fd(self) -> int:
+        return self.i2c_fd
+
+    def _close_transport(self) -> None:
+        self._close_all()
 
     def _stopped(self) -> bool:
         return bool(self._stop_check and self._stop_check())
@@ -594,14 +582,6 @@ class St54jI2cClient:
             raise
         return self
 
-    def __exit__(self, *_exc) -> None:
-        if self.i2c_fd >= 0:
-            try:
-                self.send_cmd(0x21, 0x06, b"\x00", timeout=0.3)  # RF_DEACTIVATE IDLE
-            except Exception:
-                pass
-        self._close_all()
-
     def read_packet(self, timeout: float = 0.5) -> bytes:
         deadline = time.monotonic() + max(0.01, timeout)
         while time.monotonic() < deadline and not self._stopped():
@@ -633,37 +613,8 @@ class St54jI2cClient:
             return hdr + body
         return b""
 
-    def send_cmd(self, mt_gid: int, oid: int, payload: bytes = b"", timeout: float = 1.0) -> tuple[bytes, list[bytes]]:
-        """Send an NCI 2.0 command over I2C and wait for its matching response."""
-        pkt = bytes((mt_gid, oid, len(payload))) + payload
-        os.write(self.i2c_fd, pkt)
-        expected_rsp_hdr = bytes(((mt_gid & 0x0F) | 0x40, oid))
-        ntfs: list[bytes] = []
-        deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline:
-            rx = self.read_packet(max(0.05, deadline - time.monotonic()))
-            if not rx:
-                break
-            if rx[:2] == expected_rsp_hdr:
-                return rx, ntfs
-            ntfs.append(rx)
-        raise TimeoutError(f"timeout waiting for NCI response to {mt_gid:02X} {oid:02X}")
-
     def initialize(self) -> dict[str, object]:
-        rsp_rst, ntfs = self.send_cmd(0x20, 0x00, b"\x00")
-        if len(rsp_rst) < 4 or rsp_rst[3] != 0:
-            raise RuntimeError(f"NCI CORE_RESET failed: {rsp_rst.hex()}")
-        reset_ntf = next((p for p in ntfs if p[:2] == b"\x60\x00"), None)
-        if reset_ntf is None:
-            for _ in range(3):
-                p = self.read_packet(0.4)
-                if p[:2] == b"\x60\x00":
-                    reset_ntf = p
-                    break
-        rsp_init, _ = self.send_cmd(0x20, 0x01, b"\x00\x00")
-        info = parse_core_init_rsp(rsp_init)
-        if reset_ntf is not None:
-            info.update(parse_core_reset_ntf(reset_ntf))
+        info = super().initialize()
         info.update(
             {
                 "backend": "st54j-i2c",
@@ -680,115 +631,32 @@ class St54jI2cClient:
         """Enable ST54J normal NFC mode (`PROP_NFC_MODE_SET_CMD(1)`) when persisted off in NVM."""
         os.write(self.i2c_fd, b"\x2f\x02\x02\x02\x01")
         deadline = time.monotonic() + 1.5
-        saw_reset = False
         while time.monotonic() < deadline:
             pkt = self.read_packet(min(0.25, max(0.05, deadline - time.monotonic())))
-            if not pkt:
-                if saw_reset:
-                    break
-                continue
             if pkt[:2] == b"\x60\x00":
-                saw_reset = True
                 break
         self.initialize()
 
     def start_discovery(self) -> None:
-        map_payload = b"\x05\x01\x01\x01\x02\x01\x01\x03\x01\x01\x04\x01\x02\x06\x01\x01"
-        disc_payload = b"\x04\x00\x01\x01\x01\x02\x01\x06\x01"
-        rsp_map, _ = self.send_cmd(0x21, 0x00, map_payload)
-        if len(rsp_map) < 4 or rsp_map[3] != 0:
-            raise RuntimeError(f"RF_DISCOVER_MAP failed: {rsp_map.hex()}")
-        rsp_disc, _ = self.send_cmd(0x21, 0x03, disc_payload)
+        rsp_disc = self._discover_map_and_start()
         if len(rsp_disc) >= 4 and rsp_disc[3] == 0x01:
             # ST54J persists NFC-off mode across Android shutdowns in NVM; enable normal mode and retry.
             self._enable_nfc_mode()
-            rsp_map, _ = self.send_cmd(0x21, 0x00, map_payload)
-            if len(rsp_map) < 4 or rsp_map[3] != 0:
-                raise RuntimeError(f"RF_DISCOVER_MAP failed after mode enable: {rsp_map.hex()}")
-            rsp_disc, _ = self.send_cmd(0x21, 0x03, disc_payload)
+            rsp_disc = self._discover_map_and_start(map_err_ctx=" after mode enable")
         if len(rsp_disc) < 4 or rsp_disc[3] != 0:
             raise RuntimeError(f"RF_DISCOVER failed: {rsp_disc.hex()}")
 
 
 # --- Pure-Python Linux Generic Netlink (NETLINK_GENERIC, family "nfc") backend ---
 
-
-def nla_pack(attr_type: int, payload: bytes) -> bytes:
-    """Pack a single 4-byte-aligned Netlink attribute (`struct nlattr`)."""
-    nla_len = 4 + len(payload)
-    pad = (4 - (nla_len % 4)) % 4
-    return struct.pack("=HH", nla_len, attr_type) + payload + (b"\x00" * pad)
-
-
-def nla_pack_u32(attr_type: int, value: int) -> bytes:
-    return nla_pack(attr_type, struct.pack("=I", value))
-
-
-def nla_pack_str(attr_type: int, text: str) -> bytes:
-    return nla_pack(attr_type, text.encode("utf-8") + b"\x00")
-
-
-def nla_parse_list(data: bytes) -> list[tuple[int, bytes]]:
-    """Decode sequential Netlink attributes into `(attr_type, payload)` pairs."""
-    out: list[tuple[int, bytes]] = []
-    off = 0
-    n = len(data)
-    while off + 4 <= n:
-        nla_len, nla_type = struct.unpack_from("=HH", data, off)
-        if nla_len < 4 or off + nla_len > n:
-            break
-        out.append((nla_type & 0x3FFF, data[off + 4 : off + nla_len]))
-        off += (nla_len + 3) & ~3
-    return out
-
-
-def nla_parse(data: bytes) -> dict[int, bytes]:
-    return dict(nla_parse_list(data))
-
-
-def build_genl_msg(
-    msg_type: int,
-    flags: int,
-    seq: int,
-    cmd: int,
-    *,
-    version: int = 1,
-    attrs: bytes = b"",
-    pid: int = 0,
-) -> bytes:
-    """Build a complete `nlmsghdr + genlmsghdr + nlattrs` packet."""
-    genl_hdr = struct.pack("=BBH", cmd, version, 0)
-    total_len = 16 + len(genl_hdr) + len(attrs)
-    nl_hdr = struct.pack("=IHHII", total_len, msg_type, flags, seq, pid)
-    return nl_hdr + genl_hdr + attrs
-
-
-def iter_nlmsgs(buf: bytes) -> Iterator[tuple[int, int, int, int, bytes]]:
-    """Yield `(nlmsg_type, flags, seq, pid, payload)` for each netlink message in `buf`."""
-    off = 0
-    n = len(buf)
-    while off + 16 <= n:
-        nlmsg_len, nlmsg_type, flags, seq, pid = struct.unpack_from("=IHHII", buf, off)
-        if nlmsg_len < 16 or off + nlmsg_len > n:
-            break
-        yield nlmsg_type, flags, seq, pid, buf[off + 16 : off + nlmsg_len]
-        off += (nlmsg_len + 3) & ~3
-
-
-def parse_genl_family_reply(attrs: dict[int, bytes]) -> tuple[int, dict[str, int]]:
-    """Extract `(family_id, {mcast_group_name: group_id})` from `CTRL_CMD_GETFAMILY` attrs."""
-    if CTRL_ATTR_FAMILY_ID not in attrs or len(attrs[CTRL_ATTR_FAMILY_ID]) < 2:
-        raise RuntimeError("CTRL_CMD_GETFAMILY response missing CTRL_ATTR_FAMILY_ID")
-    family_id = struct.unpack_from("=H", attrs[CTRL_ATTR_FAMILY_ID], 0)[0]
-    mcast_groups: dict[str, int] = {}
-    if CTRL_ATTR_MCAST_GROUPS in attrs:
-        for _idx, grp_blob in nla_parse_list(attrs[CTRL_ATTR_MCAST_GROUPS]):
-            grp = nla_parse(grp_blob)
-            if CTRL_ATTR_MCAST_GRP_NAME in grp and CTRL_ATTR_MCAST_GRP_ID in grp and len(grp[CTRL_ATTR_MCAST_GRP_ID]) >= 4:
-                gname = grp[CTRL_ATTR_MCAST_GRP_NAME].split(b"\x00", 1)[0].decode("utf-8", errors="replace")
-                gid = struct.unpack_from("=I", grp[CTRL_ATTR_MCAST_GRP_ID], 0)[0]
-                mcast_groups[gname] = gid
-    return family_id, mcast_groups
+nla_pack = _hsys.nla_pack
+nla_pack_u32 = _hsys.nla_pack_u32
+nla_pack_str = _hsys.nla_pack_str
+nla_parse_list = _hsys.nla_parse_list
+nla_parse = _hsys.nla_parse
+build_genl_msg = _hsys.build_genl_msg
+iter_nlmsgs = _hsys.iter_nlmsgs
+parse_genl_family_reply = _hsys.parse_genl_family_reply
 
 
 def decode_nfc_protocols(mask: int) -> list[str]:

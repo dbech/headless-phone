@@ -296,7 +296,7 @@ def update_pkgbuild_text(
     return new_text
 
 
-def verify_tarball_commit(tarball_path: pathlib.Path, expected_commit: str, *, require_header: bool = True) -> None:
+def verify_tarball_commit(tarball_path: pathlib.Path, expected_commit: str) -> None:
     """Verify the git-archive PAX global header commit SHA matches expected_commit."""
     want = expected_commit.strip().lower()
     if not _COMMIT_RE.match(want):
@@ -304,9 +304,7 @@ def verify_tarball_commit(tarball_path: pathlib.Path, expected_commit: str, *, r
     with tarfile.open(tarball_path, mode="r:gz") as tf:
         comment = str(tf.pax_headers.get("comment", "")).strip().lower()
     if not comment:
-        if require_header:
-            raise RuntimeError(f"tarball {tarball_path.name} missing git-archive PAX commit comment header")
-        return
+        raise RuntimeError(f"tarball {tarball_path.name} missing git-archive PAX commit comment header")
     if comment != want:
         raise RuntimeError(
             f"tarball {tarball_path.name} commit header {comment!r} does not match resolved tag commit {want!r}"
@@ -436,8 +434,6 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--tag", default=None, help="Explicit release tag (e.g. v1.4.9); default checks latest")
     parser.add_argument("--check-only", action="store_true", help="Only check whether a newer release exists")
     parser.add_argument("--verify-patches", action="store_true", help="Verify patches apply cleanly with --fuzz=0")
-    parser.add_argument("--fail-on-patch-error", action="store_true", help="Exit non-zero if --verify-patches fails")
-    parser.add_argument("--force", action="store_true", help="Apply even if target version is not newer than current")
     parser.add_argument("--github-output", type=pathlib.Path, default=None, help="Append key=value outputs to this file")
     parser.add_argument("--json", action="store_true", help="Print JSON summary to stdout")
     args = parser.parse_args(argv)
@@ -459,13 +455,10 @@ def main(argv: list[str] | None = None) -> int:
     new_ver = rel["version"]
     new_tag = rel["tag"]
     new_tuple = parse_semver(new_ver)
-    update_available = (new_tuple > cur_tuple) or bool(args.force)
+    update_available = new_tuple > cur_tuple
 
     deb_version = f"{new_ver}-1+headless1"
     arch_pkgrel = "1"
-    if new_tuple == cur_tuple and args.force:
-        deb_version = cur_env.get("BTOP_DEB_VERSION", deb_version)
-        arch_pkgrel = cur_env.get("BTOP_ARCH_PKGREL", arch_pkgrel)
 
     result: dict[str, Any] = {
         "update_available": update_available,
@@ -501,7 +494,7 @@ def main(argv: list[str] | None = None) -> int:
     with tempfile.TemporaryDirectory(prefix="btop-upstream-") as td:
         tarball_path = pathlib.Path(td) / f"btop-{new_ver}.tar.gz"
         tarball_sha256 = _http_download_file(tarball_url, tarball_path)
-        verify_tarball_commit(tarball_path, commit_sha, require_header=True)
+        verify_tarball_commit(tarball_path, commit_sha)
 
         result["new_commit"] = commit_sha
         result["tarball_sha256"] = tarball_sha256
@@ -550,8 +543,6 @@ def main(argv: list[str] | None = None) -> int:
         else:
             print(f"[btop-upstream] patches failed on {new_tag}:\n{result['patch_error']}", file=sys.stderr)
 
-    if args.fail_on_patch_error and not result["patch_ok"]:
-        return 1
     return 0
 
 

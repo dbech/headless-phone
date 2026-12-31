@@ -12,13 +12,8 @@
 
 #include <stddef.h>
 
-/* Android binder/wakelock stubs (prevent infinite servicemanager loops) */
-void *AServiceManager_waitForService(const char *instance) { (void)instance; return NULL; }
-void *AServiceManager_checkService(const char *instance) { (void)instance; return NULL; }
-void *AServiceManager_getService(const char *instance) { (void)instance; return NULL; }
-int AServiceManager_isDeclared(const char *instance) { (void)instance; return 0; }
-int acquire_wake_lock(int lock, const char *id) { (void)lock; (void)id; return 0; }
-int release_wake_lock(const char *id) { (void)id; return 0; }
+/* Android ServiceManager and wake_lock stubs are compiled alongside this file
+ * from tools/sensors/shim_nobinder.c. */
 
 /* Cellular RIL A-GPS stubs (libsitril-gps) */
 int GpsOpen(void *cb) { (void)cb; return 0; }

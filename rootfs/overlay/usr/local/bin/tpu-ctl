@@ -37,43 +37,37 @@ from __future__ import annotations
 
 import argparse
 import base64
-import contextlib
-import importlib.machinery
-import importlib.util
 import json
 import math
 import os
 import pathlib
-import re
 import shlex
 import shutil
 import struct
 import subprocess
 import sys
 import tempfile
-import time
-import zipfile
-from typing import Any, Iterator
+from typing import Any
 
-try:
-    import fcntl
-except ImportError:  # Non-POSIX hosts running unit tests
-    fcntl = None  # type: ignore[assignment]
+for _lib_dir in (
+    pathlib.Path(__file__).resolve().parent.parent / "lib" / "headless-phone",
+    pathlib.Path(__file__).resolve().parent.parent / "lib",
+    pathlib.Path("/usr/lib/headless-phone"),
+    pathlib.Path("/usr/local/lib"),
+):
+    if (_lib_dir / "headless_sysfs.py").is_file():
+        if str(_lib_dir) not in sys.path:
+            sys.path.insert(0, str(_lib_dir))
+        break
 
-def _default_lib_dir() -> pathlib.Path:
-    fhs = pathlib.Path("/usr/lib/headless-phone/tpu")
-    legacy = pathlib.Path("/usr/local/lib/headless-tpu")
-    return fhs if fhs.is_dir() or not legacy.is_dir() else legacy
-
+import headless_sysfs
 
 DEFAULT_RUNTIME_DIR = pathlib.Path("/run/headless-tpu")
-DEFAULT_LIB_DIR = _default_lib_dir()
+DEFAULT_LIB_DIR = headless_sysfs.resolve_lib_dir("tpu")
 DEFAULT_VENDOR_DIR = pathlib.Path("/vendor/lib64")
 DEFAULT_VENDOR_FIRMWARE_DIR = pathlib.Path("/vendor/firmware")
 DEFAULT_SYSFS_ROOT = pathlib.Path("/sys")
 DEFAULT_DEV_ROOT = pathlib.Path("/dev")
-DEFAULT_SYSFS_TPU = pathlib.Path("/sys/devices/platform/1ce00000.abrolhos")
-DEFAULT_DEV_TPU = pathlib.Path("/dev/abrolhos")
 DEFAULT_DEVICE_CONF = pathlib.Path("/etc/headless-phone/device.conf")
 DEFAULT_BOOTCONFIG = pathlib.Path("/proc/bootconfig")
 DEFAULT_VENDOR_BUILD_PROP = pathlib.Path("/vendor/build.prop")
@@ -90,8 +84,6 @@ VENDOR_TPU_RUNTIME_LIBS: tuple[str, ...] = (
     "libedgetpu_tachyon.google.so",
 )
 
-_BOOTCONFIG_LINE_RE = re.compile(r'^\s*([A-Za-z0-9_.-]+)\s*=\s*"?([^"\n]*)"?\s*$')
-
 BIONIC_FILES: tuple[tuple[str, str, int], ...] = (
     ("bin/linker64", "linker64", 0o755),
     ("lib64/bionic/libc.so", "libc.so", 0o644),
@@ -101,15 +93,13 @@ BIONIC_FILES: tuple[tuple[str, str, int], ...] = (
 BIONIC_FILE_NAMES: frozenset[str] = frozenset(dst_name for _, dst_name, _ in BIONIC_FILES)
 RUNTIME_MARKER_FILE = ".headless-tpu-runtime"
 RUNTIME_MARKER_CONTENT = "headless-tpu-runtime-v1\n"
+GEN_MARKER_FILE = ".headless-tpu-gen"
+GEN_MARKER_CONTENT = "headless-tpu-gen-v1\n"
 CACHE_MARKER_FILE = ".headless-tpu-cache"
 CACHE_MARKER_CONTENT = "headless-tpu-cache-v1\n"
 STAGE_MARKER_FILE = ".headless-tpu-stage"
 STAGE_MARKER_CONTENT = "headless-tpu-stage-v1\n"
-STAGE_DM_NAME_FILE = ".dm-name"
 DM_NAME_PREFIX = "headless-tpu-sys-"
-_GEN_DIR_RE = re.compile(r"^\.bionic\.[0-9]+\.[0-9]+$")
-_GEN_LINK_RE = re.compile(r"^\.bionic-link\.[0-9]+\.[0-9]+$")
-_PROC_MOUNT_OCTAL_RE = re.compile(r"\\([0-7]{3})")
 
 TFLITE_BUILTIN_DEQUANTIZE = 6
 TFLITE_BUILTIN_CUSTOM = 32
@@ -144,451 +134,50 @@ _FBT_BOOL = 26
 
 
 # ---------------------------------------------------------------------------
-# Import verified LP metadata parser from mount-vendor
+# Shared hardened bionic runtime delegation (headless_bionic.py)
 # ---------------------------------------------------------------------------
 
 
-def _load_vendor_lp_module() -> Any:
-    """Load mount-vendor without duplicating LP verification logic."""
-    candidates = [
-        pathlib.Path(__file__).resolve().parent.parent / "sbin" / "mount-vendor",
-        pathlib.Path(__file__).resolve().parent / "mount-vendor",
-        pathlib.Path("/usr/sbin/mount-vendor"),
-        pathlib.Path("/usr/bin/mount-vendor"),
-        pathlib.Path("/usr/local/sbin/mount-vendor"),
-    ]
-    for path in candidates:
-        if path.is_file():
-            loader = importlib.machinery.SourceFileLoader("headless_mount_vendor", str(path))
-            spec = importlib.util.spec_from_file_location("headless_mount_vendor", path, loader=loader)
-            if spec and spec.loader:
-                mod = importlib.util.module_from_spec(spec)
-                spec.loader.exec_module(mod)
-                return mod
-    raise RuntimeError("unable to locate mount-vendor for LP super metadata parsing")
+def _load_bionic_helper() -> Any:
+    import headless_bionic
+
+    return headless_bionic
 
 
-def _require_root(action: str) -> None:
-    if hasattr(os, "geteuid") and os.geteuid() != 0:
-        raise PermissionError(
-            f"'{action}' requires root privileges (for unshare -m / mount / Edge TPU device); "
-            f"re-run with sudo"
-        )
-
-
-@contextlib.contextmanager
-def _runtime_lock(runtime_dir: pathlib.Path) -> Iterator[None]:
-    """Serialize setup/teardown mutations under an exclusive advisory flock."""
-    runtime_dir.mkdir(parents=True, exist_ok=True)
-    lock_path = runtime_dir / ".lock"
-    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
-    try:
-        if fcntl is not None:
-            fcntl.flock(fd, fcntl.LOCK_EX)
-        yield
-    finally:
-        if fcntl is not None:
-            try:
-                fcntl.flock(fd, fcntl.LOCK_UN)
-            except OSError:
-                pass
-        try:
-            os.close(fd)
-        except OSError:
-            pass
-
-
-# ---------------------------------------------------------------------------
-# Ephemeral read-only bionic runtime extraction from super -> system_<slot>
-# ---------------------------------------------------------------------------
-
-
-def is_runtime_ready(runtime_dir: pathlib.Path = DEFAULT_RUNTIME_DIR) -> bool:
-    bionic_dir = runtime_dir / "bionic"
-    if not bionic_dir.is_dir():
-        return False
-    for _, dst_name, _ in BIONIC_FILES:
-        f = bionic_dir / dst_name
-        try:
-            st = f.stat()
-        except OSError:
-            return False
-        if not f.is_file() or st.st_size <= 0:
-            return False
-    return True
-
-
-def resolve_system_candidates(
-    vendor_mod: Any,
-    super_dev: pathlib.Path,
-    preferred_suffix: str | None,
-) -> list[tuple[int, str, list[tuple[int, int, int]]]]:
-    """Resolve validated `system_<slot>` LP extent candidates in slot-preference order."""
-    primary_slot = 1 if preferred_suffix == "_b" else 0
-    slot_order = [
-        (primary_slot, "_b" if primary_slot == 1 else "_a"),
-        (1 - primary_slot, "_b" if (1 - primary_slot) == 1 else "_a"),
-    ]
-    errors: list[str] = []
-    candidates: list[tuple[int, str, list[tuple[int, int, int]]]] = []
-    for slot_idx, slot_sfx in slot_order:
-        try:
-            parts = vendor_mod.parse_lp_slot_with_backup(super_dev, slot_idx)
-        except (ValueError, OSError) as exc:
-            errors.append(f"slot {slot_idx}: {exc}")
-            continue
-        for cand in (f"system{slot_sfx}", "system"):
-            if cand in parts and parts[cand]:
-                candidates.append((slot_idx, cand, parts[cand]))
-                break
-    if not candidates:
-        detail = f" ({'; '.join(errors)})" if errors else ""
-        raise RuntimeError(f"no valid populated system logical partition in {super_dev}{detail}")
-    return candidates
-
-
-def resolve_system_extents(
-    vendor_mod: Any,
-    super_dev: pathlib.Path,
-    preferred_suffix: str | None,
-) -> tuple[str, list[tuple[int, int, int]]]:
-    """Resolve validated `system_<slot>` LP extents, with cross-slot fallback."""
-    primary_slot = 1 if preferred_suffix == "_b" else 0
-    candidates = resolve_system_candidates(vendor_mod, super_dev, preferred_suffix)
-    slot_idx, cand, exts = candidates[0]
-    if slot_idx != primary_slot:
-        print(
-            f"[tpu-ctl] note: active slot {primary_slot} has no populated system "
-            f"partition; falling back to metadata slot {slot_idx} ({cand})",
-            file=sys.stderr,
-        )
-    return cand, exts
-
-
-def _mount_readonly(src: pathlib.Path, target: pathlib.Path, *, loop: bool = False) -> None:
-    """Mount an ext4/erofs image strictly read-only (with norecovery/noload fallback)."""
-    base_opts = ["ro", "loop"] if loop else ["ro"]
-    attempts = [
-        base_opts + ["norecovery"],
-        base_opts + ["noload"],
-        base_opts,
-    ]
-    last_err = ""
-    for opts in attempts:
-        res = subprocess.run(
-            ["mount", "-o", ",".join(opts), str(src), str(target)],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        if res.returncode == 0:
-            return
-        last_err = (res.stderr or res.stdout).strip()
-    raise RuntimeError(f"failed to mount {src} read-only at {target}: {last_err}")
-
-
-def _decode_proc_mount_path(raw_field: str) -> str:
-    """Decode Linux /proc/mounts octal escape sequences (e.g. \\040 for space)."""
-    return _PROC_MOUNT_OCTAL_RE.sub(lambda m: chr(int(m.group(1), 8)), raw_field)
-
-
-def _norm_mount_path(path: str) -> str:
-    norm = os.path.normpath(path)
-    if norm in ("/", os.sep):
-        return norm
-    return norm.rstrip("/\\")
-
-
-def is_mountpoint_active(
-    target: pathlib.Path,
-    *,
-    proc_mounts: pathlib.Path = pathlib.Path("/proc/mounts"),
-) -> bool:
-    """Return True if any active mount is at or beneath `target`. Raises OSError if unreadable."""
-    mounts_text = proc_mounts.read_text(encoding="utf-8", errors="surrogateescape")
-    candidates = {
-        _norm_mount_path(os.path.abspath(str(target))),
-        _norm_mount_path(os.path.realpath(str(target))),
-    }
-    sep = os.sep
-    prefixes = tuple((c if c.endswith(sep) else c + sep) for c in candidates)
-    for line in mounts_text.splitlines():
-        fields = line.split()
-        if len(fields) < 2:
-            continue
-        mnt = _norm_mount_path(_decode_proc_mount_path(fields[1]))
-        if mnt in candidates or any(mnt.startswith(pfx) for pfx in prefixes):
-            return True
-    return False
-
-
-def _umount_checked(target: pathlib.Path) -> str | None:
-    """Unmount `target` and return an error message if still mounted or unverifiable."""
-    if not target.exists():
-        return None
-    res = subprocess.run(["umount", str(target)], capture_output=True, text=True, check=False)
-    try:
-        still_mounted = is_mountpoint_active(target)
-    except OSError as exc:
-        return f"umount {target} verification failed (rc={res.returncode}): {exc}"
-    if res.returncode != 0 or still_mounted:
-        detail = (res.stderr or res.stdout).strip() or "mount entry still active"
-        return f"umount {target} failed (rc={res.returncode}): {detail}"
-    return None
-
-
-def _is_valid_marker(path: pathlib.Path, expected_content: str) -> bool:
-    if path.is_symlink() or not path.is_file():
-        return False
-    try:
-        return path.read_text(encoding="utf-8") == expected_content
-    except (OSError, UnicodeDecodeError):
-        return False
-
-
-def _is_valid_dm_name(name: str) -> bool:
-    if not name.startswith(DM_NAME_PREFIX):
-        return False
-    suffix = name[len(DM_NAME_PREFIX) :]
-    return bool(suffix) and all(ch.isalnum() or ch in "-_" for ch in suffix)
-
-
-def _is_owned_generation_dir(path: pathlib.Path) -> bool:
-    """Return True only if `path` is a verified `.bionic.<pid>.<ns>` directory containing only BIONIC_FILES."""
-    if path.is_symlink() or not path.is_dir() or not _GEN_DIR_RE.match(path.name):
-        return False
-    try:
-        entries = list(path.iterdir())
-    except OSError:
-        return False
-    return all(
-        (not e.is_symlink()) and e.is_file() and (e.name in BIONIC_FILE_NAMES)
-        for e in entries
+def _tpu_profile(bio: Any) -> Any:
+    return bio.RuntimeProfile(
+        name="tpu-ctl",
+        runtime_marker_file=RUNTIME_MARKER_FILE,
+        runtime_marker_content=RUNTIME_MARKER_CONTENT,
+        gen_marker_file=GEN_MARKER_FILE,
+        gen_marker_content=GEN_MARKER_CONTENT,
+        stage_marker_file=STAGE_MARKER_FILE,
+        stage_marker_content=STAGE_MARKER_CONTENT,
+        dm_name_prefix=DM_NAME_PREFIX,
+        link_name="bionic",
+        gen_dir_prefix=".bionic.",
+        gen_link_prefix=".bionic-link.",
+        bionic_subdir=None,
+        system_lib64_files=(),
+        optional_system_lib64_files=(),
+        preserve_syslib_subdirs=False,
+        allowed_extra_entries=frozenset({"cache"}),
+        allow_legacy_unmarked_gens=True,
     )
 
 
-def _is_owned_bionic_link(path: pathlib.Path) -> bool:
-    """Return True only if `path` is a verified `.bionic-link.<pid>.<ns>` symlink to `.bionic.<pid>.<ns>`."""
-    if not path.is_symlink() or not _GEN_LINK_RE.match(path.name):
-        return False
-    try:
-        target = os.readlink(path)
-    except OSError:
-        return False
-    return bool(_GEN_DIR_RE.match(target))
+def _require_root(action: str) -> None:
+    _load_bionic_helper().require_root(action)
 
 
-def _is_owned_bionic_path(path: pathlib.Path) -> bool:
-    """Return True only if `path` is a headless-tpu bionic symlink or legacy bionic directory."""
-    if path.is_symlink():
-        try:
-            target = os.readlink(path)
-        except OSError:
-            return False
-        return bool(_GEN_DIR_RE.match(target))
-    if path.is_dir():
-        try:
-            entries = list(path.iterdir())
-        except OSError:
-            return False
-        return bool(entries) and all(
-            (not e.is_symlink()) and e.is_file() and (e.name in BIONIC_FILE_NAMES)
-            for e in entries
-        )
-    return False
+def _is_owned_cache_dir(path: pathlib.Path, bio: Any | None = None) -> bool:
+    b = _load_bionic_helper() if bio is None else bio
+    return (not path.is_symlink()) and path.is_dir() and b._is_valid_marker(path / CACHE_MARKER_FILE, CACHE_MARKER_CONTENT)
 
 
-def _is_owned_stage_dir(path: pathlib.Path) -> bool:
-    """Return True only if `path` is a verified `.stage-*` directory created by headless-tpu."""
-    if path.is_symlink() or not path.is_dir() or not path.name.startswith(".stage-"):
-        return False
-    if _is_valid_marker(path / STAGE_MARKER_FILE, STAGE_MARKER_CONTENT):
-        return True
-    dm_meta = path / STAGE_DM_NAME_FILE
-    if dm_meta.is_file() and not dm_meta.is_symlink():
-        try:
-            return _is_valid_dm_name(dm_meta.read_text(encoding="utf-8").strip())
-        except (OSError, UnicodeDecodeError):
-            return False
-    return False
-
-
-def _is_owned_cache_dir(path: pathlib.Path) -> bool:
-    """Return True only if `path` is a non-symlink directory carrying our cache ownership marker."""
-    return (not path.is_symlink()) and path.is_dir() and _is_valid_marker(path / CACHE_MARKER_FILE, CACHE_MARKER_CONTENT)
-
-
-def _dm_exists(dm_name: str) -> bool:
-    res = subprocess.run(["dmsetup", "info", dm_name], capture_output=True, text=True, check=False)
-    return res.returncode == 0
-
-
-def _cleanup_stage_dir(
-    stage_dir: pathlib.Path,
-    *,
-    known_dm_name: str | None = None,
-    assume_mounted_apex: bool = False,
-    assume_mounted_sys: bool = False,
-) -> list[str]:
-    """Unmount verified stage mounts, remove recorded DM device, and delete `stage_dir` iff verified clean."""
-    errors: list[str] = []
-    if stage_dir.is_symlink() or not stage_dir.is_dir():
-        return errors
-
-    apex_mnt = stage_dir / "apex"
-    sys_mnt = stage_dir / "sys"
-    mount_state_verified = True
-
-    if assume_mounted_apex:
-        apex_mounted = True
-    elif apex_mnt.exists():
-        try:
-            apex_mounted = is_mountpoint_active(apex_mnt)
-        except OSError as exc:
-            errors.append(f"cannot verify mount state for {apex_mnt}: {exc}")
-            apex_mounted = True
-            mount_state_verified = False
-    else:
-        apex_mounted = False
-
-    if apex_mounted and mount_state_verified:
-        err = _umount_checked(apex_mnt)
-        if err:
-            errors.append(err)
-        else:
-            apex_mounted = False
-
-    if assume_mounted_sys:
-        sys_mounted = True
-    elif sys_mnt.exists():
-        try:
-            sys_mounted = is_mountpoint_active(sys_mnt)
-        except OSError as exc:
-            errors.append(f"cannot verify mount state for {sys_mnt}: {exc}")
-            sys_mounted = True
-            mount_state_verified = False
-    else:
-        sys_mounted = False
-
-    if sys_mounted and mount_state_verified:
-        err = _umount_checked(sys_mnt)
-        if err:
-            errors.append(err)
-        else:
-            sys_mounted = False
-
-    dm_name = known_dm_name
-    dm_meta = stage_dir / STAGE_DM_NAME_FILE
-    if dm_name is None and dm_meta.is_file() and not dm_meta.is_symlink():
-        try:
-            cand = dm_meta.read_text(encoding="utf-8", errors="replace").strip()
-        except OSError:
-            cand = ""
-        if _is_valid_dm_name(cand):
-            dm_name = cand
-
-    stage_has_mounts = apex_mounted or sys_mounted or not mount_state_verified
-    if not stage_has_mounts:
-        try:
-            if is_mountpoint_active(stage_dir):
-                stage_has_mounts = True
-        except OSError as exc:
-            errors.append(f"cannot verify mount state under {stage_dir}: {exc}")
-            stage_has_mounts = True
-            mount_state_verified = False
-
-    dm_removed = True
-    if dm_name and _is_valid_dm_name(dm_name):
-        if stage_has_mounts:
-            errors.append(f"skipping dmsetup remove {dm_name}: {stage_dir} has active or unverifiable mounts")
-            dm_removed = False
-        elif known_dm_name is not None or _dm_exists(dm_name):
-            rm = subprocess.run(["dmsetup", "remove", dm_name], capture_output=True, text=True, check=False)
-            if rm.returncode != 0:
-                errors.append(f"dmsetup remove {dm_name} failed: {rm.stderr.strip()}")
-                dm_removed = False
-
-    if not stage_has_mounts and dm_removed and mount_state_verified:
-        try:
-            any_mount_under_stage = is_mountpoint_active(stage_dir)
-        except OSError as exc:
-            errors.append(f"cannot verify mount state under {stage_dir}: {exc}")
-            any_mount_under_stage = True
-        if any_mount_under_stage:
-            errors.append(f"preserving stage directory {stage_dir} while mount state remains active or unverifiable")
-        else:
-            shutil.rmtree(stage_dir, ignore_errors=True)
-    elif stage_has_mounts or not mount_state_verified:
-        errors.append(f"preserving stage directory {stage_dir} while mounts remain active or unverifiable")
-    else:
-        errors.append(f"preserving stage directory {stage_dir} until dmsetup remove succeeds")
-
-    return errors
-
-
-def _cleanup_stale_stages(runtime_dir: pathlib.Path) -> list[str]:
-    """Recover and clean up any verified `.stage-*` directories left behind by an earlier failed unmount."""
-    errors: list[str] = []
-    for entry in sorted(runtime_dir.iterdir()):
-        if _is_owned_stage_dir(entry):
-            errors.extend(_cleanup_stage_dir(entry))
-    return errors
-
-
-def _validate_claimable_runtime_dir(runtime_dir: pathlib.Path) -> None:
-    """Refuse to initialize or claim a non-empty directory containing unrelated files."""
-    if not runtime_dir.exists():
-        return
-    if runtime_dir.is_symlink() or not runtime_dir.is_dir():
-        raise RuntimeError(f"runtime directory {runtime_dir} must be a real directory")
-    if _is_valid_marker(runtime_dir / RUNTIME_MARKER_FILE, RUNTIME_MARKER_CONTENT):
-        return
-    foreign: list[str] = []
-    for entry in runtime_dir.iterdir():
-        if entry.name == ".lock" and not entry.is_symlink() and entry.is_file():
-            continue
-        if entry.name == "bionic" and _is_owned_bionic_path(entry):
-            continue
-        if _is_owned_generation_dir(entry) or _is_owned_bionic_link(entry) or _is_owned_stage_dir(entry):
-            continue
-        if entry.name == "cache" and _is_owned_cache_dir(entry):
-            continue
-        foreign.append(entry.name)
-    if foreign:
-        sample = ", ".join(sorted(foreign)[:5])
-        raise RuntimeError(
-            f"refusing to claim non-empty non-runtime directory {runtime_dir} "
-            f"(unexpected entries: {sample}); pass a dedicated --runtime-dir"
-        )
-
-
-def _publish_bionic_generation(runtime_dir: pathlib.Path, gen_dir: pathlib.Path) -> pathlib.Path:
-    """Atomically publish `gen_dir` at `<runtime_dir>/bionic` via symlink replacement."""
-    bionic_link = runtime_dir / "bionic"
-    tmp_link = runtime_dir / f".bionic-link.{os.getpid()}.{time.time_ns()}"
-    if bionic_link.is_symlink() or bionic_link.exists():
-        if not _is_owned_bionic_path(bionic_link):
-            raise RuntimeError(
-                f"refusing to replace non-runtime path {bionic_link}; check --runtime-dir"
-            )
-        if not bionic_link.is_symlink():
-            # Migrate legacy real-directory layout cleanly under the exclusive lock.
-            shutil.rmtree(bionic_link)
-    os.symlink(gen_dir.name, tmp_link)
-    try:
-        os.replace(tmp_link, bionic_link)
-    except BaseException:
-        try:
-            tmp_link.unlink()
-        except OSError:
-            pass
-        raise
-
-    # Prune older owned generation directories now that the live symlink points to gen_dir.
-    for entry in runtime_dir.iterdir():
-        if entry.name != gen_dir.name and _is_owned_generation_dir(entry):
-            shutil.rmtree(entry, ignore_errors=True)
-    return bionic_link
+def is_runtime_ready(runtime_dir: pathlib.Path = DEFAULT_RUNTIME_DIR) -> bool:
+    bio = _load_bionic_helper()
+    return bool(bio.is_runtime_ready(runtime_dir, profile=_tpu_profile(bio)))
 
 
 def setup_runtime(
@@ -599,240 +188,83 @@ def setup_runtime(
 ) -> pathlib.Path:
     """Extract bionic linker64 + libc/libm/libdl into an atomically published generation."""
     _require_root("setup")
-    runtime_dir = pathlib.Path(os.path.abspath(str(runtime_dir)))
-    _validate_claimable_runtime_dir(runtime_dir)
-    with _runtime_lock(runtime_dir):
-        _validate_claimable_runtime_dir(runtime_dir)
-        marker = runtime_dir / RUNTIME_MARKER_FILE
-        if marker.is_symlink():
-            raise RuntimeError(f"refusing to use symlinked runtime marker {marker}")
-        if not marker.exists():
-            marker.write_text(RUNTIME_MARKER_CONTENT, encoding="utf-8")
+    bio = _load_bionic_helper()
+    prof = _tpu_profile(bio)
+    runtime_dir = bio._resolve_strict_absolute_path(runtime_dir)
 
-        stale_errors = _cleanup_stale_stages(runtime_dir)
-        if stale_errors:
-            raise RuntimeError(
-                f"stale TPU runtime stage cleanup failed: {'; '.join(stale_errors)}"
-            )
-
+    with bio._runtime_lock(runtime_dir, exclusive=True, create=True, profile=prof):
         cache_dir = runtime_dir / "cache"
         if cache_dir.is_symlink():
             raise RuntimeError(f"refusing to use symlinked cache path {cache_dir}")
-        if not cache_dir.exists():
-            cache_dir.mkdir(mode=0o755)
-            (cache_dir / CACHE_MARKER_FILE).write_text(CACHE_MARKER_CONTENT, encoding="utf-8")
-        elif not cache_dir.is_dir():
+        if cache_dir.exists() and not cache_dir.is_dir():
             raise RuntimeError(f"cache path {cache_dir} exists and is not a directory")
-        elif not _is_owned_cache_dir(cache_dir):
-            if not any(cache_dir.iterdir()):
-                (cache_dir / CACHE_MARKER_FILE).write_text(CACHE_MARKER_CONTENT, encoding="utf-8")
-            else:
+        if cache_dir.is_dir() and not _is_owned_cache_dir(cache_dir, bio):
+            if any(cache_dir.iterdir()):
                 raise RuntimeError(
                     f"refusing to claim pre-existing non-empty cache directory {cache_dir} "
                     f"without {CACHE_MARKER_FILE}"
                 )
+        bio._validate_claimable_runtime_dir(runtime_dir, write_marker=True, profile=prof)
+        bio.ensure_trusted_dir(cache_dir, mode=0o755, parents=False)
+        cache_marker = cache_dir / CACHE_MARKER_FILE
+        if not _is_owned_cache_dir(cache_dir, bio):
+            if cache_marker.exists() or cache_marker.is_symlink():
+                raise RuntimeError(f"refusing invalid/symlinked cache marker {cache_marker}")
+            bio._write_marker_exclusive(cache_marker, CACHE_MARKER_CONTENT)
 
-        if not force and is_runtime_ready(runtime_dir):
-            return runtime_dir / "bionic"
-
-        vendor_mod = _load_vendor_lp_module()
-        super_dev = vendor_mod.find_unique_part_block_device("super", boot_device=boot_device)
-        if super_dev is None:
-            raise RuntimeError("could not find unique 'super' GPT block device")
-
-        preferred_suffix = vendor_mod.read_slot_suffix()
-        primary_slot = 1 if preferred_suffix == "_b" else 0
-        candidates = resolve_system_candidates(vendor_mod, super_dev, preferred_suffix)
-
-        dm_name = f"{DM_NAME_PREFIX}{os.getpid()}"
-        dm_dev = pathlib.Path("/dev/mapper") / dm_name
-        stage_dir = pathlib.Path(tempfile.mkdtemp(prefix=".stage-", dir=str(runtime_dir)))
-        (stage_dir / STAGE_MARKER_FILE).write_text(STAGE_MARKER_CONTENT, encoding="utf-8")
-        sys_mnt = stage_dir / "sys"
-        apex_mnt = stage_dir / "apex"
-        sys_mnt.mkdir(parents=True, exist_ok=True)
-        apex_mnt.mkdir(parents=True, exist_ok=True)
-        gen_dir = runtime_dir / f".bionic.{os.getpid()}.{time.time_ns()}"
-
-        created_dm = False
-        mounted_sys = False
-        mounted_apex = False
-        extracted = False
-        primary_exc: BaseException | None = None
-        cleanup_errors: list[str] = []
-
-        try:
-            part_name = ""
-            for pos, (chosen_slot, cand_name, exts) in enumerate(candidates):
-                expected_table = vendor_mod.build_dm_table(super_dev, exts)
-                dm = subprocess.run(
-                    ["dmsetup", "create", "--readonly", dm_name],
-                    input=expected_table,
-                    text=True,
-                    capture_output=True,
-                    check=False,
-                )
-                if dm.returncode != 0:
-                    raise RuntimeError(f"dmsetup create --readonly {dm_name} failed: {dm.stderr.strip()}")
-                created_dm = True
-                (stage_dir / STAGE_DM_NAME_FILE).write_text(dm_name + "\n", encoding="utf-8")
-
-                if not vendor_mod.verify_readonly_dm(dm_name, expected_table):
-                    raise RuntimeError(f"verification failed for read-only DM mapping {dm_dev}")
-
-                try:
-                    _mount_readonly(dm_dev, sys_mnt, loop=False)
-                except RuntimeError as exc:
-                    if pos + 1 < len(candidates):
-                        rm = subprocess.run(
-                            ["dmsetup", "remove", dm_name],
-                            capture_output=True,
-                            text=True,
-                            check=False,
-                        )
-                        if rm.returncode != 0:
-                            raise RuntimeError(
-                                f"{exc}; failed to remove DM {dm_name} before trying next system candidate: "
-                                f"{rm.stderr.strip() or f'rc={rm.returncode}'}"
-                            ) from exc
-                        created_dm = False
-                        (stage_dir / STAGE_DM_NAME_FILE).unlink(missing_ok=True)
-                        print(
-                            f"[tpu-ctl] WARN: slot {chosen_slot} {cand_name} mount failed ({exc}); "
-                            "trying next system candidate",
-                            file=sys.stderr,
-                        )
-                        continue
-                    raise
-
-                mounted_sys = True
-                part_name = cand_name
-                if chosen_slot != primary_slot:
-                    print(
-                        f"[tpu-ctl] note: active slot {primary_slot} has no usable system "
-                        f"partition; falling back to metadata slot {chosen_slot} ({cand_name})",
-                        file=sys.stderr,
-                    )
-                break
-
-            apex_candidates = [
-                sys_mnt / "system" / "apex" / "com.android.runtime.apex",
-                sys_mnt / "apex" / "com.android.runtime.apex",
-            ]
-            apex_zip = next((p for p in apex_candidates if p.is_file()), None)
-            if apex_zip is None:
-                raise RuntimeError(
-                    f"com.android.runtime.apex not found in {part_name} (checked {apex_candidates})"
-                )
-
-            payload_img = stage_dir / "apex_payload.img"
-            with zipfile.ZipFile(apex_zip, "r") as zf:
-                try:
-                    info = zf.getinfo("apex_payload.img")
-                except KeyError as exc:
-                    raise RuntimeError(f"apex_payload.img missing inside {apex_zip}") from exc
-                with zf.open(info, "r") as src_f, payload_img.open("wb") as dst_f:
-                    shutil.copyfileobj(src_f, dst_f, length=1024 * 1024)
-
-            _mount_readonly(payload_img, apex_mnt, loop=True)
-            mounted_apex = True
-
-            gen_dir.mkdir(parents=True, exist_ok=False)
-            os.chmod(gen_dir, 0o755)
-            for rel_src, dst_name, mode in BIONIC_FILES:
-                src_file = apex_mnt / rel_src
-                if not src_file.is_file():
-                    raise RuntimeError(f"missing {rel_src} inside com.android.runtime.apex")
-                dst_file = gen_dir / dst_name
-                shutil.copyfile(src_file, dst_file)
-                os.chmod(dst_file, mode)
-            extracted = True
-        except BaseException as exc:
-            primary_exc = exc
-        finally:
-            cleanup_errors = _cleanup_stage_dir(
-                stage_dir,
-                known_dm_name=dm_name if created_dm else None,
-                assume_mounted_apex=mounted_apex,
-                assume_mounted_sys=mounted_sys,
-            )
-
-        if primary_exc is not None or cleanup_errors or not extracted:
-            if gen_dir.exists():
-                shutil.rmtree(gen_dir, ignore_errors=True)
-            if primary_exc is not None:
-                if cleanup_errors:
-                    raise RuntimeError(
-                        f"{primary_exc}; additionally cleanup failed: {'; '.join(cleanup_errors)}"
-                    ) from primary_exc
-                raise primary_exc
-            raise RuntimeError(f"TPU runtime setup cleanup failed: {'; '.join(cleanup_errors)}")
-
-        try:
-            return _publish_bionic_generation(runtime_dir, gen_dir)
-        except BaseException:
-            if gen_dir.exists():
-                shutil.rmtree(gen_dir, ignore_errors=True)
-            raise
+        bio.setup_runtime(
+            runtime_dir,
+            force=force,
+            boot_device=boot_device,
+            profile=prof,
+            already_locked=True,
+        )
+        return runtime_dir / "bionic"
 
 
-def _has_runtime_artifacts(runtime_dir: pathlib.Path) -> bool:
-    """Return True only if `runtime_dir` contains verified headless-tpu markers or owned artifacts."""
-    if _is_valid_marker(runtime_dir / RUNTIME_MARKER_FILE, RUNTIME_MARKER_CONTENT):
-        return True
-    if _is_owned_bionic_path(runtime_dir / "bionic"):
-        return True
-    if _is_owned_cache_dir(runtime_dir / "cache"):
-        return True
-    try:
-        for entry in runtime_dir.iterdir():
-            if (
-                _is_owned_generation_dir(entry)
-                or _is_owned_bionic_link(entry)
-                or _is_owned_stage_dir(entry)
-            ):
-                return True
-    except OSError:
-        return False
-    return False
+def _validate_locked_cache_dir(runtime_dir: pathlib.Path, bio: Any) -> pathlib.Path:
+    """Verify the owned runtime cache directory while the runtime read lock is held."""
+    cache_dir = bio.verify_trusted_path(
+        runtime_dir / "cache",
+        expect_dir=True,
+        allow_missing_leaf=False,
+    )
+    if not _is_owned_cache_dir(cache_dir, bio):
+        raise RuntimeError(
+            f"missing or unowned TPU cache directory {cache_dir} (expected {CACHE_MARKER_FILE})"
+        )
+    return cache_dir
 
 
 def teardown_runtime(runtime_dir: pathlib.Path = DEFAULT_RUNTIME_DIR) -> None:
     """Remove only verified headless-tpu runtime artifacts while preserving unrelated entries and `.lock`."""
-    runtime_dir = pathlib.Path(os.path.abspath(str(runtime_dir)))
+    _require_root("teardown")
+    bio = _load_bionic_helper()
+    prof = _tpu_profile(bio)
+    runtime_dir = bio._resolve_strict_absolute_path(runtime_dir)
     if runtime_dir.is_symlink() or not runtime_dir.exists() or not runtime_dir.is_dir():
         return
-    if not _has_runtime_artifacts(runtime_dir):
+    if not bio._is_valid_marker(runtime_dir / RUNTIME_MARKER_FILE, RUNTIME_MARKER_CONTENT):
         return
-    with _runtime_lock(runtime_dir):
-        marker = runtime_dir / RUNTIME_MARKER_FILE
-        has_marker = _is_valid_marker(marker, RUNTIME_MARKER_CONTENT)
-
-        stage_errors = _cleanup_stale_stages(runtime_dir)
-
-        bionic_path = runtime_dir / "bionic"
-        if _is_owned_bionic_path(bionic_path):
-            if bionic_path.is_symlink():
-                bionic_path.unlink()
-            elif bionic_path.is_dir():
-                shutil.rmtree(bionic_path)
-
-        for entry in list(runtime_dir.iterdir()):
-            if _is_owned_generation_dir(entry):
-                shutil.rmtree(entry)
-            elif _is_owned_bionic_link(entry):
-                entry.unlink()
-
+    with bio._runtime_lock(runtime_dir, exclusive=True, create=False, profile=prof):
+        if not bio._is_valid_marker(runtime_dir / RUNTIME_MARKER_FILE, RUNTIME_MARKER_CONTENT):
+            return
+        extra_errors: list[str] = []
         cache_path = runtime_dir / "cache"
-        if _is_owned_cache_dir(cache_path):
-            shutil.rmtree(cache_path)
-
-        if has_marker and not stage_errors:
-            marker.unlink(missing_ok=True)
-
-        # Keep `.lock` intact so its inode stays stable for concurrent flock waiters.
-        if stage_errors:
-            raise RuntimeError(f"TPU runtime teardown cleanup failed: {'; '.join(stage_errors)}")
+        if _is_owned_cache_dir(cache_path, bio):
+            try:
+                if bio.is_mountpoint_active(cache_path):
+                    extra_errors.append(f"refusing to delete mounted cache {cache_path}")
+                else:
+                    shutil.rmtree(cache_path)
+            except OSError as exc:
+                extra_errors.append(f"failed removing cache {cache_path}: {exc}")
+        bio.teardown_runtime(
+            runtime_dir,
+            profile=prof,
+            already_locked=True,
+            extra_errors=extra_errors,
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -1108,22 +540,27 @@ def _read_opcode_info(r: _FlatBufReader, oc_tbl: int) -> tuple[int, str]:
     return builtin_code, custom_code
 
 
-def inspect_tflite_model(tflite_bytes: bytes) -> dict[str, Any]:
-    """Inspect a TFLite v3 FlatBuffer's subgraph 0 I/O tensors, quantization, and custom ops."""
-    if len(tflite_bytes) < 16 or tflite_bytes[4:8] != b"TFL3":
+def _parse_tflite_subgraph0(
+    buf: bytes | bytearray, *, require_buffers: bool = False
+) -> tuple[_FlatBufReader, int, list[int], list[int] | None, list[int], list[int], list[int], int, list[int], int]:
+    """Validate TFL3 magic and extract subgraph 0 tables and vectors."""
+    if len(buf) < 16 or buf[4:8] != b"TFL3":
         raise ValueError("input is not a valid TFLite v3 FlatBuffer (missing 'TFL3' magic)")
 
-    r = _FlatBufReader(tflite_bytes)
+    r = _FlatBufReader(buf)
     root = r.u32(0)
     r._check_range(root, 4)
 
     opcodes_f = r.table_field(root, 1)
     subgraphs_f = r.table_field(root, 2)
-    if not (opcodes_f and subgraphs_f):
-        raise ValueError("TFLite model missing required operator_codes/subgraphs")
+    buffers_f = r.table_field(root, 4) if require_buffers else 0
+    if not (opcodes_f and subgraphs_f) or (require_buffers and not buffers_f):
+        missing = "operator_codes/subgraphs/buffers" if require_buffers else "operator_codes/subgraphs"
+        raise ValueError(f"TFLite model missing required {missing}")
 
     opcodes, _ = r.read_table_vec(opcodes_f)
     subgraphs, _ = r.read_table_vec(subgraphs_f)
+    buffers = r.read_table_vec(buffers_f)[0] if require_buffers else None
     if not subgraphs:
         raise ValueError("TFLite model contains no subgraphs")
 
@@ -1137,10 +574,18 @@ def inspect_tflite_model(tflite_bytes: bytes) -> dict[str, Any]:
 
     tensors, _ = r.read_table_vec(tensors_f)
     sg_inputs, _ = r.read_i32_vec(sg_in_f)
-    sg_outputs, _ = r.read_i32_vec(sg_out_f)
-    ops, _ = r.read_table_vec(ops_f)
+    sg_outputs, out_vec_off = r.read_i32_vec(sg_out_f)
+    ops, ops_vec_off = r.read_table_vec(ops_f)
     if not ops:
         raise ValueError("TFLite subgraph contains no operators")
+    return r, root, opcodes, buffers, tensors, sg_inputs, sg_outputs, out_vec_off, ops, ops_vec_off
+
+
+def inspect_tflite_model(tflite_bytes: bytes) -> dict[str, Any]:
+    """Inspect a TFLite v3 FlatBuffer's subgraph 0 I/O tensors, quantization, and custom ops."""
+    r, _root, opcodes, _buffers, tensors, sg_inputs, sg_outputs, _out_off, ops, _ops_off = _parse_tflite_subgraph0(
+        tflite_bytes
+    )
 
     inputs_info: list[dict[str, Any]] = []
     for idx in sg_inputs:
@@ -1186,40 +631,11 @@ def strip_ssd_postprocess(tflite_bytes: bytes) -> tuple[bytes, dict[str, Any]]:
     than guessing them. Rejects malformed FlatBuffers or unsupported postprocess
     configurations explicitly.
     """
-    if len(tflite_bytes) < 16 or tflite_bytes[4:8] != b"TFL3":
-        raise ValueError("input is not a valid TFLite v3 FlatBuffer (missing 'TFL3' magic)")
-
     buf = bytearray(tflite_bytes)
-    r = _FlatBufReader(buf)
-    root = r.u32(0)
-    r._check_range(root, 4)
-
-    opcodes_f = r.table_field(root, 1)
-    subgraphs_f = r.table_field(root, 2)
-    buffers_f = r.table_field(root, 4)
-    if not (opcodes_f and subgraphs_f and buffers_f):
-        raise ValueError("TFLite model missing required operator_codes/subgraphs/buffers")
-
-    opcodes, _ = r.read_table_vec(opcodes_f)
-    subgraphs, _ = r.read_table_vec(subgraphs_f)
-    buffers, _ = r.read_table_vec(buffers_f)
-    if not subgraphs:
-        raise ValueError("TFLite model contains no subgraphs")
-
-    sg = subgraphs[0]
-    tensors_f = r.table_field(sg, 0)
-    sg_in_f = r.table_field(sg, 1)
-    sg_out_f = r.table_field(sg, 2)
-    ops_f = r.table_field(sg, 3)
-    if not (tensors_f and sg_in_f and sg_out_f and ops_f):
-        raise ValueError("TFLite subgraph missing required tensors/inputs/outputs/operators")
-
-    tensors, _ = r.read_table_vec(tensors_f)
-    sg_inputs, _ = r.read_i32_vec(sg_in_f)
-    sg_outputs, out_vec_off = r.read_i32_vec(sg_out_f)
-    ops, ops_vec_off = r.read_table_vec(ops_f)
-    if not ops:
-        raise ValueError("TFLite subgraph contains no operators")
+    r, root, opcodes, buffers, tensors, sg_inputs, sg_outputs, out_vec_off, ops, ops_vec_off = (
+        _parse_tflite_subgraph0(buf, require_buffers=True)
+    )
+    assert buffers is not None
     for idx in sg_inputs:
         _checked_index(idx, len(tensors), "subgraph input tensor")
 
@@ -1550,37 +966,14 @@ def decode_ssd_detections(
 # Dynamic Edge TPU hardware, platform identity, thermal, and runtime discovery
 # ---------------------------------------------------------------------------
 
-
-def _read_small_text(path: pathlib.Path) -> str | None:
-    try:
-        val = path.read_text(encoding="utf-8", errors="replace").strip()
-        return val if val else None
-    except OSError:
-        return None
-
-
-def _read_small_int(path: pathlib.Path) -> int | None:
-    raw = _read_small_text(path)
-    if raw is None:
-        return None
-    try:
-        return int(raw.split()[0], 0)
-    except ValueError:
-        return None
-
-
-def _read_max_int(path: pathlib.Path) -> int | None:
-    """Parse one or more whitespace-separated ints (e.g. Buenos multi-tier tpu_utilization) and return max."""
-    raw = _read_small_text(path)
-    if raw is None:
-        return None
-    vals: list[int] = []
-    for tok in raw.split():
-        try:
-            vals.append(int(tok, 0))
-        except ValueError:
-            continue
-    return max(vals) if vals else None
+_read_small_text = headless_sysfs.read_sysfs_text
+_read_small_int = headless_sysfs.read_sysfs_int
+_read_max_int = headless_sysfs.read_sysfs_max_int
+parse_device_conf = headless_sysfs.parse_device_conf
+parse_bootconfig = headless_sysfs.parse_bootconfig
+parse_build_prop = headless_sysfs.parse_build_prop
+detect_device_identity = headless_sysfs.detect_device_identity
+discover_tpu_device = headless_sysfs.discover_tpu_device
 
 
 def default_chip_type_for_backend(backend: str | None) -> int:
@@ -1588,331 +981,6 @@ def default_chip_type_for_backend(backend: str | None) -> int:
     if backend == "buenos":
         return DEFAULT_CHIP_TYPE_BUENOS
     return DEFAULT_CHIP_TYPE
-
-
-def _parse_uevent(path: pathlib.Path) -> dict[str, str]:
-    out: dict[str, str] = {}
-    text = _read_small_text(path)
-    if not text:
-        return out
-    for line in text.splitlines():
-        if "=" in line:
-            k, v = line.split("=", 1)
-            out[k.strip()] = v.strip()
-    return out
-
-
-def parse_device_conf(path: pathlib.Path = DEFAULT_DEVICE_CONF) -> dict[str, str]:
-    """Parse KEY=VALUE pairs from /etc/headless-phone/device.conf."""
-    info: dict[str, str] = {}
-    text = _read_small_text(path)
-    if text:
-        for raw in text.splitlines():
-            line = raw.strip()
-            if not line or line.startswith("#") or "=" not in line:
-                continue
-            k, v = line.split("=", 1)
-            info[k.strip()] = v.strip().strip('"').strip("'")
-    if "DEVICE_CODENAME" not in info:
-        dev_name = _read_small_text(path.parent / "device")
-        if dev_name:
-            info["DEVICE_CODENAME"] = dev_name
-    return info
-
-
-def parse_bootconfig(path: pathlib.Path = DEFAULT_BOOTCONFIG) -> dict[str, str]:
-    """Parse key = \"value\" pairs from /proc/bootconfig."""
-    props: dict[str, str] = {}
-    text = _read_small_text(path)
-    if not text:
-        return props
-    for line in text.splitlines():
-        m = _BOOTCONFIG_LINE_RE.match(line)
-        if m:
-            props[m.group(1)] = m.group(2).strip()
-    return props
-
-
-def parse_build_prop(path: pathlib.Path = DEFAULT_VENDOR_BUILD_PROP) -> dict[str, str]:
-    """Parse key=value pairs from Android /vendor/build.prop."""
-    props: dict[str, str] = {}
-    text = _read_small_text(path)
-    if not text:
-        return props
-    for raw in text.splitlines():
-        line = raw.strip()
-        if not line or line.startswith("#") or "=" not in line:
-            continue
-        k, v = line.split("=", 1)
-        props[k.strip()] = v.strip()
-    return props
-
-
-def _first_known(*values: str | None) -> str | None:
-    for val in values:
-        if val is not None:
-            s = val.strip()
-            if s and s.lower() != "unknown":
-                return s
-    return None
-
-
-def detect_device_identity(
-    *,
-    backend: str | None = None,
-    device_conf_path: pathlib.Path = DEFAULT_DEVICE_CONF,
-    bootconfig_path: pathlib.Path = DEFAULT_BOOTCONFIG,
-    vendor_prop_path: pathlib.Path = DEFAULT_VENDOR_BUILD_PROP,
-) -> dict[str, str | None]:
-    """Detect platform/device/SoC from device.conf, /proc/bootconfig, and /vendor/build.prop.
-
-    Falls back to GS101 (`gs101` / `raven`) ONLY when the Abrolhos backend is present.
-    """
-    dc = parse_device_conf(device_conf_path)
-    bc = parse_bootconfig(bootconfig_path)
-    vp = parse_build_prop(vendor_prop_path)
-
-    platform = _first_known(
-        dc.get("DEVICE_SOC"),
-        bc.get("androidboot.hardware.platform"),
-        vp.get("ro.board.platform"),
-    )
-    device = _first_known(
-        dc.get("DEVICE_CODENAME"),
-        bc.get("androidboot.hardware"),
-        bc.get("androidboot.product.vendor.device"),
-        vp.get("ro.product.vendor.device"),
-        vp.get("ro.product.device"),
-        vp.get("ro.hardware"),
-    )
-    soc = _first_known(
-        dc.get("DEVICE_SOC"),
-        vp.get("ro.board.platform"),
-        bc.get("androidboot.hardware.platform"),
-        platform,
-    )
-
-    if backend == "abrolhos":
-        platform = platform or "gs101"
-        device = device or "raven"
-        soc = soc or "gs101"
-
-    return {
-        "platform": platform,
-        "device": device,
-        "soc": soc,
-    }
-
-
-def _read_sysfs_driver_name(sysfs_dir: pathlib.Path | None) -> str | None:
-    if sysfs_dir is None:
-        return None
-    drv_link = sysfs_dir / "driver"
-    try:
-        if drv_link.is_symlink():
-            target = os.readlink(drv_link)
-            base = os.path.basename(target.rstrip("/\\"))
-            if base:
-                return base
-    except OSError:
-        pass
-    uevent = _parse_uevent(sysfs_dir / "uevent")
-    drv = uevent.get("DRIVER")
-    return drv if drv else None
-
-
-def _classify_tpu_backend(
-    *,
-    driver: str | None = None,
-    sysfs_path: pathlib.Path | None = None,
-    iface_name: str | None = None,
-    dev_path: pathlib.Path | None = None,
-) -> str:
-    tokens: list[str] = []
-    if driver:
-        tokens.append(driver.lower())
-    if sysfs_path is not None:
-        tokens.append(sysfs_path.name.lower())
-        uevent = _parse_uevent(sysfs_path / "uevent")
-        for key in ("DRIVER", "OF_COMPATIBLE_0", "OF_COMPATIBLE_1", "MODALIAS"):
-            if key in uevent:
-                tokens.append(uevent[key].lower())
-    if iface_name:
-        tokens.append(iface_name.lower())
-    if dev_path is not None:
-        tokens.append(dev_path.name.lower())
-
-    for tok in tokens:
-        if "buenos" in tok:
-            return "buenos"
-    for tok in tokens:
-        if "abrolhos" in tok:
-            return "abrolhos"
-    for tok in tokens:
-        if "janeiro" in tok:
-            return "janeiro"
-    for tok in tokens:
-        if "rio" in tok:
-            return "rio"
-    for tok in (iface_name or "", dev_path.name if dev_path is not None else ""):
-        if tok.lower() == "edgetpu-soc":
-            return "buenos"
-    return driver.lower() if driver else "none"
-
-
-def discover_tpu_device(
-    *,
-    sysfs_root: pathlib.Path = DEFAULT_SYSFS_ROOT,
-    dev_root: pathlib.Path = DEFAULT_DEV_ROOT,
-    sysfs_dir: pathlib.Path | None = None,
-    dev_path: pathlib.Path | None = None,
-) -> dict[str, Any]:
-    """Dynamically discover the Edge TPU backend, sysfs directory, and char device node.
-
-    Discovery order:
-      1. Explicit `sysfs_dir` / `dev_path` overrides (if passed by caller).
-      2. `/sys/class/edgetpu/*` (resolving `device` symlink and `/dev/<iface>`).
-      3. `/sys/devices/platform/*.buenos` + `/dev/edgetpu-soc` or `/dev/buenos`.
-      4. GS101 `/sys/devices/platform/1ce00000.abrolhos` (or `*.abrolhos`) + `/dev/abrolhos`.
-    """
-    if sysfs_dir is not None or dev_path is not None:
-        sysfs_present = bool(sysfs_dir is not None and sysfs_dir.is_dir())
-        dev_present = bool(dev_path is not None and dev_path.exists())
-        driver = _read_sysfs_driver_name(sysfs_dir) if sysfs_present else None
-        if sysfs_present or dev_present:
-            backend = _classify_tpu_backend(driver=driver, sysfs_path=sysfs_dir, dev_path=dev_path)
-            if backend == "none":
-                backend = "abrolhos"
-            driver = driver or backend
-        else:
-            backend = "none"
-            driver = None
-        return {
-            "backend": backend,
-            "driver": driver,
-            "sysfs_path": sysfs_dir if sysfs_present else None,
-            "class_path": None,
-            "devnode": dev_path,
-            "device_present": dev_present,
-        }
-
-    # 1. /sys/class/edgetpu/*
-    class_root = sysfs_root / "class" / "edgetpu"
-    if class_root.is_dir():
-        class_candidates: list[dict[str, Any]] = []
-        try:
-            entries = sorted(class_root.iterdir(), key=lambda p: p.name)
-        except OSError:
-            entries = []
-        for entry in entries:
-            if not (entry.is_dir() or entry.is_symlink()):
-                continue
-            iface_name = entry.name
-            uevent = _parse_uevent(entry / "uevent")
-            devname = uevent.get("DEVNAME") or iface_name
-            cand_dev = dev_root / devname
-            dev_link = entry / "device"
-            resolved_sysfs: pathlib.Path | None = None
-            try:
-                if dev_link.exists():
-                    resolved_sysfs = dev_link.resolve()
-                elif entry.is_dir():
-                    resolved_sysfs = entry.resolve()
-            except OSError:
-                resolved_sysfs = dev_link if dev_link.is_dir() else (entry if entry.is_dir() else None)
-            driver = _read_sysfs_driver_name(resolved_sysfs)
-            backend = _classify_tpu_backend(
-                driver=driver,
-                sysfs_path=resolved_sysfs,
-                iface_name=iface_name,
-                dev_path=cand_dev,
-            )
-            class_candidates.append(
-                {
-                    "backend": backend,
-                    "driver": driver or (backend if backend != "none" else None),
-                    "sysfs_path": resolved_sysfs,
-                    "class_path": entry,
-                    "devnode": cand_dev,
-                    "device_present": cand_dev.exists(),
-                }
-            )
-        if class_candidates:
-            def _class_priority(cand: dict[str, Any]) -> tuple[int, int, str]:
-                present_rank = 0 if cand["device_present"] else 1
-                dev_name = cand["devnode"].name.lower() if cand["devnode"] is not None else ""
-                if dev_name == "edgetpu-soc":
-                    name_rank = 0
-                elif dev_name in ("abrolhos", "buenos", "janeiro", "rio"):
-                    name_rank = 1
-                elif "limited" in dev_name:
-                    name_rank = 3
-                else:
-                    name_rank = 2
-                return (present_rank, name_rank, dev_name)
-
-            class_candidates.sort(key=_class_priority)
-            return class_candidates[0]
-
-    plat_root = sysfs_root / "devices" / "platform"
-
-    # 2. Tensor G5 Buenos: /sys/devices/platform/*.buenos + /dev/edgetpu-soc or /dev/buenos
-    buenos_plat: pathlib.Path | None = None
-    if plat_root.is_dir():
-        for cand in sorted(plat_root.glob("*.buenos"), key=lambda p: p.name):
-            if cand.is_dir():
-                buenos_plat = cand
-                break
-    edgetpu_soc_dev = dev_root / "edgetpu-soc"
-    buenos_dev = dev_root / "buenos"
-    if buenos_plat is not None or edgetpu_soc_dev.exists() or buenos_dev.exists():
-        if edgetpu_soc_dev.exists():
-            chosen_dev = edgetpu_soc_dev
-        elif buenos_dev.exists():
-            chosen_dev = buenos_dev
-        else:
-            chosen_dev = edgetpu_soc_dev
-        driver = _read_sysfs_driver_name(buenos_plat) or "buenos"
-        return {
-            "backend": "buenos",
-            "driver": driver,
-            "sysfs_path": buenos_plat,
-            "class_path": None,
-            "devnode": chosen_dev,
-            "device_present": chosen_dev.exists(),
-        }
-
-    # 3. GS101 Abrolhos: /sys/devices/platform/1ce00000.abrolhos (or *.abrolhos) + /dev/abrolhos
-    abrolhos_plat: pathlib.Path | None = None
-    default_abrolhos = plat_root / "1ce00000.abrolhos"
-    if default_abrolhos.is_dir():
-        abrolhos_plat = default_abrolhos
-    elif plat_root.is_dir():
-        for cand in sorted(plat_root.glob("*.abrolhos"), key=lambda p: p.name):
-            if cand.is_dir():
-                abrolhos_plat = cand
-                break
-    abrolhos_dev = dev_root / "abrolhos"
-    if abrolhos_plat is not None or abrolhos_dev.exists():
-        driver = _read_sysfs_driver_name(abrolhos_plat) or "abrolhos"
-        return {
-            "backend": "abrolhos",
-            "driver": driver,
-            "sysfs_path": abrolhos_plat,
-            "class_path": None,
-            "devnode": abrolhos_dev,
-            "device_present": abrolhos_dev.exists(),
-        }
-
-    # 4. No Edge TPU hardware detected
-    return {
-        "backend": "none",
-        "driver": None,
-        "sysfs_path": None,
-        "class_path": None,
-        "devnode": None,
-        "device_present": False,
-    }
 
 
 def discover_tpu_firmware(
@@ -1923,11 +991,10 @@ def discover_tpu_firmware(
     """Locate the vendor Edge TPU firmware image for the detected backend."""
     if backend == "none" or not backend:
         return None
-    candidates = [
+    for path in (
         firmware_root / "google" / f"edgetpu-{backend}.fw",
         firmware_root / f"edgetpu-{backend}.fw",
-    ]
-    for path in candidates:
+    ):
         if path.is_file():
             return path
     return None
@@ -1939,28 +1006,7 @@ def find_tpu_thermal_zone(
     zone_types: tuple[str, ...] = ("TPU",),
 ) -> dict[str, Any] | None:
     """Find the kernel thermal zone matching Edge TPU (type == 'TPU')."""
-    thermal_root = sysfs_root / "class" / "thermal"
-    if not thermal_root.is_dir():
-        return None
-    targets = tuple(z.lower() for z in zone_types)
-    try:
-        zones = sorted(thermal_root.glob("thermal_zone*"), key=lambda p: p.name)
-    except OSError:
-        return None
-    for zdir in zones:
-        ztype = _read_small_text(zdir / "type")
-        if not ztype or ztype.lower() not in targets:
-            continue
-        temp_mc = _read_small_int(zdir / "temp")
-        temp_c = round(temp_mc / 1000.0, 1) if temp_mc is not None else None
-        return {
-            "zone": zdir.name,
-            "type": ztype,
-            "path": str(zdir),
-            "temp_mc": temp_mc,
-            "temp_c": temp_c,
-        }
-    return None
+    return headless_sysfs.find_thermal_zone(zone_types, sysfs_root=sysfs_root, round_digits=1)
 
 
 def discover_vendor_tpu_runtimes(
@@ -2029,10 +1075,17 @@ def build_worker_command(
     runtime_dir: pathlib.Path = DEFAULT_RUNTIME_DIR,
     lib_dir: pathlib.Path = DEFAULT_LIB_DIR,
     vendor_dir: pathlib.Path = DEFAULT_VENDOR_DIR,
+    bionic_dir: pathlib.Path | None = None,
 ) -> list[str]:
     """Build an `unshare -m` command that bind-mounts Binder-free shims and execs worker."""
-    linker = runtime_dir / "bionic" / "linker64"
-    bionic_lib = runtime_dir / "bionic"
+    bio = _load_bionic_helper()
+    lib_dir = bio.verify_trusted_path(lib_dir, expect_dir=True, allow_missing_leaf=False)
+    bionic_lib = (
+        bio.verify_trusted_path(bionic_dir, expect_dir=True, strict_ancestors=False)
+        if bionic_dir is not None
+        else (bio.verify_trusted_path(runtime_dir, expect_dir=True, allow_missing_leaf=False) / "bionic")
+    )
+    linker = bionic_lib / "linker64"
     worker_bin = lib_dir / "headless-tpu-worker"
     shim_dir = lib_dir / "shim"
     client_shim = shim_dir / "libedgetpu_client.google.so"
@@ -2044,6 +1097,10 @@ def build_worker_command(
                 f"missing TPU runtime file {needed} "
                 f"(run 'sudo tpu-ctl setup' or 'tools/tpu/build.sh' first)"
             )
+    bio.verify_trusted_path(shim_dir, expect_dir=True, strict_ancestors=False)
+    bio.verify_trusted_path(worker_bin, expect_dir=False, strict_ancestors=False)
+    bio.verify_trusted_path(client_shim, expect_dir=False, strict_ancestors=False)
+    bio.verify_trusted_path(linker, expect_dir=False, strict_ancestors=False)
 
     vendor_exists = vendor_dir.is_dir()
     vendor_client = vendor_dir / "libedgetpu_client.google.so"
@@ -2056,18 +1113,13 @@ def build_worker_command(
             f"mount --bind {shlex.quote(client_shim.as_posix())} {shlex.quote(vendor_client.as_posix())}; fi"
         )
 
-    if vendor_exists:
-        if vendor_metrics.exists():
-            if not metrics_shim.is_file():
-                raise RuntimeError(
-                    f"missing TPU runtime file {metrics_shim} "
-                    f"(run 'sudo tpu-ctl setup' or 'tools/tpu/build.sh' first)"
-                )
-            mount_cmds.append(
-                f"if [ -e {shlex.quote(vendor_metrics.as_posix())} ]; then "
-                f"mount --bind {shlex.quote(metrics_shim.as_posix())} {shlex.quote(vendor_metrics.as_posix())}; fi"
-            )
-    elif metrics_shim.is_file():
+    if vendor_exists and vendor_metrics.exists() and not metrics_shim.is_file():
+        raise RuntimeError(
+            f"missing TPU runtime file {metrics_shim} "
+            f"(run 'sudo tpu-ctl setup' or 'tools/tpu/build.sh' first)"
+        )
+    if (not vendor_exists or vendor_metrics.exists()) and metrics_shim.is_file():
+        bio.verify_trusted_path(metrics_shim, expect_dir=False, strict_ancestors=False)
         mount_cmds.append(
             f"if [ -e {shlex.quote(vendor_metrics.as_posix())} ]; then "
             f"mount --bind {shlex.quote(metrics_shim.as_posix())} {shlex.quote(vendor_metrics.as_posix())}; fi"
@@ -2078,6 +1130,54 @@ def build_worker_command(
     parts = ["set -eu", *mount_cmds, f"export LD_LIBRARY_PATH={shlex.quote(ld_path)}", f"exec {quoted_worker}"]
     script = "; ".join(parts)
     return ["unshare", "-m", "sh", "-c", script]
+
+
+def _select_ssd_output_tensors(
+    outs: list[dict[str, Any]],
+    raws: tuple[bytes, bytes],
+    meta: dict[str, Any],
+) -> tuple[bytes, bytes]:
+    """Disambiguate `(boxes_raw, scores_raw)` even when `num_classes == 4` (identical byte lengths)."""
+    raw0, raw1 = raws
+    box_meta = meta.get("boxes") or {}
+    score_meta = meta.get("scores") or {}
+    box_name = str(box_meta.get("name") or "")
+    score_name = str(score_meta.get("name") or "")
+    rt_names = [str(o.get("name") or "") for o in outs[:2]]
+
+    # 1. Exact tensor name match from strip-ssd metadata (handles 4-class identical-size tensors).
+    if box_name or score_name:
+        if (box_name and rt_names[0] == box_name) or (score_name and rt_names[1] == score_name):
+            if not (box_name and rt_names[1] == box_name) and not (score_name and rt_names[0] == score_name):
+                return raw0, raw1
+        if (box_name and rt_names[1] == box_name) or (score_name and rt_names[0] == score_name):
+            return raw1, raw0
+
+    # 2. Unique byte-size match (when box_bytes != score_bytes).
+    num_anchors = int(meta["num_anchors"])
+    box_dtype_sz = 4 if box_meta.get("dtype") == "float32" else 1
+    score_dtype_sz = 4 if score_meta.get("dtype") == "float32" else 1
+    score_shape = score_meta.get("shape") or []
+    score_cols = (
+        int(score_shape[-1])
+        if score_shape
+        else int(meta["num_classes"]) + (1 if meta.get("has_background_class") else 0)
+    )
+    box_bytes = num_anchors * 4 * box_dtype_sz
+    score_bytes = num_anchors * score_cols * score_dtype_sz
+    if box_bytes != score_bytes:
+        if len(raw0) == box_bytes and len(raw1) == score_bytes:
+            return raw0, raw1
+        if len(raw1) == box_bytes and len(raw0) == score_bytes:
+            return raw1, raw0
+
+    # 3. Shape / semantic name fallback for 4-class models with renamed outputs.
+    n0, n1 = rt_names[0].lower(), rt_names[1].lower()
+    if any(tok in n1 for tok in ("box", "loc")) and not any(tok in n0 for tok in ("box", "loc")):
+        return raw1, raw0
+    if any(tok in n0 for tok in ("score", "class", "conf")) and not any(tok in n1 for tok in ("score", "class", "conf")):
+        return raw1, raw0
+    return raw0, raw1
 
 
 def read_tpu_status(
@@ -2348,8 +1448,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.command in ("status", "info"):
             st = read_tpu_status(args.runtime_dir, args.lib_dir)
-            emit_human = bool(args.human) or (args.command == "info" and not bool(args.json))
-            if emit_human and not bool(args.json):
+            if not bool(args.json) and (bool(args.human) or args.command == "info"):
                 print(format_tpu_status_human(st))
             else:
                 print(json.dumps(st, indent=2))
@@ -2401,137 +1500,150 @@ def main(argv: list[str] | None = None) -> int:
 
         # Commands below execute on live TPU silicon.
         _require_root(args.command)
+        bio = _load_bionic_helper()
+        prof = _tpu_profile(bio)
         setup_runtime(args.runtime_dir)
-        cache_dir = args.runtime_dir / "cache"
-        cache_dir.mkdir(parents=True, exist_ok=True)
         chip_type_override = getattr(args, "chip_type", None)
         env = build_worker_env(verbose=args.verbose, chip_type=chip_type_override)
-
-        if args.command == "compile":
-            args.output_dgc.parent.mkdir(parents=True, exist_ok=True)
-            w_args = [
-                "compile",
-                str(args.input_model),
-                str(args.output_dgc),
-                "--cache-dir",
-                str(cache_dir),
-                "--token",
-                args.token,
-            ]
-            if chip_type_override is not None:
-                w_args.extend(["--chip-type", str(chip_type_override)])
-            cmd = build_worker_command(w_args, runtime_dir=args.runtime_dir, lib_dir=args.lib_dir)
-            return subprocess.run(cmd, env=env, check=False).returncode
-
-        if args.command == "infer":
-            w_args = [
-                "infer",
-                str(args.model),
-                "--cache-dir",
-                str(cache_dir),
-                "--power-state",
-                str(args.power_state),
-                "--iters",
-                str(args.iters),
-                "--warmup",
-                str(args.warmup),
-            ]
-            if chip_type_override is not None:
-                w_args.extend(["--chip-type", str(chip_type_override)])
-            if args.input is not None:
-                w_args.extend(["--input", str(args.input)])
-            if args.output_prefix is not None:
-                args.output_prefix.parent.mkdir(parents=True, exist_ok=True)
-                w_args.extend(["--output-prefix", str(args.output_prefix)])
-            cmd = build_worker_command(w_args, runtime_dir=args.runtime_dir, lib_dir=args.lib_dir)
-            return subprocess.run(cmd, env=env, check=False).returncode
+        bio.warn_android_compat_sysctls("tpu-ctl")
 
         if args.command == "serve":
-            w_args = [
-                "serve",
-                str(args.model),
-                "--cache-dir",
-                str(cache_dir),
-                "--power-state",
-                str(args.power_state),
-            ]
-            if chip_type_override is not None:
-                w_args.extend(["--chip-type", str(chip_type_override)])
-            cmd = build_worker_command(w_args, runtime_dir=args.runtime_dir, lib_dir=args.lib_dir)
-            os.execvpe(cmd[0], cmd, env)
+            lock_fd, paths = bio.acquire_runtime_read_lock(
+                args.runtime_dir, auto_setup=False, inheritable=True, profile=prof
+            )
+            try:
+                cache_dir = _validate_locked_cache_dir(paths["runtime_dir"], bio)
+                w_args = [
+                    "serve",
+                    str(args.model),
+                    "--cache-dir",
+                    str(cache_dir),
+                    "--power-state",
+                    str(args.power_state),
+                ]
+                if chip_type_override is not None:
+                    w_args.extend(["--chip-type", str(chip_type_override)])
+                cmd = build_worker_command(
+                    w_args, runtime_dir=args.runtime_dir, lib_dir=args.lib_dir, bionic_dir=paths["bionic_dir"]
+                )
+                os.execvpe(cmd[0], cmd, env)
+            except BaseException:
+                bio.release_runtime_lock_fd(lock_fd)
+                raise
 
-        if args.command == "detect-ssd":
-            meta = json.loads(args.meta.read_text(encoding="utf-8"))
-            in_shape = meta.get("input", {}).get("shape") or [1, 320, 320, 3]
-            if len(in_shape) != 4 or in_shape[3] != 3:
-                raise ValueError(f"unsupported SSD input shape in metadata: {in_shape}")
-            in_h, in_w = int(in_shape[1]), int(in_shape[2])
-            labels = load_label_map(args.labels)
+        with bio.use_runtime(args.runtime_dir, auto_setup=False, profile=prof) as paths:
+            cache_dir = _validate_locked_cache_dir(paths["runtime_dir"], bio)
+            if args.command == "compile":
+                args.output_dgc.parent.mkdir(parents=True, exist_ok=True)
+                w_args = [
+                    "compile",
+                    str(args.input_model),
+                    str(args.output_dgc),
+                    "--cache-dir",
+                    str(cache_dir),
+                    "--token",
+                    args.token,
+                ]
+                if chip_type_override is not None:
+                    w_args.extend(["--chip-type", str(chip_type_override)])
+                cmd = build_worker_command(
+                    w_args, runtime_dir=args.runtime_dir, lib_dir=args.lib_dir, bionic_dir=paths["bionic_dir"]
+                )
+                return subprocess.run(cmd, env=env, check=False).returncode
 
-            with tempfile.TemporaryDirectory(prefix="headless-tpu-det-") as tmp:
-                tmp_dir = pathlib.Path(tmp)
-                rgb_path = _prepare_rgb_input(args.input, in_w, in_h, tmp_dir)
-                out_pfx = tmp_dir / "out"
+            if args.command == "infer":
                 w_args = [
                     "infer",
                     str(args.model),
-                    "--input",
-                    str(rgb_path),
-                    "--output-prefix",
-                    str(out_pfx),
                     "--cache-dir",
                     str(cache_dir),
                     "--power-state",
                     str(args.power_state),
                     "--iters",
-                    "1",
+                    str(args.iters),
+                    "--warmup",
+                    str(args.warmup),
                 ]
                 if chip_type_override is not None:
                     w_args.extend(["--chip-type", str(chip_type_override)])
-                cmd = build_worker_command(w_args, runtime_dir=args.runtime_dir, lib_dir=args.lib_dir)
-                res = subprocess.run(cmd, env=env, capture_output=True, text=True, check=False)
-                if res.returncode != 0:
-                    if res.stderr:
-                        sys.stderr.write(res.stderr)
-                    return res.returncode
-                inf_meta = json.loads(res.stdout.strip().splitlines()[-1])
-                outs = inf_meta["outputs"]
-                if len(outs) < 2:
-                    raise RuntimeError(f"expected 2 SSD output tensors, got {len(outs)}")
-                raw0 = (tmp_dir / "out_0.bin").read_bytes()
-                raw1 = (tmp_dir / "out_1.bin").read_bytes()
-                box_bytes = int(meta["num_anchors"]) * 4 * (4 if meta["boxes"]["dtype"] == "float32" else 1)
-                if len(raw0) == box_bytes:
-                    boxes_raw, scores_raw = raw0, raw1
-                else:
-                    boxes_raw, scores_raw = raw1, raw0
-                dets = decode_ssd_detections(
-                    boxes_raw,
-                    scores_raw,
-                    meta,
-                    score_threshold=args.threshold,
-                    iou_threshold=args.iou,
-                    max_detections=args.max_detections,
-                    labels=labels,
+                if args.input is not None:
+                    w_args.extend(["--input", str(args.input)])
+                if args.output_prefix is not None:
+                    args.output_prefix.parent.mkdir(parents=True, exist_ok=True)
+                    w_args.extend(["--output-prefix", str(args.output_prefix)])
+                cmd = build_worker_command(
+                    w_args, runtime_dir=args.runtime_dir, lib_dir=args.lib_dir, bionic_dir=paths["bionic_dir"]
                 )
-                print(
-                    json.dumps(
-                        {
-                            "status": "ok",
-                            "tpu_work_ms": inf_meta.get("tpu_work_ms"),
-                            "wall_ms": inf_meta.get("wall_ms_per_inf"),
-                            "compile_ms": inf_meta.get("compile_ms"),
-                            "detections": dets,
-                        },
-                        indent=2,
+                return subprocess.run(cmd, env=env, check=False).returncode
+
+            if args.command == "detect-ssd":
+                meta = json.loads(args.meta.read_text(encoding="utf-8"))
+                in_shape = meta.get("input", {}).get("shape") or [1, 320, 320, 3]
+                if len(in_shape) != 4 or in_shape[3] != 3:
+                    raise ValueError(f"unsupported SSD input shape in metadata: {in_shape}")
+                in_h, in_w = int(in_shape[1]), int(in_shape[2])
+                labels = load_label_map(args.labels)
+
+                with tempfile.TemporaryDirectory(prefix="headless-tpu-det-") as tmp:
+                    tmp_dir = pathlib.Path(tmp)
+                    rgb_path = _prepare_rgb_input(args.input, in_w, in_h, tmp_dir)
+                    out_pfx = tmp_dir / "out"
+                    w_args = [
+                        "infer",
+                        str(args.model),
+                        "--input",
+                        str(rgb_path),
+                        "--output-prefix",
+                        str(out_pfx),
+                        "--cache-dir",
+                        str(cache_dir),
+                        "--power-state",
+                        str(args.power_state),
+                        "--iters",
+                        "1",
+                    ]
+                    if chip_type_override is not None:
+                        w_args.extend(["--chip-type", str(chip_type_override)])
+                    cmd = build_worker_command(
+                        w_args, runtime_dir=args.runtime_dir, lib_dir=args.lib_dir, bionic_dir=paths["bionic_dir"]
                     )
-                )
-            return 0
+                    res = subprocess.run(cmd, env=env, capture_output=True, text=True, check=False)
+                    if res.returncode != 0:
+                        if res.stderr:
+                            sys.stderr.write(res.stderr)
+                        return res.returncode
+                    inf_meta = json.loads(res.stdout.strip().splitlines()[-1])
+                    outs = inf_meta["outputs"]
+                    if len(outs) < 2:
+                        raise RuntimeError(f"expected 2 SSD output tensors, got {len(outs)}")
+                    raw0 = (tmp_dir / "out_0.bin").read_bytes()
+                    raw1 = (tmp_dir / "out_1.bin").read_bytes()
+                    boxes_raw, scores_raw = _select_ssd_output_tensors(outs, (raw0, raw1), meta)
+                    dets = decode_ssd_detections(
+                        boxes_raw,
+                        scores_raw,
+                        meta,
+                        score_threshold=args.threshold,
+                        iou_threshold=args.iou,
+                        max_detections=args.max_detections,
+                        labels=labels,
+                    )
+                    print(
+                        json.dumps(
+                            {
+                                "status": "ok",
+                                "tpu_work_ms": inf_meta.get("tpu_work_ms"),
+                                "wall_ms": inf_meta.get("wall_ms_per_inf"),
+                                "compile_ms": inf_meta.get("compile_ms"),
+                                "detections": dets,
+                            },
+                            indent=2,
+                        )
+                    )
+                return 0
     except (OSError, RuntimeError, ValueError, PermissionError) as exc:
         print(f"[tpu-ctl] ERROR: {exc}", file=sys.stderr)
         return 1
-
-    return 2
 
 
 if __name__ == "__main__":

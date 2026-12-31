@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import contextlib
-import importlib.util
 import io
 import pathlib
 import subprocess
@@ -14,13 +13,13 @@ import unittest
 from unittest import mock
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
-SCRIPT_PATH = REPO_ROOT / "tools" / "update-firmware.py"
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
 
-_spec = importlib.util.spec_from_file_location("update_firmware", SCRIPT_PATH)
-assert _spec and _spec.loader
-ufw = importlib.util.module_from_spec(_spec)
-sys.modules[_spec.name] = ufw
-_spec.loader.exec_module(ufw)
+from tests._helpers import load_script_module
+
+SCRIPT_PATH = REPO_ROOT / "tools" / "update-firmware.py"
+ufw = load_script_module(SCRIPT_PATH, "update_firmware")
 
 
 def _build_flash_all_sh(

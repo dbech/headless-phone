@@ -136,14 +136,17 @@ def source_stamp(slot_suffix: str, vendor: pathlib.Path, dsp: pathlib.Path) -> d
         raise exc
 
     def entry(name: str, path: pathlib.Path) -> tuple[str, int, int]:
-        info = path.lstat()
+        info = path.stat()
         return name, info.st_size, info.st_mtime_ns
 
     entries = [entry("sns_reg_config", inside(vendor, vendor / "etc/sensors/sns_reg_config"))]
-    for label, tree in (("config", inside(vendor, vendor / "etc/sensors/config")), ("dsp", inside(dsp, dsp / "adsp"))):
+    for label, root, tree in (
+        ("config", vendor, inside(vendor, vendor / "etc/sensors/config")),
+        ("dsp", dsp, inside(dsp, dsp / "adsp")),
+    ):
         for directory, _, names in os.walk(tree, onerror=fail):
             for path in (pathlib.Path(directory, name) for name in names):
-                entries.append(entry(f"{label}/{path.relative_to(tree).as_posix()}", path))
+                entries.append(entry(f"{label}/{path.relative_to(tree).as_posix()}", inside(root, path)))
     digest = hashlib.sha256(json.dumps(sorted(entries)).encode("ascii")).hexdigest()
     return {"slot_suffix": slot_suffix, "fingerprint": digest}
 
@@ -266,12 +269,15 @@ def import_sensor_files(mv, boot_device: str) -> bool:
         write_stamp(stamp)
         return True
     finally:
-        for mountpoint in mounted:
+        for mountpoint in reversed(mounted):
             subprocess.run(["umount", str(mountpoint)], check=False)
         if staging:
             shutil.rmtree(staging, ignore_errors=True)
         for leftover in (*mounts.iterdir(), mounts):
-            leftover.rmdir()
+            try:
+                leftover.rmdir()
+            except OSError as exc:
+                print(f"failed to remove temporary mount dir {leftover}: {exc}", file=sys.stderr)
 
 
 def main() -> int:

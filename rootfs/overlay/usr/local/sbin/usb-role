@@ -134,13 +134,21 @@ bind_gadget() {
   udc_grand=""
   [[ -n "${udc_dev}" ]] && udc_parent="$(dirname "${udc_dev}")"
   [[ -n "${udc_parent}" ]] && udc_grand="$(dirname "${udc_parent}")"
+  wrote_usb_data=0
+  wrote_force_speed=0
   for cand in "${udc_dev}" "${udc_parent}" "${udc_grand}" /sys/devices/platform/11110000.usb; do
     [[ -n "${cand}" ]] || continue
-    if [[ -w "${cand}/usb_data_enabled" ]]; then
-      echo 1 > "${cand}/usb_data_enabled" 2>/dev/null || true
+    if (( wrote_usb_data == 0 )) && [[ -w "${cand}/usb_data_enabled" ]]; then
+      if echo 1 > "${cand}/usb_data_enabled" 2>/dev/null; then
+        wrote_usb_data=1
+      fi
     fi
-    if [[ -w "${cand}/force_speed" ]]; then
-      echo high-speed > "${cand}/force_speed" 2>/dev/null || true
+    if (( wrote_force_speed == 0 )) && [[ -w "${cand}/force_speed" ]]; then
+      if echo high-speed > "${cand}/force_speed" 2>/dev/null; then
+        wrote_force_speed=1
+      fi
+    fi
+    if (( wrote_usb_data == 1 && wrote_force_speed == 1 )); then
       break
     fi
   done
@@ -164,9 +172,6 @@ bind_gadget() {
 
 ROLE="${1:-$(detect_role)}"
 case "${ROLE}" in
-  host)
-    unbind_gadget
-    ;;
   device)
     bind_gadget
     ;;

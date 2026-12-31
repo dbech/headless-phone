@@ -33,7 +33,7 @@
 - **Proof of gates passed:**
   - **Cold boot & core services:** <!-- cold boot result, `systemctl --failed` = 0, networking/SSH, USB `ttyGS0`, charging, display off, Docker; plus `pacman-init`/`pacman -Syu`/NetworkManager for Arch -->
   - **Hardware parity & examples:** <!-- `hw-status` summary, key CLI checks / unavailable-hardware evidence, live-deployed `examples/` -->
-  - **OTA & bootctrl:** <!-- checksummed same-slot `os-upgrade apply` → cold boot → `rollback` → cold boot; plus active-slot `mark-boot-ok` / cross-slot OTA if enabled -->
+  - **OTA & bootctrl:** <!-- same-slot `boot-ctl flash` / kernel package install → cold boot → `boot-ctl rollback` → cold boot; plus active-slot `mark-boot-ok` / cross-slot OTA if enabled -->
   - **WebUSB install (A/B devices):** <!-- live Chromium WebUSB install over HTTPS Cloudflare Pages preview + cold boot -->
 - **Bring-up fixes & workarounds needed:**
   <!-- Summarize kernel patches, DTS/DTBO edits, stock firmware ABI requirements, module ordering, udev/service workarounds, or shared code fixes required during bring-up -->

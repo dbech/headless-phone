@@ -27,12 +27,10 @@ from __future__ import annotations
 import argparse
 import ctypes
 import errno
-import importlib.util
 import json
 import mmap
 import os
 import pathlib
-import re
 import select
 import shutil
 import struct
@@ -42,6 +40,19 @@ import tempfile
 import time
 from typing import Any, BinaryIO
 
+for _lib_dir in (
+    pathlib.Path(__file__).resolve().parent.parent / "lib" / "headless-phone",
+    pathlib.Path(__file__).resolve().parent.parent / "lib",
+    pathlib.Path("/usr/lib/headless-phone"),
+    pathlib.Path("/usr/local/lib"),
+):
+    if (_lib_dir / "headless_sysfs.py").is_file():
+        if str(_lib_dir) not in sys.path:
+            sys.path.insert(0, str(_lib_dir))
+        break
+
+import headless_sysfs as _hsys  # noqa: E402
+import headless_v4l2 as _hv4l2  # noqa: E402
 
 try:
     import fcntl
@@ -50,58 +61,31 @@ except ImportError:  # Non-POSIX hosts (e.g. Windows running unit tests)
 
 
 def _default_vpu_lib_dir() -> pathlib.Path:
-    fhs = pathlib.Path("/usr/lib/headless-phone/vpu")
-    legacy = pathlib.Path("/usr/local/lib/headless-vpu")
-    return fhs if fhs.is_dir() or not legacy.is_dir() else legacy
+    return _hsys.resolve_lib_dir("vpu")
 
 
 DEFAULT_DEVICE = "/dev/video6"
-DEFAULT_DMA_HEAP = "/dev/dma_heap/system"
+DEFAULT_DMA_HEAP = _hv4l2.DEFAULT_DMA_HEAP
 DEFAULT_VPU_LIB_DIR = _default_vpu_lib_dir()
-DEFAULT_BIONIC_RUNTIME_DIR = pathlib.Path("/run/headless-bionic")
-WAVE6_ENCODERS: tuple[str, ...] = ("h264", "hevc", "av1")
-WAVE6_DECODERS: tuple[str, ...] = ("h264", "hevc", "vp9", "av1")
+DEFAULT_BIONIC_RUNTIME_DIR = _hv4l2.DEFAULT_BIONIC_RUNTIME_DIR
+WAVE6_ENCODERS: tuple[str, ...] = _hv4l2.WAVE6_ENCODERS
+WAVE6_DECODERS: tuple[str, ...] = _hv4l2.WAVE6_DECODERS
 DEFAULT_OUT_BUFFERS = 4
 DEFAULT_SRC_BUF_BYTES = 4 * 1024 * 1024
-PAGE_SIZE = 4096
-VIDEO_MAX_PLANES = 8
+PAGE_SIZE = _hv4l2.PAGE_SIZE
+VIDEO_MAX_PLANES = _hv4l2.VIDEO_MAX_PLANES
 
-_VIDEO_NUM_RE = re.compile(r"^video(\d+)$")
+fourcc = _hv4l2.fourcc
+fourcc_to_str = _hv4l2.fourcc_to_str
+align_up = _hv4l2.align_up
+is_exynos_mfc_driver = _hv4l2.is_exynos_mfc_driver
+is_wave6_device = _hv4l2.is_wave6_device
 
-
-def fourcc(code: str) -> int:
-    if len(code) != 4 or not code.isascii():
-        raise ValueError(f"fourcc must be 4 ASCII characters, got {code!r}")
-    raw = code.encode("ascii")
-    return raw[0] | (raw[1] << 8) | (raw[2] << 16) | (raw[3] << 24)
-
-
-def fourcc_to_str(value: int) -> str:
-    return bytes(
-        (
-            value & 0xFF,
-            (value >> 8) & 0xFF,
-            (value >> 16) & 0xFF,
-            (value >> 24) & 0xFF,
-        )
-    ).decode("ascii", errors="replace")
-
-
-PIX_FMT_NV12_SINGLE = fourcc("NN12")  # Exynos MFC single-plane contiguous NV12
-PIX_FMT_NV12 = fourcc("NV12")         # Standard V4L2 single-plane contiguous NV12
-PIX_FMT_NV12M = fourcc("NM12")        # Standard V4L2 2-plane non-contiguous NV12M
-PIX_FMT_JPEG = fourcc("JPEG")
-
-CODEC_FOURCC: dict[str, int] = {
-    "h264": fourcc("H264"),
-    "hevc": fourcc("HEVC"),
-    "vp8": fourcc("VP80"),
-    "vp9": fourcc("VP90"),
-    "av1": fourcc("AV01"),
-}
-
-_COMPRESSED_VIDEO_FOURCCS = frozenset(CODEC_FOURCC.values())
-_RAW_YUV_FOURCCS = frozenset({PIX_FMT_NV12_SINGLE, PIX_FMT_NV12, PIX_FMT_NV12M, fourcc("YU12")})
+PIX_FMT_NV12_SINGLE = _hv4l2.PIX_FMT_NV12_SINGLE
+PIX_FMT_NV12 = _hv4l2.PIX_FMT_NV12
+PIX_FMT_NV12M = _hv4l2.PIX_FMT_NV12M
+PIX_FMT_JPEG = _hv4l2.PIX_FMT_JPEG
+CODEC_FOURCC = _hv4l2.CODEC_FOURCC
 
 EXT_TO_CODEC: dict[str, str] = {
     ".h264": "h264",
@@ -122,38 +106,37 @@ IVF_FOURCC_TO_CODEC: dict[bytes, str] = {
 
 CONTAINER_EXTENSIONS = frozenset({".mp4", ".mkv", ".ts", ".m2ts", ".mov", ".webm", ".avi"})
 
-# Linux DMA-BUF heap & sync ioctls
-DMA_HEAP_IOCTL_ALLOC = 0xC0184800
-DMA_BUF_IOCTL_SYNC = 0x40086200
-DMA_BUF_SYNC_READ = 1 << 0
-DMA_BUF_SYNC_WRITE = 2 << 0
-DMA_BUF_SYNC_START = 0 << 2
-DMA_BUF_SYNC_END = 1 << 2
+# Shared Linux DMA-BUF & 64-bit V4L2 ioctls / constants (from headless_v4l2)
+DMA_HEAP_IOCTL_ALLOC = _hv4l2.DMA_HEAP_IOCTL_ALLOC
+DMA_BUF_IOCTL_SYNC = _hv4l2.DMA_BUF_IOCTL_SYNC
+DMA_BUF_SYNC_READ = _hv4l2.DMA_BUF_SYNC_READ
+DMA_BUF_SYNC_WRITE = _hv4l2.DMA_BUF_SYNC_WRITE
+DMA_BUF_SYNC_START = _hv4l2.DMA_BUF_SYNC_START
+DMA_BUF_SYNC_END = _hv4l2.DMA_BUF_SYNC_END
 
-# Linux 64-bit V4L2 ioctl numbers
-VIDIOC_QUERYCAP = 0x80685600
-VIDIOC_ENUM_FMT = 0xC0405602
-VIDIOC_G_FMT = 0xC0D05604
-VIDIOC_S_FMT = 0xC0D05605
-VIDIOC_REQBUFS = 0xC0145608
-VIDIOC_QBUF = 0xC058560F
-VIDIOC_DQBUF = 0xC0585611
-VIDIOC_STREAMON = 0x40045612
-VIDIOC_STREAMOFF = 0x40045613
-VIDIOC_G_CTRL = 0xC008561B
-VIDIOC_S_CTRL = 0xC008561C
-VIDIOC_G_SELECTION = 0xC040565E
-VIDIOC_DECODER_CMD = 0xC0485660
+VIDIOC_QUERYCAP = _hv4l2.VIDIOC_QUERYCAP
+VIDIOC_ENUM_FMT = _hv4l2.VIDIOC_ENUM_FMT
+VIDIOC_G_FMT = _hv4l2.VIDIOC_G_FMT
+VIDIOC_S_FMT = _hv4l2.VIDIOC_S_FMT
+VIDIOC_REQBUFS = _hv4l2.VIDIOC_REQBUFS
+VIDIOC_QBUF = _hv4l2.VIDIOC_QBUF
+VIDIOC_DQBUF = _hv4l2.VIDIOC_DQBUF
+VIDIOC_STREAMON = _hv4l2.VIDIOC_STREAMON
+VIDIOC_STREAMOFF = _hv4l2.VIDIOC_STREAMOFF
+VIDIOC_G_CTRL = _hv4l2.VIDIOC_G_CTRL
+VIDIOC_S_CTRL = _hv4l2.VIDIOC_S_CTRL
+VIDIOC_G_SELECTION = _hv4l2.VIDIOC_G_SELECTION
+VIDIOC_DECODER_CMD = _hv4l2.VIDIOC_DECODER_CMD
 
-V4L2_CAP_VIDEO_M2M_MPLANE = 0x00004000
-V4L2_CAP_VIDEO_M2M = 0x00008000
-V4L2_CAP_DEVICE_CAPS = 0x80000000
+V4L2_CAP_VIDEO_M2M_MPLANE = _hv4l2.V4L2_CAP_VIDEO_M2M_MPLANE
+V4L2_CAP_VIDEO_M2M = _hv4l2.V4L2_CAP_VIDEO_M2M
+V4L2_CAP_DEVICE_CAPS = _hv4l2.V4L2_CAP_DEVICE_CAPS
 
-V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE = 9
-V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE = 10
-V4L2_MEMORY_DMABUF = 4
+V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE = _hv4l2.V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE
+V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE = _hv4l2.V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE
+V4L2_MEMORY_DMABUF = _hv4l2.V4L2_MEMORY_DMABUF
 V4L2_SEL_TGT_COMPOSE = 0x0100
-V4L2_BUF_FLAG_LAST = 0x00100000
+V4L2_BUF_FLAG_LAST = _hv4l2.V4L2_BUF_FLAG_LAST
 
 V4L2_DEC_CMD_START = 0
 V4L2_DEC_CMD_STOP = 1
@@ -164,163 +147,26 @@ V4L2_CID_MPEG_VIDEO_SRC_BUF_FLAG = 0x0099201E
 MFC_FLAG_EMPTY_DATA = 1 << 30
 MFC_FLAG_LAST_FRAME = 1 << 31
 
-O_CLOEXEC = getattr(os, "O_CLOEXEC", 0x80000)
-O_NONBLOCK = getattr(os, "O_NONBLOCK", 0x800)
+O_CLOEXEC = _hv4l2.O_CLOEXEC
+O_NONBLOCK = _hv4l2.O_NONBLOCK
 
-
-class DmaHeapAllocationData(ctypes.Structure):
-    _fields_ = [
-        ("len", ctypes.c_uint64),
-        ("fd", ctypes.c_uint32),
-        ("fd_flags", ctypes.c_uint32),
-        ("heap_flags", ctypes.c_uint64),
-    ]
-
-
-class DmaBufSync(ctypes.Structure):
-    _fields_ = [("flags", ctypes.c_uint64)]
-
-
-class V4L2Capability(ctypes.Structure):
-    _fields_ = [
-        ("driver", ctypes.c_char * 16),
-        ("card", ctypes.c_char * 32),
-        ("bus_info", ctypes.c_char * 32),
-        ("version", ctypes.c_uint32),
-        ("capabilities", ctypes.c_uint32),
-        ("device_caps", ctypes.c_uint32),
-        ("reserved", ctypes.c_uint32 * 3),
-    ]
-
-
-class V4L2FmtDesc(ctypes.Structure):
-    _fields_ = [
-        ("index", ctypes.c_uint32),
-        ("type", ctypes.c_uint32),
-        ("flags", ctypes.c_uint32),
-        ("description", ctypes.c_uint8 * 32),
-        ("pixelformat", ctypes.c_uint32),
-        ("mbus_code", ctypes.c_uint32),
-        ("reserved", ctypes.c_uint32 * 3),
-    ]
-
-
-class V4L2PlanePixFormat(ctypes.Structure):
-    _pack_ = 1
-    _fields_ = [
-        ("sizeimage", ctypes.c_uint32),
-        ("bytesperline", ctypes.c_uint32),
-        ("reserved", ctypes.c_uint16 * 6),
-    ]
-
-
-class V4L2PixFormatMplane(ctypes.Structure):
-    _pack_ = 1
-    _fields_ = [
-        ("width", ctypes.c_uint32),
-        ("height", ctypes.c_uint32),
-        ("pixelformat", ctypes.c_uint32),
-        ("field", ctypes.c_uint32),
-        ("colorspace", ctypes.c_uint32),
-        ("plane_fmt", V4L2PlanePixFormat * VIDEO_MAX_PLANES),
-        ("num_planes", ctypes.c_uint8),
-        ("flags", ctypes.c_uint8),
-        ("ycbcr_enc", ctypes.c_uint8),
-        ("quantization", ctypes.c_uint8),
-        ("xfer_func", ctypes.c_uint8),
-        ("reserved", ctypes.c_uint8 * 7),
-    ]
-
-
-class V4L2FormatUnion(ctypes.Union):
-    _fields_ = [
-        ("pix_mp", V4L2PixFormatMplane),
-        ("raw_data", ctypes.c_uint8 * 200),
-    ]
-
-
-class V4L2Format(ctypes.Structure):
-    _fields_ = [
-        ("type", ctypes.c_uint32),
-        ("_pad", ctypes.c_uint32),
-        ("fmt", V4L2FormatUnion),
-    ]
-
-
-class V4L2RequestBuffers(ctypes.Structure):
-    _fields_ = [
-        ("count", ctypes.c_uint32),
-        ("type", ctypes.c_uint32),
-        ("memory", ctypes.c_uint32),
-        ("capabilities", ctypes.c_uint32),
-        ("flags", ctypes.c_uint8),
-        ("reserved", ctypes.c_uint8 * 3),
-    ]
-
-
-class V4L2PlaneM(ctypes.Union):
-    _fields_ = [
-        ("mem_offset", ctypes.c_uint32),
-        ("userptr", ctypes.c_uint64),
-        ("fd", ctypes.c_int32),
-    ]
-
-
-class V4L2Plane(ctypes.Structure):
-    _fields_ = [
-        ("bytesused", ctypes.c_uint32),
-        ("length", ctypes.c_uint32),
-        ("m", V4L2PlaneM),
-        ("data_offset", ctypes.c_uint32),
-        ("reserved", ctypes.c_uint32 * 11),
-    ]
-
-
-class V4L2Timeval(ctypes.Structure):
-    _fields_ = [("tv_sec", ctypes.c_int64), ("tv_usec", ctypes.c_int64)]
-
-
-class V4L2Timecode(ctypes.Structure):
-    _fields_ = [
-        ("type", ctypes.c_uint32),
-        ("flags", ctypes.c_uint32),
-        ("frames", ctypes.c_uint8),
-        ("seconds", ctypes.c_uint8),
-        ("minutes", ctypes.c_uint8),
-        ("hours", ctypes.c_uint8),
-        ("userbits", ctypes.c_uint8 * 4),
-    ]
-
-
-class V4L2BufferM(ctypes.Union):
-    _fields_ = [
-        ("offset", ctypes.c_uint32),
-        ("userptr", ctypes.c_uint64),
-        ("planes", ctypes.POINTER(V4L2Plane)),
-        ("fd", ctypes.c_int32),
-    ]
-
-
-class V4L2Buffer(ctypes.Structure):
-    _fields_ = [
-        ("index", ctypes.c_uint32),
-        ("type", ctypes.c_uint32),
-        ("bytesused", ctypes.c_uint32),
-        ("flags", ctypes.c_uint32),
-        ("field", ctypes.c_uint32),
-        ("timestamp", V4L2Timeval),
-        ("timecode", V4L2Timecode),
-        ("sequence", ctypes.c_uint32),
-        ("memory", ctypes.c_uint32),
-        ("m", V4L2BufferM),
-        ("length", ctypes.c_uint32),
-        ("reserved2", ctypes.c_uint32),
-        ("request_fd", ctypes.c_int32),
-    ]
-
-
-class V4L2Control(ctypes.Structure):
-    _fields_ = [("id", ctypes.c_uint32), ("value", ctypes.c_int32)]
+# Shared 64-bit Linux UAPI ctypes definitions (from headless_v4l2)
+DmaHeapAllocationData = _hv4l2.DmaHeapAllocationData
+DmaBufSync = _hv4l2.DmaBufSync
+V4L2Capability = _hv4l2.V4L2Capability
+V4L2FmtDesc = _hv4l2.V4L2FmtDesc
+V4L2PlanePixFormat = _hv4l2.V4L2PlanePixFormat
+V4L2PixFormatMplane = _hv4l2.V4L2PixFormatMplane
+V4L2FormatUnion = _hv4l2.V4L2FormatUnion
+V4L2Format = _hv4l2.V4L2Format
+V4L2RequestBuffers = _hv4l2.V4L2RequestBuffers
+V4L2PlaneM = _hv4l2.V4L2PlaneM
+V4L2Plane = _hv4l2.V4L2Plane
+V4L2Timeval = _hv4l2.V4L2Timeval
+V4L2Timecode = _hv4l2.V4L2Timecode
+V4L2BufferM = _hv4l2.V4L2BufferM
+V4L2Buffer = _hv4l2.V4L2Buffer
+V4L2Control = _hv4l2.V4L2Control
 
 
 class V4L2Rect(ctypes.Structure):
@@ -350,63 +196,27 @@ class V4L2DecoderCmd(ctypes.Structure):
     ]
 
 
-EXPECTED_ABI_SIZES: dict[type[ctypes.Structure], int] = {
-    DmaHeapAllocationData: 24,
-    DmaBufSync: 8,
-    V4L2Capability: 104,
-    V4L2FmtDesc: 64,
-    V4L2PlanePixFormat: 20,
-    V4L2PixFormatMplane: 192,
-    V4L2Format: 208,
-    V4L2RequestBuffers: 20,
-    V4L2Plane: 64,
-    V4L2Buffer: 88,
-    V4L2Control: 8,
+_DECODER_ABI_SIZES: dict[type[ctypes.Structure], int] = {
     V4L2Selection: 64,
     V4L2DecoderCmd: 72,
 }
 
+EXPECTED_ABI_SIZES: dict[type[ctypes.Structure], int] = {
+    **_hv4l2.CORE_ABI_SIZES,
+    **_DECODER_ABI_SIZES,
+}
+
 
 def verify_v4l2_abi_sizes() -> None:
-    for cls, expected in EXPECTED_ABI_SIZES.items():
-        actual = ctypes.sizeof(cls)
-        if actual != expected:
-            raise AssertionError(
-                f"ABI size mismatch for {cls.__name__}: expected {expected} bytes, got {actual}"
-            )
-    if V4L2Format.fmt.offset != 8 or V4L2Buffer.m.offset != 64:
-        raise AssertionError("ABI field offset mismatch in V4L2Format/V4L2Buffer")
+    _hv4l2.verify_v4l2_abi_sizes(extra_sizes=_DECODER_ABI_SIZES)
 
 
 if sys.platform.startswith("linux") and ctypes.sizeof(ctypes.c_void_p) == 8:
     verify_v4l2_abi_sizes()
 
 
-def align_up(value: int, alignment: int) -> int:
-    if value < 0 or alignment <= 0:
-        raise ValueError(f"invalid align_up({value}, {alignment})")
-    return ((value + alignment - 1) // alignment) * alignment
-
-
-def is_exynos_mfc_driver(driver_name: str, card_name: str = "") -> bool:
-    """Return True when V4L2 QUERYCAP identifies a Samsung Exynos MFC driver."""
-    d = driver_name.strip().lower()
-    c = card_name.strip().lower()
-    if d == "mfc" or c in ("s5p-mfc-dec", "s5p-mfc-enc"):
-        return True
-    return any(tok in d or tok in c for tok in ("exynos-mfc", "exynos_mfc", "s5p-mfc"))
-
-
-def _ioctl(fd: int, req: int, arg: object) -> int:
-    if fcntl is None:
-        raise OSError(errno.ENOSYS, "fcntl.ioctl is only supported on Linux/POSIX")
-    return fcntl.ioctl(fd, req, arg, True)
-
-
-def _mmap_dmabuf(fd: int, size: int) -> mmap.mmap:
-    prot = getattr(mmap, "PROT_READ", 1) | getattr(mmap, "PROT_WRITE", 2)
-    flags = getattr(mmap, "MAP_SHARED", 1)
-    return mmap.mmap(fd, size, flags=flags, prot=prot)
+_ioctl = _hv4l2.ioctl
+_mmap_dmabuf = _hv4l2.mmap_dmabuf
 
 
 def _select_readable(fd: int, timeout_s: float) -> bool:
@@ -414,136 +224,10 @@ def _select_readable(fd: int, timeout_s: float) -> bool:
     return bool(rlist)
 
 
-def _read_loaded_modules(proc_modules: pathlib.Path) -> set[str]:
-    mods: set[str] = set()
-    if proc_modules.is_file():
-        for ln in proc_modules.read_text(encoding="utf-8", errors="replace").splitlines():
-            m = ln.split(" ", 1)[0].strip()
-            if m:
-                mods.add(m)
-    return mods
-
-
-def _discover_class_devices(
-    class_dir: pathlib.Path,
-    dev_dir: pathlib.Path,
-    dev_globs: tuple[str, ...],
-) -> tuple[list[str], list[str]]:
-    entries: list[str] = []
-    devs: set[str] = set()
-    if class_dir.is_dir():
-        for entry in sorted(class_dir.iterdir(), key=lambda p: p.name):
-            entries.append(entry.name)
-            uevent = entry / "uevent"
-            devname: str | None = None
-            if uevent.is_file():
-                for ln in uevent.read_text(encoding="utf-8", errors="replace").splitlines():
-                    if ln.startswith("DEVNAME="):
-                        devname = ln.split("=", 1)[1].strip()
-                        break
-            if devname:
-                cand = dev_dir / devname
-                if cand.exists():
-                    devs.add(str(cand))
-            direct = dev_dir / entry.name
-            if direct.exists():
-                devs.add(str(direct))
-    if dev_dir.is_dir():
-        for pat in dev_globs:
-            for match in dev_dir.glob(pat):
-                devs.add(str(match))
-    return entries, sorted(devs)
-
-
-def _probe_v4l2_m2m_role(dev_path: str) -> str | None:
-    """Inspect a live V4L2 device via QUERYCAP + ENUM_FMT to classify M2M role."""
-    if fcntl is None:
-        return None
-    fd = -1
-    try:
-        fd = os.open(dev_path, os.O_RDWR | O_NONBLOCK | O_CLOEXEC)
-        cap = V4L2Capability()
-        _ioctl(fd, VIDIOC_QUERYCAP, cap)
-        caps = cap.device_caps if (cap.capabilities & V4L2_CAP_DEVICE_CAPS) else cap.capabilities
-        if not (caps & (V4L2_CAP_VIDEO_M2M_MPLANE | V4L2_CAP_VIDEO_M2M)):
-            return None
-
-        def _enum_fmts(buf_type: int) -> set[int]:
-            fmts: set[int] = set()
-            for idx in range(64):
-                fdsc = V4L2FmtDesc(index=idx, type=buf_type)
-                try:
-                    _ioctl(fd, VIDIOC_ENUM_FMT, fdsc)
-                except OSError:
-                    break
-                fmts.add(int(fdsc.pixelformat))
-            return fmts
-
-        out_fmts = _enum_fmts(V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE)
-        cap_fmts = _enum_fmts(V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE)
-        if (PIX_FMT_JPEG in out_fmts or PIX_FMT_JPEG in cap_fmts) and not (
-            (out_fmts | cap_fmts) & _COMPRESSED_VIDEO_FOURCCS
-        ):
-            return "jpeg"
-        if (out_fmts & _COMPRESSED_VIDEO_FOURCCS) and (cap_fmts & _RAW_YUV_FOURCCS):
-            return "decoder"
-        if (cap_fmts & _COMPRESSED_VIDEO_FOURCCS) and (out_fmts & _RAW_YUV_FOURCCS):
-            return "encoder"
-        return None
-    except OSError:
-        return None
-    finally:
-        if fd >= 0:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
-
-
-def _classify_v4l2_sysfs_node(name: str, driver: str, dev_path: str, *, probe_ioctl: bool) -> str | None:
-    nl = name.lower()
-    dl = driver.lower()
-    if "secure" in nl:
-        return None
-    if any(tok in nl or tok in dl for tok in ("smfc", "jpeg", "mjpeg", "jpu")):
-        return "jpeg"
-    has_dec = any(tok in nl for tok in ("-dec", "_dec", "decode", "decoder"))
-    has_enc = any(tok in nl for tok in ("-enc", "_enc", "encode", "encoder"))
-    if has_dec and not has_enc:
-        return "decoder"
-    if has_enc and not has_dec:
-        return "encoder"
-    if probe_ioctl and any(tok in dl or tok in nl for tok in ("mfc", "venus", "codec", "vpu", "vicodec", "wave")):
-        return _probe_v4l2_m2m_role(dev_path)
-    return None
-
-
 def _load_bionic_helper() -> Any:
-    candidates = [
-        pathlib.Path(__file__).resolve().parent.parent / "lib" / "headless-phone" / "headless_bionic.py",
-        pathlib.Path(__file__).resolve().parent.parent / "lib" / "headless_bionic.py",
-        pathlib.Path("/usr/lib/headless-phone/headless_bionic.py"),
-        pathlib.Path("/usr/local/lib/headless_bionic.py"),
-    ]
-    for path in candidates:
-        if path.is_file():
-            spec = importlib.util.spec_from_file_location("headless_bionic", path)
-            if spec and spec.loader:
-                mod = importlib.util.module_from_spec(spec)
-                spec.loader.exec_module(mod)
-                return mod
-    raise RuntimeError("unable to locate headless_bionic.py")
+    import headless_bionic
 
-
-def is_wave6_device(device: str | None) -> bool:
-    """Return True if an explicit `--device` selects the Chips&Media WAVE6 VPU backend."""
-    if not device:
-        return False
-    low = device.strip().lower()
-    if low in ("wave6", "wave6-vpu"):
-        return True
-    base = pathlib.Path(device).name.lower()
-    return base == "vpu" or base.startswith("vpu")
+    return headless_bionic
 
 
 def discover_video_backends(
@@ -556,150 +240,26 @@ def discover_video_backends(
     probe_ioctl: bool = False,
 ) -> dict[str, Any]:
     """Discover Linux V4L2 M2M codec nodes and Tensor G5 Chips&Media WAVE6 VPU backends."""
-    v4l2_dec: list[dict[str, str]] = []
-    v4l2_enc: list[dict[str, str]] = []
-    v4l2_jpeg: list[dict[str, str]] = []
-
-    v4l2_sysfs = sysfs_root / "class" / "video4linux"
-    if v4l2_sysfs.is_dir():
-        video_entries: list[tuple[int, pathlib.Path]] = []
-        for entry in v4l2_sysfs.iterdir():
-            m = _VIDEO_NUM_RE.match(entry.name)
-            if m:
-                video_entries.append((int(m.group(1)), entry))
-        video_entries.sort(key=lambda item: item[0])
-        for _num, entry in video_entries:
-            dev_node = dev_dir / entry.name
-            if not dev_node.exists():
-                continue
-            name_file = entry / "name"
-            vname = name_file.read_text(encoding="utf-8", errors="replace").strip() if name_file.is_file() else ""
-            drv_link = entry / "device" / "driver"
-            driver = ""
-            if drv_link.exists():
-                try:
-                    driver = drv_link.resolve().name
-                except OSError:
-                    pass
-            role = _classify_v4l2_sysfs_node(vname, driver, str(dev_node), probe_ioctl=probe_ioctl)
-            rec = {"device": str(dev_node), "name": vname, "driver": driver}
-            if role == "decoder":
-                v4l2_dec.append(rec)
-            elif role == "encoder":
-                v4l2_enc.append(rec)
-            elif role == "jpeg":
-                v4l2_jpeg.append(rec)
-
-    mods = _read_loaded_modules(proc_modules)
-    vpu_entries, vpu_devs = _discover_class_devices(sysfs_root / "class" / "vpu_codec", dev_dir, ("vpu*",))
-    bigo_entries, bigo_devs = _discover_class_devices(sysfs_root / "class" / "video_codec", dev_dir, ("bigo*",))
-    jpu_entries, jpu_devs = _discover_class_devices(sysfs_root / "class" / "jpu_codec", dev_dir, ("jpu*",))
-
-    c2_lib = vendor_root / "lib64" / "libgc2_vdi_vpu.so"
-    c2_svc = vendor_root / "bin" / "hw" / "google.hardware.media.c2@3.0-service"
-    hwjpeg_lib = vendor_root / "lib64" / "libhwjpeg.so"
-    worker_path = vpu_lib_dir / "headless-vpu-worker"
-    worker_present = worker_path.is_file()
-
-    vpu_present = bool(vpu_entries or vpu_devs or "vpu" in mods)
-    bigo_present = bool(bigo_entries or bigo_devs or "bigo" in mods)
-    jpu_present = bool(jpu_entries or jpu_devs or "jpu" in mods)
-    tg5_present = vpu_present or bigo_present or jpu_present
-    wave6_ready = bool(vpu_present and vpu_devs and c2_lib.is_file() and worker_present)
-
-    has_v4l2 = bool(v4l2_dec or v4l2_enc or v4l2_jpeg)
-    if has_v4l2:
-        backend = "v4l2-m2m"
-    elif wave6_ready:
-        backend = "wave6-vpu"
-    elif tg5_present:
-        backend = "tensor-g5-custom"
-    else:
-        backend = "none"
-
-    return {
-        "backend": backend,
-        "v4l2_m2m": {
-            "decoders": v4l2_dec,
-            "encoders": v4l2_enc,
-            "jpeg": v4l2_jpeg,
-        },
-        "wave6_vpu": {
-            "ready": wave6_ready,
-            "device": vpu_devs[0] if vpu_devs else None,
-            "devices": vpu_devs,
-            "vdi_lib": str(c2_lib),
-            "vdi_lib_present": c2_lib.is_file(),
-            "worker": str(worker_path),
-            "worker_present": worker_present,
-            "encoders": list(WAVE6_ENCODERS),
-            "decoders": list(WAVE6_DECODERS),
-        },
-        "tensor_g5": {
-            "present": tg5_present,
-            "vpu": {
-                "present": vpu_present,
-                "ready": wave6_ready,
-                "sysfs_class": str(sysfs_root / "class" / "vpu_codec"),
-                "sysfs_entries": vpu_entries,
-                "devices": vpu_devs,
-                "module_loaded": "vpu" in mods,
-                "codec2_lib": str(c2_lib),
-                "codec2_lib_present": c2_lib.is_file(),
-                "codec2_service": str(c2_svc),
-                "codec2_service_present": c2_svc.is_file(),
-                "worker": str(worker_path),
-                "worker_present": worker_present,
-                "encoders": list(WAVE6_ENCODERS),
-                "decoders": list(WAVE6_DECODERS),
-            },
-            "bigocean": {
-                "present": bigo_present,
-                "sysfs_class": str(sysfs_root / "class" / "video_codec"),
-                "sysfs_entries": bigo_entries,
-                "devices": bigo_devs,
-                "module_loaded": "bigo" in mods,
-            },
-            "jpu": {
-                "present": jpu_present,
-                "sysfs_class": str(sysfs_root / "class" / "jpu_codec"),
-                "sysfs_entries": jpu_entries,
-                "devices": jpu_devs,
-                "module_loaded": "jpu" in mods,
-                "libhwjpeg": str(hwjpeg_lib),
-                "libhwjpeg_present": hwjpeg_lib.is_file(),
-            },
-        },
-    }
+    return _hv4l2.discover_video_backends(
+        sysfs_root=sysfs_root,
+        dev_dir=dev_dir,
+        proc_modules=proc_modules,
+        vendor_root=vendor_root,
+        vpu_lib_dir=vpu_lib_dir,
+        probe_ioctl=probe_ioctl,
+        ioctl_fn=_ioctl,
+    )
 
 
 def format_tensor_g5_diagnostic(info: dict[str, Any], *, role: str = "decoder") -> str:
     """Format an actionable error message when Tensor G5 non-V4L2 codecs are present without WAVE6 worker."""
-    tg5 = info["tensor_g5"]
-    parts: list[str] = []
-    if tg5["vpu"]["present"]:
-        devs = ", ".join(tg5["vpu"]["devices"]) or "/dev/vpu*"
-        parts.append(f"Chips&Media WAVE VPU (vpu.ko, {tg5['vpu']['sysfs_class']}, {devs})")
-    if tg5["bigocean"]["present"]:
-        devs = ", ".join(tg5["bigocean"]["devices"]) or "/dev/bigo*"
-        parts.append(f"Google BigOcean AV1 (bigo.ko, {tg5['bigocean']['sysfs_class']}, {devs})")
-    if tg5["jpu"]["present"]:
-        devs = ", ".join(tg5["jpu"]["devices"]) or "/dev/jpu*"
-        parts.append(f"Chips&Media JPU (jpu.ko, {tg5['jpu']['sysfs_class']}, {devs})")
-    detected = "; ".join(parts) if parts else "Tensor G5 custom ioctl codecs"
-    worker_hint = ""
-    if tg5["vpu"]["present"] and not tg5["vpu"].get("worker_present"):
-        worker_hint = f" Missing WAVE6 worker binary: {tg5['vpu'].get('worker', DEFAULT_VPU_LIB_DIR / 'headless-vpu-worker')}."
-    return (
-        f"no Linux V4L2 M2M video {role} found. Detected Tensor G5 custom ioctl codec hardware: "
-        f"{detected}.{worker_hint} Tensor G5 (Pixel 10 Pro Fold) does not expose a V4L2 M2M interface "
-        f"(such as Exynos MFC {DEFAULT_DEVICE}); hardware video decode/encode uses the vendor "
-        f"Codec2 HAL ({tg5['vpu']['codec2_lib']} / {tg5['vpu']['codec2_service']}). "
-        f"Run `mfc-decode --info --json` to inspect discovered codec devices."
+    return _hv4l2.format_tensor_g5_diagnostic(
+        info, role=role, default_device=DEFAULT_DEVICE, cli_name="mfc-decode"
     )
 
 
-def discover_v4l2_decoder(
+def select_decoder_backend(
+    explicit_device: str | None = None,
     *,
     sysfs_root: pathlib.Path = pathlib.Path("/sys"),
     dev_dir: pathlib.Path = pathlib.Path("/dev"),
@@ -707,20 +267,21 @@ def discover_v4l2_decoder(
     vendor_root: pathlib.Path = pathlib.Path("/vendor"),
     vpu_lib_dir: pathlib.Path = DEFAULT_VPU_LIB_DIR,
     probe_ioctl: bool = True,
-) -> str | None:
-    """Return the first discovered non-secure V4L2 M2M video decoder device path, or None."""
-    info = discover_video_backends(
+) -> tuple[str, str]:
+    """Return `(backend, device_path)` with priority: V4L2 M2M > WAVE6 VPU > GS101 fallback."""
+    return _hv4l2.select_video_backend(
+        "decoder",
+        explicit_device,
+        default_device=DEFAULT_DEVICE,
+        cli_name="mfc-decode",
         sysfs_root=sysfs_root,
         dev_dir=dev_dir,
         proc_modules=proc_modules,
         vendor_root=vendor_root,
         vpu_lib_dir=vpu_lib_dir,
         probe_ioctl=probe_ioctl,
+        ioctl_fn=_ioctl,
     )
-    decs = info["v4l2_m2m"]["decoders"]
-    if decs:
-        return str(decs[0]["device"])
-    return None
 
 
 def resolve_decoder_device(
@@ -736,7 +297,8 @@ def resolve_decoder_device(
     """Resolve decoder device: explicit `--device` > V4L2 M2M > WAVE6 VPU > GS101 fallback."""
     if explicit_device:
         return explicit_device
-    info = discover_video_backends(
+    _backend, dev = select_decoder_backend(
+        None,
         sysfs_root=sysfs_root,
         dev_dir=dev_dir,
         proc_modules=proc_modules,
@@ -744,48 +306,7 @@ def resolve_decoder_device(
         vpu_lib_dir=vpu_lib_dir,
         probe_ioctl=probe_ioctl,
     )
-    decs = info["v4l2_m2m"]["decoders"]
-    if decs:
-        return str(decs[0]["device"])
-    if info["backend"] == "wave6-vpu" and info["wave6_vpu"]["device"]:
-        return str(info["wave6_vpu"]["device"])
-    if info["tensor_g5"]["vpu"]["present"] or info["tensor_g5"]["bigocean"]["present"]:
-        raise RuntimeError(format_tensor_g5_diagnostic(info, role="decoder"))
-    return DEFAULT_DEVICE
-
-
-def select_decoder_backend(
-    explicit_device: str | None = None,
-    *,
-    sysfs_root: pathlib.Path = pathlib.Path("/sys"),
-    dev_dir: pathlib.Path = pathlib.Path("/dev"),
-    proc_modules: pathlib.Path = pathlib.Path("/proc/modules"),
-    vendor_root: pathlib.Path = pathlib.Path("/vendor"),
-    vpu_lib_dir: pathlib.Path = DEFAULT_VPU_LIB_DIR,
-    probe_ioctl: bool = True,
-) -> tuple[str, str]:
-    """Return `(backend, device_path)` with priority: V4L2 M2M > WAVE6 VPU > GS101 fallback."""
-    if explicit_device:
-        if is_wave6_device(explicit_device):
-            dev = "/dev/vpu" if explicit_device.strip().lower() in ("wave6", "wave6-vpu") else explicit_device
-            return "wave6-vpu", dev
-        return "v4l2-m2m", explicit_device
-    info = discover_video_backends(
-        sysfs_root=sysfs_root,
-        dev_dir=dev_dir,
-        proc_modules=proc_modules,
-        vendor_root=vendor_root,
-        vpu_lib_dir=vpu_lib_dir,
-        probe_ioctl=probe_ioctl,
-    )
-    decs = info["v4l2_m2m"]["decoders"]
-    if decs:
-        return "v4l2-m2m", str(decs[0]["device"])
-    if info["backend"] == "wave6-vpu" and info["wave6_vpu"]["device"]:
-        return "wave6-vpu", str(info["wave6_vpu"]["device"])
-    if info["tensor_g5"]["vpu"]["present"] or info["tensor_g5"]["bigocean"]["present"]:
-        raise RuntimeError(format_tensor_g5_diagnostic(info, role="decoder"))
-    return "v4l2-m2m", DEFAULT_DEVICE
+    return dev
 
 
 def _find_annexb_start_codes(data: bytes) -> list[tuple[int, int]]:
@@ -898,9 +419,53 @@ def parse_ivf_stream(data: bytes) -> tuple[str, int, int, list[bytes]]:
     return codec, width, height, frames
 
 
+def _validate_nv12_crop(
+    coded_h: int,
+    y_stride: int,
+    uv_stride: int,
+    crop_left: int,
+    crop_top: int,
+    crop_w: int,
+    crop_h: int,
+) -> None:
+    if crop_w <= 0 or crop_h <= 0 or (crop_w % 2) or (crop_h % 2):
+        raise ValueError(f"crop dimensions must be positive even integers, got {crop_w}x{crop_h}")
+    if crop_left < 0 or crop_top < 0 or (crop_left % 2) or (crop_top % 2):
+        raise ValueError(f"crop origin must be non-negative even integers, got ({crop_left}, {crop_top})")
+    if y_stride < crop_left + crop_w or uv_stride < crop_left + crop_w or coded_h < crop_top + crop_h:
+        stride_desc = f"{y_stride}" if y_stride == uv_stride else f"({y_stride},{uv_stride})"
+        raise ValueError(
+            f"crop ({crop_left},{crop_top} {crop_w}x{crop_h}) exceeds coded {stride_desc}x{coded_h}"
+        )
+
+
+def _crop_nv12_planes(
+    y_mv: memoryview,
+    uv_mv: memoryview,
+    y_stride: int,
+    uv_stride: int,
+    uv_base: int,
+    crop_left: int,
+    crop_top: int,
+    crop_w: int,
+    crop_h: int,
+) -> bytes:
+    out = bytearray(crop_w * crop_h * 3 // 2)
+    dst = 0
+    for row in range(crop_top, crop_top + crop_h):
+        src = row * y_stride + crop_left
+        out[dst : dst + crop_w] = y_mv[src : src + crop_w]
+        dst += crop_w
+    uv_top = crop_top // 2
+    for row in range(uv_top, uv_top + (crop_h // 2)):
+        src = uv_base + row * uv_stride + crop_left
+        out[dst : dst + crop_w] = uv_mv[src : src + crop_w]
+        dst += crop_w
+    return bytes(out)
+
+
 def extract_nv12_from_nn12(
     buf: memoryview | bytes | bytearray,
-    coded_w: int,
     coded_h: int,
     stride: int,
     crop_left: int,
@@ -913,44 +478,20 @@ def extract_nv12_from_nn12(
     Single-plane NN12/NV12 stores a Y plane of `stride * coded_h` bytes immediately followed by
     an interleaved UV plane of `stride * (coded_h // 2)` bytes.
     """
-    if crop_w <= 0 or crop_h <= 0 or (crop_w % 2) or (crop_h % 2):
-        raise ValueError(f"crop dimensions must be positive even integers, got {crop_w}x{crop_h}")
-    if crop_left < 0 or crop_top < 0 or (crop_left % 2) or (crop_top % 2):
-        raise ValueError(f"crop origin must be non-negative even integers, got ({crop_left}, {crop_top})")
-    if stride < crop_left + crop_w or coded_h < crop_top + crop_h:
-        raise ValueError(
-            f"crop ({crop_left},{crop_top} {crop_w}x{crop_h}) exceeds coded {stride}x{coded_h}"
-        )
-
+    _validate_nv12_crop(coded_h, stride, stride, crop_left, crop_top, crop_w, crop_h)
     uv_base = stride * coded_h
     needed = uv_base + stride * (coded_h // 2)
     if len(buf) < needed:
         raise ValueError(f"NN12 buffer too small: need {needed} bytes, got {len(buf)}")
-
     with memoryview(buf) as mv:
         if crop_left == 0 and crop_top == 0 and stride == crop_w and coded_h == crop_h:
             return bytes(mv[: crop_w * crop_h * 3 // 2])
-
-        out = bytearray(crop_w * crop_h * 3 // 2)
-        dst = 0
-        for row in range(crop_top, crop_top + crop_h):
-            src = row * stride + crop_left
-            out[dst : dst + crop_w] = mv[src : src + crop_w]
-            dst += crop_w
-
-        uv_top = crop_top // 2
-        uv_rows = crop_h // 2
-        for row in range(uv_top, uv_top + uv_rows):
-            src = uv_base + row * stride + crop_left
-            out[dst : dst + crop_w] = mv[src : src + crop_w]
-            dst += crop_w
-        return bytes(out)
+        return _crop_nv12_planes(mv, mv, stride, stride, uv_base, crop_left, crop_top, crop_w, crop_h)
 
 
 def extract_nv12_from_nm12(
     y_buf: memoryview | bytes | bytearray,
     uv_buf: memoryview | bytes | bytearray,
-    coded_w: int,
     coded_h: int,
     y_stride: int,
     uv_stride: int,
@@ -960,40 +501,17 @@ def extract_nv12_from_nm12(
     crop_h: int,
 ) -> bytes:
     """Extract tightly packed NV12 from 2-plane non-contiguous V4L2 NV12M (`NM12`) buffers."""
-    if crop_w <= 0 or crop_h <= 0 or (crop_w % 2) or (crop_h % 2):
-        raise ValueError(f"crop dimensions must be positive even integers, got {crop_w}x{crop_h}")
-    if crop_left < 0 or crop_top < 0 or (crop_left % 2) or (crop_top % 2):
-        raise ValueError(f"crop origin must be non-negative even integers, got ({crop_left}, {crop_top})")
-    if y_stride < crop_left + crop_w or uv_stride < crop_left + crop_w or coded_h < crop_top + crop_h:
-        raise ValueError(
-            f"crop ({crop_left},{crop_top} {crop_w}x{crop_h}) exceeds coded ({y_stride},{uv_stride})x{coded_h}"
-        )
-
+    _validate_nv12_crop(coded_h, y_stride, uv_stride, crop_left, crop_top, crop_w, crop_h)
     need_y = y_stride * coded_h
     need_uv = uv_stride * (coded_h // 2)
     if len(y_buf) < need_y or len(uv_buf) < need_uv:
         raise ValueError(
             f"NM12 buffers too small: need Y={need_y}B UV={need_uv}B, got Y={len(y_buf)}B UV={len(uv_buf)}B"
         )
-
     with memoryview(y_buf) as y_mv, memoryview(uv_buf) as uv_mv:
         if crop_left == 0 and crop_top == 0 and y_stride == crop_w and uv_stride == crop_w and coded_h == crop_h:
             return bytes(y_mv[: crop_w * crop_h]) + bytes(uv_mv[: crop_w * (crop_h // 2)])
-
-        out = bytearray(crop_w * crop_h * 3 // 2)
-        dst = 0
-        for row in range(crop_top, crop_top + crop_h):
-            src = row * y_stride + crop_left
-            out[dst : dst + crop_w] = y_mv[src : src + crop_w]
-            dst += crop_w
-
-        uv_top = crop_top // 2
-        uv_rows = crop_h // 2
-        for row in range(uv_top, uv_top + uv_rows):
-            src = row * uv_stride + crop_left
-            out[dst : dst + crop_w] = uv_mv[src : src + crop_w]
-            dst += crop_w
-        return bytes(out)
+        return _crop_nv12_planes(y_mv, uv_mv, y_stride, uv_stride, 0, crop_left, crop_top, crop_w, crop_h)
 
 
 def detect_input_codec(input_path: pathlib.Path, explicit_codec: str) -> tuple[str, bool]:
@@ -1099,21 +617,19 @@ class DmaBuf:
             os.close(self.fd)
             raise
 
-    def sync_start(self, write: bool) -> None:
-        flags = DMA_BUF_SYNC_START | (DMA_BUF_SYNC_WRITE if write else DMA_BUF_SYNC_READ)
+    def _sync(self, direction: int, write: bool) -> None:
+        flags = direction | (DMA_BUF_SYNC_WRITE if write else DMA_BUF_SYNC_READ)
         try:
             _ioctl(self.fd, DMA_BUF_IOCTL_SYNC, DmaBufSync(flags=flags))
         except OSError as exc:
             if exc.errno not in (errno.EINVAL, errno.ENOTTY, errno.EOPNOTSUPP, errno.ENOSYS):
                 raise
 
+    def sync_start(self, write: bool) -> None:
+        self._sync(DMA_BUF_SYNC_START, write)
+
     def sync_end(self, write: bool) -> None:
-        flags = DMA_BUF_SYNC_END | (DMA_BUF_SYNC_WRITE if write else DMA_BUF_SYNC_READ)
-        try:
-            _ioctl(self.fd, DMA_BUF_IOCTL_SYNC, DmaBufSync(flags=flags))
-        except OSError as exc:
-            if exc.errno not in (errno.EINVAL, errno.ENOTTY, errno.EOPNOTSUPP, errno.ENOSYS):
-                raise
+        self._sync(DMA_BUF_SYNC_END, write)
 
     def close(self) -> None:
         try:
@@ -1190,7 +706,7 @@ def decode_access_units(
                     supported_fmts.append(fourcc_to_str(fcc))
             supp_text = ", ".join(supported_fmts) if supported_fmts else fourcc_to_str(negotiated_out_fcc)
             raise RuntimeError(
-                f"hardware decoder {device} ({driver_name or 'v4l2-m2m'}) "
+                f"hardware decoder {resolved_device} ({driver_name or 'v4l2-m2m'}) "
                 f"does not support codec '{codec}' ({fourcc_to_str(requested_out_fcc)}); "
                 f"driver clamped to {fourcc_to_str(negotiated_out_fcc)} (supported: {supp_text})"
             )
@@ -1445,7 +961,6 @@ def decode_access_units(
                                 with memoryview(cbuf.mm) as mv:
                                     nv12 = extract_nv12_from_nn12(
                                         mv,
-                                        coded_w,
                                         coded_h,
                                         y_stride,
                                         crop_left,
@@ -1464,7 +979,6 @@ def decode_access_units(
                                     nv12 = extract_nv12_from_nm12(
                                         y_mv,
                                         uv_mv,
-                                        coded_w,
                                         coded_h,
                                         y_stride,
                                         uv_stride,
@@ -1650,32 +1164,7 @@ def decode_via_wave6(
 
 
 def _print_backends_human(info: dict[str, Any]) -> None:
-    print(f"[mfc-decode] backend={info['backend']}")
-    decs = info["v4l2_m2m"]["decoders"]
-    encs = info["v4l2_m2m"]["encoders"]
-    jpegs = info["v4l2_m2m"]["jpeg"]
-    print(
-        f"  V4L2 M2M:  decoders={[d['device'] for d in decs]} "
-        f"encoders={[e['device'] for e in encs]} jpeg={[j['device'] for j in jpegs]}"
-    )
-    tg5 = info["tensor_g5"]
-    if tg5["present"]:
-        vpu = tg5["vpu"]
-        if vpu["present"]:
-            print(
-                f"  WAVE6 VPU: devices={vpu['devices'] or vpu['sysfs_entries']} "
-                f"(ready={'yes' if vpu.get('ready') else 'no'}, "
-                f"worker={'ok' if vpu.get('worker_present') else 'missing'}, "
-                f"vdi_lib={'ok' if vpu['codec2_lib_present'] else 'missing'}, "
-                f"decoders={','.join(vpu.get('decoders', ()))})"
-            )
-        if tg5["bigocean"]["present"]:
-            print(f"  BigOcean:  {tg5['bigocean']['devices'] or tg5['bigocean']['sysfs_entries']}")
-        if tg5["jpu"]["present"]:
-            print(
-                f"  JPU:       {tg5['jpu']['devices'] or tg5['jpu']['sysfs_entries']} "
-                f"(libhwjpeg={'ok' if tg5['jpu']['libhwjpeg_present'] else 'missing'})"
-            )
+    _hv4l2.print_backends_human(info, cli_name="mfc-decode", primary_role="decoder")
 
 
 def build_parser() -> argparse.ArgumentParser:

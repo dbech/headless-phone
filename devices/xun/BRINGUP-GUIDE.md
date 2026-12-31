@@ -41,7 +41,7 @@ Follow the phases in order. Keep `xun` experimental until all applicable checks 
   - Squashes split PIL ELF `.mdt` + `.bNN` segments into `/lib/firmware/updates/qcom/sm6225/xiaomi/xun/{adsp,cdsp,modem,a610_zap}.mbn` and `qcom/venus-6.0/venus.mbn`, stages `*.jsn`, `wlanmdsp.mbn`, and `bdwlan*`/`bd84*`, and links WCN3950 (`cmbtfw*.tlv`/`cmnv*.bin`, requested by `qcom,wcn3950-bt`) and WCN3990 (`crbtfw*.tlv`/`crnv*.bin`) Bluetooth firmware directly under `/lib/firmware/updates/qca/` with deterministic per-device BD_ADDR setup via the kernel Bluetooth MGMT socket. Reconciles owned firmware symlinks on every boot so stale slot links never survive a rejected mount or slot switch.
 - **Networking, OTA & Telemetry parity:**
   - [`10-qcom-wifi-wlan0.link`](../../rootfs/overlay/etc/systemd/network/10-qcom-wifi-wlan0.link) pins `ath10k_snoc` to `wlan0` so flash-time `cloud-init`/WebUSB Wi-Fi works out of the box without renaming USB Wi-Fi dongles (`wlx*`).
-  - `os-upgrade` writes only `boot` and `init_boot` on `xun` and leaves the stock `vendor_boot` and `dtbo` alone.
+  - `boot-ctl` writes only `boot` and `init_boot` on `xun` and leaves the stock `vendor_boot` and `dtbo` alone.
   - `btop` detects `qcom,sm6225` as `"Qualcomm Snapdragon 680"`.
   - `tools/update-firmware.py` protects Xiaomi `cust` alongside `persist`, `modemst1`, `modemst2`, `fsg`, `fsc` and fails closed for non-Pixel profiles.
 - **CI & WebUSB Installer:**
@@ -342,7 +342,7 @@ Work through every applicable subsystem in [`docs/device-parity-checklist.md`](.
 
 - **Video** — Resolve the [Venus probe failure](README.md#video-codec). Do not use the earlier Iris encoder for this check. It can freeze and reset the tablet. Once a working encoder is available, encode a clip with `mfc-encode`, inspect it with `ffprobe`, then decode it with `mfc-decode` and verify the frame count.
 - **Audio** — [Speaker playback and microphone recording passed](README.md#audio) on the 8 GB tablet. The five-second listening check is complete. Sound card detection at boot has been intermittent.
-- **Battery level** — Verify that `power-metrics` reports a percentage that changes as the battery charges or discharges. Check voltage too. On Debian, verify that `sudo os-upgrade status --json` reports both `battery.capacity_percent` and `battery.voltage_uv`.
+- **Battery level** — Verify that `power-metrics` reports a percentage that changes as the battery charges or discharges. Check voltage too. On Debian, verify that `sudo boot-ctl status --json` reports both `battery.capacity_percent` and `battery.voltage_uv`.
 
 The [tested 8 GB tablet has no vibration motor](README.md#hardware-status). Skip the haptics test and leave PM6125 GPIO 8 alone.
 
@@ -397,12 +397,12 @@ sudo bash examples/frigate/setup.sh --no-camera --dry-run
 5. **Audio** — Patch `0007` replaces the APR services of the pinned `sm6225.dtsi` with AudioReach. The four FS1815 amplifiers sit at `0x34` and `0x35` on both `i2c1` and `i2c2`. The card is `SM6225-Xun`, with playback on device 0 and the microphone on device 1 (left channel).
    - When the card is available, `audio-ctl status` reports `backend=qcom-xun`. On [one Debian boot](README.md#audio), the ADSP reported `running` but QRTR services for node 5 and the GPR devices under `qcom,apr` were missing. The cause is unknown.
    - The WCD9370 capture device would suspend after about one second and record zeros from then on. `audio-ctl` keeps it awake while it records and restores the setting afterwards. Recording and loopback need write access to the TX device’s `power/control` when it is set to `auto`. Use `sudo` for those operations.
-   - The sound card needs its topology file, which `rootfs/build.sh` builds from [`sound/SM6225-Xun.m4`](sound/SM6225-Xun.m4). `os-upgrade` does not install it, so images from before this change need the full rootfs.
+   - The sound card needs its topology file, which `rootfs/build.sh` and `rootfs/arch/build.sh` compile from [`sound/SM6225-Xun.m4`](sound/SM6225-Xun.m4) directly into the rootfs (images from before this change need a rebuilt rootfs).
 
 ### Same-slot update, rollback and WebUSB install
 
-1. Put the matching production boot and system bundles on the tablet in one directory. Include both entries from the CI artifacts' outer checksum files in a single `SHA256SUMS.txt` there.
-2. Run `sudo os-upgrade apply --slot-policy same-slot --require-checksums --bundle-dir <directory>`. Cold boot and verify the update. Run `sudo os-upgrade rollback --reboot`, then start from power-off and verify the previous kernel and modules.
+1. Build or download the matching `headless-phone-kernel-xun-*` and `headless-phone-kernel-xun` packages (`.deb` on Debian or `.pkg.tar.zst` on Arch; because `xun` is `experimental`, its kernels are not published to the default release repos yet).
+2. Install the kernel packages (`sudo apt install ./headless-phone-kernel-xun-*.deb ./headless-phone-kernel-xun_*.deb` on Debian or `sudo pacman -U ...` on Arch), which stage `/lib/modules/<kver>` and `/usr/lib/headless-phone/boot/<kver>` and invoke `boot-ctl` automatically (to re-flash an already-installed kernel directory manually, run `sudo boot-ctl flash --slot-policy same-slot --boot-dir /usr/lib/headless-phone/boot/<kver>`). Cold boot and verify the update. Run `sudo boot-ctl rollback --reboot`, then start from power-off and verify the previous kernel and modules.
 3. Install the local boot and rootfs bundles through WebUSB in Chromium from the Cloudflare Pages HTTPS branch preview. Check the flash plan targets the original test slot. **This erases shared `userdata` again.** Confirm a clean cold boot and login with the seeded SSH key.
 
 ---
@@ -416,7 +416,7 @@ Once live hardware testing succeeds, follow Stage 7 for promotion. Same-slot OTA
 Two more checks are needed on the tablet before promotion:
 
 - [x] **Touch after a headless boot:** verified on the 8 GB Huaxing tablet (`43eee89` Arch RAM boot) — booting with the screen off (`display-ctl default off`) and running `sudo display-ctl on` delivers touch events cleanly.
-- [ ] **BOE panel:** on a tablet with that panel, verify that `PANEL=boe` images show a picture and that touch works. Nothing stops a boot image for the wrong panel yet: add panel-mismatch checks to `os-upgrade` and `tools/flash.py` before BOE images go into a release.
+- [ ] **BOE panel:** on a tablet with that panel, verify that `PANEL=boe` images show a picture and that touch works. Nothing stops a boot image for the wrong panel yet: add panel-mismatch checks to `boot-ctl` and `tools/flash.py` before BOE images go into a release.
 
 1. Update [`devices/xun/device.env`](device.env) with any reconciled partition sizes, `FASTBOOT_PRODUCTS`, kernel patches, and `BOOTCTRL_*` settings.
 2. Record the live results in `devices/xun/hardware-verification.json`, set `DEVICE_VERIFICATION_STATUS="verified"` in `device.env`, update `statusLabel`/`statusSummary` in [`web/scripts/sync-devices.mjs`](../../web/scripts/sync-devices.mjs), and run `python3 tools/verify_device_profiles.py && (cd web && pnpm run sync-devices)`. A real browser WebUSB install has to pass first (see [`AGENTS.md`](../../AGENTS.md)).

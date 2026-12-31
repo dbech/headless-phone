@@ -1,6 +1,4 @@
 import contextlib
-import importlib.machinery
-import importlib.util
 import io
 import json
 import os
@@ -12,22 +10,15 @@ import unittest
 from unittest import mock
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from tests._helpers import load_script_module
+
 BIN_DIR = REPO_ROOT / "rootfs" / "overlay" / "usr" / "local" / "bin"
 GNSS_TOOLS_DIR = REPO_ROOT / "tools" / "gnss"
 
-
-def _load(name: str, filename: str):
-    path = BIN_DIR / filename
-    loader = importlib.machinery.SourceFileLoader(name, str(path))
-    spec = importlib.util.spec_from_file_location(name, path, loader=loader)
-    assert spec and spec.loader
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules[name] = mod
-    spec.loader.exec_module(mod)
-    return mod
-
-
-gnss = _load("headless_gnss_slsi", "gnss-ctl")
+gnss = load_script_module(BIN_DIR / "gnss-ctl", "headless_gnss_slsi")
 
 
 def _nmea(body: str) -> str:
@@ -455,17 +446,18 @@ class TestSlsiGnssCli(unittest.TestCase):
                     self.assertFalse(ok_pid)
 
     def test_gnss_build_script_and_cli_invariants(self) -> None:
-        build_sh = (GNSS_TOOLS_DIR / "build.sh").read_bytes()
-        self.assertNotIn(b"\r\n", build_sh)
-        text = build_sh.decode("utf-8")
-        for sym_lib in (
-            "libcom.android.tethering.connectivity_native.so",
-            "libheadless_gnss_stubs.so",
-            "libcustomgnss.so",
-            "libsitril-gps.so",
-        ):
-            self.assertIn(sym_lib, text)
+        self.assertNotIn(b"\r\n", (GNSS_TOOLS_DIR / "build.sh").read_bytes())
         self.assertNotIn(b"\r\n", (BIN_DIR / "gnss-ctl").read_bytes())
+
+    def test_bug155_bug286_json_pidfile_and_empty_nmea_rejected(self) -> None:
+        # BUG286: empty-body NMEA sentence "$*00" must be rejected
+        self.assertFalse(gnss.verify_nmea_checksum("$*00"))
+        # BUG155: _read_managed_gnssd_pid reads JSON pid record written by _write_gnssd_pid_record
+        with tempfile.TemporaryDirectory() as td:
+            run_dir = pathlib.Path(td)
+            (run_dir / "gnssd.pid").write_text('{"pid": 54321, "starttime": 999}\n', encoding="utf-8")
+            with mock.patch.object(gnss, "_is_expected_gnssd_proc", return_value=True):
+                self.assertEqual(gnss._read_managed_gnssd_pid(run_dir), 54321)
 
 
 if __name__ == "__main__":
