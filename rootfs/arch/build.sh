@@ -21,7 +21,8 @@ Outputs go to OUT_DIR/rootfs-arch (including staged pkgs/*.pkg.tar.zst).
 BOOTSTRAP_MODE=auto|root|unshare  ROOTFS_SIZE=3584M  INSTALL_DOCKER=1  INSTALL_BTOP=1
 COLLECT_ARCH_SOURCES=1|0 (default: 1 = full GPL/copyleft corresponding source archive)
 BUILD_{TPU,LM,VPU,GXP,CAMERA,GPU,SENSORS,GNSS}_RUNTIME=0|1 (default: by SoC, as on Debian)
-BTOP_PKG_PATH=...  PACMAN_REPO_URL=https://repo.headless-phone.funnyhat.club/pacman
+SYSTEM_PKG_PATH=...  DEVICE_PKG_PATH=...  KERNEL_PKG_DIR=...  BTOP_PKG_PATH=...
+PACMAN_REPO_URL=https://repo.headless-phone.funnyhat.club/pacman
 DEFAULT_USER=admin  DEFAULT_PASS=headless  BUILD_WORKDIR=/tmp  CI_JOBS=nproc
 ALARM_URL may point to a mirror or local file:// archive with adjacent .sig.
 ALARM_CACHE may point to a local cache directory for the GPG-verified ALARM tarball & .sig.
@@ -42,6 +43,9 @@ DEFAULT_USER="${DEFAULT_USER:-admin}"
 DEFAULT_PASS="${DEFAULT_PASS:-headless}"
 INSTALL_DOCKER="${INSTALL_DOCKER:-1}"
 INSTALL_BTOP="${INSTALL_BTOP:-1}"
+SYSTEM_PKG_PATH="${SYSTEM_PKG_PATH:-}"
+DEVICE_PKG_PATH="${DEVICE_PKG_PATH:-}"
+KERNEL_PKG_DIR="${KERNEL_PKG_DIR:-}"
 BTOP_PKG_PATH="${BTOP_PKG_PATH:-}"
 PACMAN_REPO_URL="${PACMAN_REPO_URL:-${PACMAN_REPO_URL_DEFAULT:-https://repo.headless-phone.funnyhat.club/pacman}}"
 COLLECT_ARCH_SOURCES="${COLLECT_ARCH_SOURCES:-1}"
@@ -58,18 +62,6 @@ BOOTSTRAP_MODE="${BOOTSTRAP_MODE:-auto}"
 
 pkg_select_device_runtimes 1
 
-for tool in unshare gpg gpgv curl zstd tar python3 mkfs.ext4 img2simg chroot sha256sum; do
-  command -v "$tool" >/dev/null || die "missing host tool: $tool"
-done
-if [[ "$COLLECT_ARCH_SOURCES" == 1 || -n "${AUDIOREACH_TPLG_BUILD:-}" ]]; then
-  command -v git >/dev/null || die "missing host tool: git (required when COLLECT_ARCH_SOURCES=1 or AUDIOREACH_TPLG_BUILD is set)"
-fi
-if (( ${#RUNTIMES[@]} )) && [[ -z "${CC:-}" ]]; then
-  cc=aarch64-linux-gnu-gcc
-  if [[ "$(uname -m)" == aarch64 ]]; then cc=gcc; fi
-  command -v "$cc" >/dev/null || die "missing host tool: $cc (needed for the ${RUNTIMES[*]} runtimes)"
-fi
-
 shopt -s nullglob
 archives=("$OUT_DIR"/boot/modules-*.tar.zst)
 shopt -u nullglob
@@ -78,8 +70,22 @@ MODULES_TAR="${archives[0]}"
 KVER="${MODULES_TAR##*/modules-}"
 KVER="${KVER%.tar.zst}"
 [[ "$KVER" =~ ^[a-zA-Z0-9][a-zA-Z0-9_.+-]*$ ]] || die "invalid kernel release"
-[[ -f "$OUT_DIR/boot/boot-manifest.json" && -f "$OUT_DIR/boot/SHA256SUMS.txt" ]] ||
-  die "expected boot-manifest.json and SHA256SUMS.txt under $OUT_DIR/boot (run initramfs/build.sh first)"
+if [[ -z "${KERNEL_PKG_DIR}" ]]; then
+  [[ -f "$OUT_DIR/boot/boot-manifest.json" && -f "$OUT_DIR/boot/SHA256SUMS.txt" ]] ||
+    die "expected boot-manifest.json and SHA256SUMS.txt under $OUT_DIR/boot (run initramfs/build.sh first)"
+fi
+
+for tool in unshare gpg gpgv curl zstd tar python3 mkfs.ext4 img2simg chroot sha256sum; do
+  command -v "$tool" >/dev/null || die "missing host tool: $tool"
+done
+if [[ "$COLLECT_ARCH_SOURCES" == 1 || -n "${AUDIOREACH_TPLG_BUILD:-}" ]]; then
+  command -v git >/dev/null || die "missing host tool: git (required when COLLECT_ARCH_SOURCES=1 or AUDIOREACH_TPLG_BUILD is set)"
+fi
+if [[ -z "${DEVICE_PKG_PATH}" ]] && (( ${#RUNTIMES[@]} )) && [[ -z "${CC:-}" ]]; then
+  cc=aarch64-linux-gnu-gcc
+  if [[ "$(uname -m)" == aarch64 ]]; then cc=gcc; fi
+  command -v "$cc" >/dev/null || die "missing host tool: $cc (needed for the ${RUNTIMES[*]} runtimes)"
+fi
 
 pkg_alarm_init_namespace "$BOOTSTRAP_MODE"
 
@@ -106,26 +112,45 @@ printf '%s\n' "arch" > "$stage/identity/distro"
 printf '%s\n' "$DEFAULT_USER" > "$stage/identity/factory-user"
 chmod 0644 "$stage/identity/distro" "$stage/identity/factory-user"
 
-# 2. Build native Arch .pkg.tar.zst packages.
+# 2. Build (or reuse prebuilt) native Arch .pkg.tar.zst packages.
 echo "=== Building headless-phone Arch packages (version=${ARCH_PKGVER}-${ARCH_PKGREL}, device=${DEVICE}) ==="
-bash "${REPO_ROOT}/packages/system/build-arch-pkg.sh" \
-  --version "${ARCH_PKGVER}" \
-  --pkgrel "${ARCH_PKGREL}" \
-  --repo-url "${PACMAN_REPO_URL}" \
-  "$stage/headless-pkgs"
+if [[ -n "${SYSTEM_PKG_PATH}" ]]; then
+  [[ -f "${SYSTEM_PKG_PATH}" ]] || die "SYSTEM_PKG_PATH does not exist: ${SYSTEM_PKG_PATH}"
+  install -m 0644 "${SYSTEM_PKG_PATH}" "$stage/headless-pkgs/$(basename "${SYSTEM_PKG_PATH}")"
+else
+  bash "${REPO_ROOT}/packages/system/build-arch-pkg.sh" \
+    --version "${ARCH_PKGVER}" \
+    --pkgrel "${ARCH_PKGREL}" \
+    --repo-url "${PACMAN_REPO_URL}" \
+    "$stage/headless-pkgs"
+fi
 
-bash "${REPO_ROOT}/packages/device/build-arch-pkg.sh" \
-  --device "${DEVICE}" \
-  --version "${ARCH_PKGVER}" \
-  --pkgrel "${ARCH_PKGREL}" \
-  "$stage/headless-pkgs"
+if [[ -n "${DEVICE_PKG_PATH}" ]]; then
+  [[ -f "${DEVICE_PKG_PATH}" ]] || die "DEVICE_PKG_PATH does not exist: ${DEVICE_PKG_PATH}"
+  install -m 0644 "${DEVICE_PKG_PATH}" "$stage/headless-pkgs/$(basename "${DEVICE_PKG_PATH}")"
+else
+  bash "${REPO_ROOT}/packages/device/build-arch-pkg.sh" \
+    --device "${DEVICE}" \
+    --version "${ARCH_PKGVER}" \
+    --pkgrel "${ARCH_PKGREL}" \
+    "$stage/headless-pkgs"
+fi
 
-bash "${REPO_ROOT}/packages/kernel/build-arch-pkg.sh" \
-  --device "${DEVICE}" \
-  --boot-dir "$OUT_DIR/boot" \
-  --version "${ARCH_PKGVER}" \
-  --pkgrel "${ARCH_PKGREL}" \
-  "$stage/headless-pkgs"
+if [[ -n "${KERNEL_PKG_DIR}" ]]; then
+  [[ -d "${KERNEL_PKG_DIR}" ]] || die "KERNEL_PKG_DIR does not exist: ${KERNEL_PKG_DIR}"
+  shopt -s nullglob
+  kpkgs=("${KERNEL_PKG_DIR}/headless-phone-kernel-${DEVICE}"*.pkg.tar.*)
+  shopt -u nullglob
+  (( ${#kpkgs[@]} >= 2 )) || die "expected versioned + metapackage kernel .pkg.tar.* under ${KERNEL_PKG_DIR}"
+  cp -a "${kpkgs[@]}" "$stage/headless-pkgs/"
+else
+  bash "${REPO_ROOT}/packages/kernel/build-arch-pkg.sh" \
+    --device "${DEVICE}" \
+    --boot-dir "$OUT_DIR/boot" \
+    --version "${ARCH_PKGVER}" \
+    --pkgrel "${ARCH_PKGREL}" \
+    "$stage/headless-pkgs"
+fi
 
 chmod 0644 "$stage/headless-pkgs/"*.pkg.tar.*
 cp -a "$stage/headless-pkgs/"*.pkg.tar.* "$work/output/pkgs/"
@@ -145,6 +170,7 @@ if [[ "$INSTALL_BTOP" == 1 ]]; then
   if [[ -n "${BTOP_PKG_PATH}" ]]; then
     [[ -f "${BTOP_PKG_PATH}" ]] || die "BTOP_PKG_PATH does not exist: ${BTOP_PKG_PATH}"
     install -m 0644 "${BTOP_PKG_PATH}" "$stage/prebuilt-btop/$(basename "${BTOP_PKG_PATH}")"
+    install -m 0644 "${BTOP_PKG_PATH}" "$work/output/pkgs/$(basename "${BTOP_PKG_PATH}")"
   else
     # One source for both distros. The checksums are of the LF files, but Git may
     # check them out as CRLF on Windows.
@@ -258,16 +284,20 @@ if [[ "${SKIP_SOURCE_COLLECTION:-0}" != 1 ]]; then
   if [[ "$COLLECT_ARCH_SOURCES" == 0 ]]; then
     source_mode="local-only"
   fi
-  python3 "$HERE/collect_arch_sources.py" \
-    --device "$DEVICE" \
-    --output-dir "$work/output" \
-    --manifest "$work/output/pacman-manifest-$DEVICE-arch.tsv" \
-    --sources-dir "$work/sources" \
-    --mode "$source_mode" \
+  collect_args=(
+    --device "$DEVICE"
+    --output-dir "$work/output"
+    --manifest "$work/output/pacman-manifest-$DEVICE-arch.tsv"
+    --sources-dir "$work/sources"
+    --mode "$source_mode"
     --docker-enabled "$INSTALL_DOCKER"
+  )
+  if [[ -n "${ARCH_SOURCE_CACHE_DIR:-}" ]]; then
+    collect_args+=(--work-dir "$ARCH_SOURCE_CACHE_DIR")
+  fi
+  python3 "$HERE/collect_arch_sources.py" "${collect_args[@]}"
 fi
 img2simg "$work/output/rootfs-$DEVICE-arch.ext4" "$work/output/userdata-$DEVICE-arch.simg"
-rm -rf "$ROOTFS_OUT"
-mkdir -p "$ROOTFS_OUT"
+rm -rf "$ROOTFS_OUT/pkgs"
 mv -f "$work/output/"* "$ROOTFS_OUT/"
 echo "=== Arch rootfs build complete: $ROOTFS_OUT ==="
