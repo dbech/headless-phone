@@ -24,27 +24,37 @@ License: AGPL-3.0-only
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
-import importlib.util
 import json
 import os
 import pathlib
 import shutil
+import stat
 import subprocess
 import sys
-import stat
 import tempfile
-import urllib.error
 import urllib.parse
 import urllib.request
 import zipfile
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
+
+for _lib_dir in (
+    pathlib.Path(__file__).resolve().parent.parent / "lib" / "headless-phone",
+    pathlib.Path(__file__).resolve().parent.parent / "lib",
+    pathlib.Path("/usr/lib/headless-phone"),
+    pathlib.Path("/usr/local/lib"),
+):
+    if (_lib_dir / "headless_sysfs.py").is_file():
+        if str(_lib_dir) not in sys.path:
+            sys.path.insert(0, str(_lib_dir))
+        break
+
+import headless_sysfs as _hsys  # noqa: E402
 
 
 def _default_lib_dir() -> pathlib.Path:
-    fhs = pathlib.Path("/usr/lib/headless-phone/lm")
-    legacy = pathlib.Path("/usr/local/lib/headless-lm")
-    return fhs if fhs.is_dir() or not legacy.is_dir() else legacy
+    return _hsys.resolve_lib_dir("lm")
 
 
 DEFAULT_RUNTIME_DIR = pathlib.Path("/run/headless-bionic")
@@ -124,81 +134,18 @@ MODEL_CATALOG: dict[str, dict[str, Any]] = {
 }
 
 
-def _load_bionic_helper():
-    here = pathlib.Path(__file__).resolve()
-    candidates = [
-        here.parent.parent / "lib" / "headless-phone" / "headless_bionic.py",
-        here.parent.parent / "lib" / "headless_bionic.py",
-        pathlib.Path("/usr/lib/headless-phone/headless_bionic.py"),
-        pathlib.Path("/usr/local/lib/headless_bionic.py"),
-    ]
-    for path in candidates:
-        if path.is_file():
-            spec = importlib.util.spec_from_file_location("headless_bionic", path)
-            if spec and spec.loader:
-                mod = importlib.util.module_from_spec(spec)
-                spec.loader.exec_module(mod)
-                return mod
-    raise RuntimeError("headless_bionic.py not found under /usr/lib/headless-phone/ or /usr/local/lib/")
+def _load_bionic_helper() -> Any:
+    import headless_bionic
+
+    return headless_bionic
 
 
-def _read_text(path: pathlib.Path) -> str | None:
-    try:
-        return path.read_text(encoding="utf-8", errors="replace").strip()
-    except OSError:
-        return None
-
-
-def _read_int(path: pathlib.Path) -> int | None:
-    raw = _read_text(path)
-    if not raw:
-        return None
-    try:
-        return int(raw.split()[0], 0)
-    except ValueError:
-        return None
-
-
-def _read_int_list(path: pathlib.Path) -> list[int] | None:
-    raw = _read_text(path)
-    if not raw:
-        return None
-    vals: list[int] = []
-    for tok in raw.split():
-        try:
-            vals.append(int(tok, 0))
-        except ValueError:
-            continue
-    return vals if vals else None
-
-
-def _read_max_int(path: pathlib.Path) -> int | None:
-    vals = _read_int_list(path)
-    return max(vals) if vals else None
-
-
-def _read_sum_int(path: pathlib.Path) -> int | None:
-    vals = _read_int_list(path)
-    return sum(vals) if vals else None
-
-
-def _read_driver_name(dev_dir: pathlib.Path) -> str | None:
-    drv_link = dev_dir / "driver"
-    if drv_link.is_symlink():
-        try:
-            name = pathlib.Path(os.readlink(drv_link)).name
-            if name:
-                return name
-        except OSError:
-            pass
-    uevent = _read_text(dev_dir / "uevent")
-    if uevent:
-        for line in uevent.splitlines():
-            if line.startswith("DRIVER="):
-                val = line.split("=", 1)[1].strip()
-                if val:
-                    return val
-    return None
+_read_text = _hsys.read_sysfs_text
+_read_int = _hsys.read_sysfs_int
+_read_int_list = _hsys.read_sysfs_int_list
+_read_max_int = _hsys.read_sysfs_max_int
+_read_sum_int = _hsys.read_sysfs_sum_int
+_read_driver_name = _hsys.read_driver_name
 
 
 def parse_tpu_usage_table(text: str | None) -> tuple[list[int], list[int]] | None:
@@ -232,11 +179,9 @@ def parse_tpu_usage_table(text: str | None) -> tuple[list[int], list[int]] | Non
 
 
 def _normalize_freq_mhz(raw_freq: int) -> float:
-    if raw_freq >= 10_000_000:
-        return round(raw_freq / 1_000_000.0, 1)
-    if raw_freq > 10_000:
-        return round(raw_freq / 1_000.0, 1)
-    return float(raw_freq)
+    res = _hsys.freq_hz_to_mhz(raw_freq, hz_threshold=10_000_000)
+    assert res is not None
+    return res
 
 
 def discover_tpu_device(
@@ -245,67 +190,15 @@ def discover_tpu_device(
     sysfs_root: pathlib.Path = DEFAULT_SYSFS_ROOT,
 ) -> dict[str, Any]:
     """Discover Google Tensor Edge TPU device node and sysfs directory."""
-    class_dir = sysfs_root / "class" / "edgetpu"
-    sysfs_dir: pathlib.Path | None = None
-    driver: str | None = None
-    devnode: pathlib.Path | None = None
-    backend = "none"
-
-    if class_dir.is_dir():
-        try:
-            entries = sorted(
-                class_dir.iterdir(),
-                key=lambda p: (0 if p.name == "edgetpu-soc" else 1, p.name),
-            )
-        except OSError:
-            entries = []
-        for entry in entries:
-            dev_link = entry / "device"
-            cand = dev_link.resolve() if dev_link.exists() else entry
-            if not cand.is_dir():
-                continue
-            sysfs_dir = cand
-            driver = _read_driver_name(cand)
-            node_cand = dev_dir / entry.name
-            if node_cand.exists():
-                devnode = node_cand
-            break
-
-    if sysfs_dir is None:
-        plat_root = sysfs_root / "devices" / "platform"
-        if plat_root.is_dir():
-            for suffix in (".buenos", ".rio", ".janeiro", ".abrolhos"):
-                matches = sorted(plat_root.glob(f"*{suffix}"), key=lambda p: p.name)
-                for m in matches:
-                    if m.is_dir():
-                        sysfs_dir = m
-                        driver = _read_driver_name(m) or suffix.lstrip(".")
-                        break
-                if sysfs_dir is not None:
-                    break
-
-    if devnode is None:
-        for name in ("edgetpu-soc", "buenos", "abrolhos"):
-            cand = dev_dir / name
-            if cand.exists():
-                devnode = cand
-                break
-
-    drv_lc = (driver or "").lower()
-    sys_lc = sysfs_dir.name.lower() if sysfs_dir is not None else ""
-    dev_lc = devnode.name.lower() if devnode is not None else ""
-    if "buenos" in drv_lc or "buenos" in sys_lc or dev_lc == "buenos":
-        backend = "buenos"
-    elif "abrolhos" in drv_lc or "abrolhos" in sys_lc or dev_lc == "abrolhos":
-        backend = "abrolhos"
-    elif sysfs_dir is not None or devnode is not None:
-        backend = drv_lc or "edgetpu"
-
+    info = _hsys.discover_tpu_device(sysfs_root=sysfs_root, dev_root=dev_dir)
+    devnode = info["devnode"]
+    if devnode is not None and not devnode.exists():
+        devnode = None
     return {
-        "backend": backend,
-        "driver": driver,
+        "backend": info["backend"],
+        "driver": info["driver"],
         "devnode": devnode,
-        "sysfs_dir": sysfs_dir,
+        "sysfs_dir": info["sysfs_path"],
     }
 
 
@@ -412,20 +305,6 @@ def compute_tpu_delta(before: dict[str, Any], after: dict[str, Any]) -> dict[str
     }
 
 
-def _parse_kv_file(path: pathlib.Path) -> dict[str, str]:
-    out: dict[str, str] = {}
-    text = _read_text(path)
-    if not text:
-        return out
-    for raw in text.splitlines():
-        line = raw.strip()
-        if not line or line.startswith("#") or "=" not in line:
-            continue
-        k, v = line.split("=", 1)
-        out[k.strip()] = v.strip().strip('"').strip("'")
-    return out
-
-
 def detect_device_identity(
     *,
     device_conf: pathlib.Path = DEFAULT_DEVICE_CONF,
@@ -433,9 +312,9 @@ def detect_device_identity(
     vendor_build_prop: pathlib.Path = DEFAULT_VENDOR_BUILD_PROP,
 ) -> dict[str, str]:
     """Detect Android property identity (`platform`, `device`, `soc_model`, `sdk_int`)."""
-    dconf = _parse_kv_file(device_conf)
-    bcfg = _parse_kv_file(bootconfig)
-    vprop = _parse_kv_file(vendor_build_prop)
+    dconf = _hsys.parse_device_conf(device_conf)
+    bcfg = _hsys.parse_bootconfig(bootconfig)
+    vprop = _hsys.parse_build_prop(vendor_build_prop)
 
     codename = (
         dconf.get("DEVICE_CODENAME")
@@ -545,6 +424,37 @@ def download_verified_file(
         raise
 
 
+def _copy_zip_member_checked(
+    archive_path: pathlib.Path,
+    norm_member: str,
+    dst_fh: Any,
+    *,
+    max_bytes: int,
+) -> str:
+    with zipfile.ZipFile(archive_path, "r") as zf:
+        try:
+            info = zf.getinfo(norm_member)
+        except KeyError as exc:
+            raise RuntimeError(f"archive {archive_path.name} missing member {norm_member}") from exc
+        if info.file_size > max_bytes:
+            raise RuntimeError(
+                f"member {norm_member} exceeds safety limit ({info.file_size} > {max_bytes} bytes)"
+            )
+        h = hashlib.sha256()
+        copied = 0
+        with zf.open(info, "r") as src_fh:
+            while True:
+                chunk = src_fh.read(1024 * 1024)
+                if not chunk:
+                    break
+                copied += len(chunk)
+                if copied > max_bytes:
+                    raise RuntimeError(f"member {norm_member} exceeded {max_bytes} bytes during extraction")
+                dst_fh.write(chunk)
+                h.update(chunk)
+    return h.hexdigest()
+
+
 def extract_verified_zip_member(
     archive_path: pathlib.Path,
     member_name: str,
@@ -592,30 +502,9 @@ def extract_verified_zip_member(
             if tmp_rel is None:
                 raise RuntimeError(f"failed to allocate temporary extraction file in {parent_dir}")
             with os.fdopen(tmp_fd, "wb") as dst_fh:
-                with zipfile.ZipFile(archive_path, "r") as zf:
-                    try:
-                        info = zf.getinfo(norm_member)
-                    except KeyError as exc:
-                        raise RuntimeError(f"archive {archive_path.name} missing member {norm_member}") from exc
-                    if info.file_size > max_bytes:
-                        raise RuntimeError(
-                            f"member {norm_member} exceeds safety limit ({info.file_size} > {max_bytes} bytes)"
-                        )
-                    h = hashlib.sha256()
-                    copied = 0
-                    with zf.open(info, "r") as src_fh:
-                        while True:
-                            chunk = src_fh.read(1024 * 1024)
-                            if not chunk:
-                                break
-                            copied += len(chunk)
-                            if copied > max_bytes:
-                                raise RuntimeError(f"member {norm_member} exceeded {max_bytes} bytes during extraction")
-                            dst_fh.write(chunk)
-                            h.update(chunk)
+                actual = _copy_zip_member_checked(archive_path, norm_member, dst_fh, max_bytes=max_bytes)
                 dst_fh.flush()
                 os.fchmod(dst_fh.fileno(), 0o644)
-            actual = h.hexdigest()
             if expected_member_sha256 and actual.lower() != expected_member_sha256.lower():
                 raise RuntimeError(
                     f"SHA-256 mismatch for extracted {norm_member}: "
@@ -637,28 +526,7 @@ def extract_verified_zip_member(
     tmp_path = pathlib.Path(tmp_name)
     try:
         with os.fdopen(tmp_fd, "wb") as dst_fh:
-            with zipfile.ZipFile(archive_path, "r") as zf:
-                try:
-                    info = zf.getinfo(norm_member)
-                except KeyError as exc:
-                    raise RuntimeError(f"archive {archive_path.name} missing member {norm_member}") from exc
-                if info.file_size > max_bytes:
-                    raise RuntimeError(
-                        f"member {norm_member} exceeds safety limit ({info.file_size} > {max_bytes} bytes)"
-                    )
-                h = hashlib.sha256()
-                copied = 0
-                with zf.open(info, "r") as src_fh:
-                    while True:
-                        chunk = src_fh.read(1024 * 1024)
-                        if not chunk:
-                            break
-                        copied += len(chunk)
-                        if copied > max_bytes:
-                            raise RuntimeError(f"member {norm_member} exceeded {max_bytes} bytes during extraction")
-                        dst_fh.write(chunk)
-                        h.update(chunk)
-        actual = h.hexdigest()
+            actual = _copy_zip_member_checked(archive_path, norm_member, dst_fh, max_bytes=max_bytes)
         if expected_member_sha256 and actual.lower() != expected_member_sha256.lower():
             raise RuntimeError(
                 f"SHA-256 mismatch for extracted {norm_member}: "
@@ -733,52 +601,9 @@ def check_runtime_assets(
     }
 
 
-def _check_trusted_dir_stat(st: os.stat_result, path: pathlib.Path, *, allow_sticky: bool) -> None:
-    if os.name != "posix":
-        return
-    expected_uid = int(os.geteuid()) if hasattr(os, "geteuid") else 0
-    if st.st_uid != expected_uid:
-        raise PermissionError(f"untrusted owner uid={st.st_uid} on {path} (expected uid={expected_uid})")
-    if (st.st_mode & 0o022) != 0:
-        if allow_sticky and stat.S_ISDIR(st.st_mode) and bool(st.st_mode & stat.S_ISVTX):
-            return
-        raise PermissionError(f"untrusted group/world-writable mode {stat.S_IMODE(st.st_mode):#o} on {path}")
-
-
 def _ensure_safe_asset_dir(path: pathlib.Path, *, mode: int = 0o755) -> pathlib.Path:
     """Create or verify a root/owner-trusted asset directory without following symlinks."""
-    if ".." in path.parts:
-        raise PermissionError(f"refusing parent traversal ('..') in asset path {path}")
-    abs_path = path if path.is_absolute() else pathlib.Path(os.path.normpath(os.path.join(os.getcwd(), str(path))))
-    check_anc_trust = os.name == "posix" and hasattr(os, "geteuid") and os.geteuid() == 0
-    cur = pathlib.Path(abs_path.anchor) if abs_path.anchor else pathlib.Path(".")
-    parts = abs_path.parts[1 if abs_path.anchor else 0 :]
-    for idx, part in enumerate(parts):
-        cur = cur / part
-        is_leaf = idx == len(parts) - 1
-        try:
-            st = os.lstat(cur)
-        except FileNotFoundError:
-            cur.mkdir(mode=mode)
-            st = os.lstat(cur)
-        if stat.S_ISLNK(st.st_mode):
-            raise PermissionError(f"refusing symlinked asset path component: {cur}")
-        if not stat.S_ISDIR(st.st_mode):
-            raise PermissionError(f"refusing non-directory asset path component: {cur}")
-        if check_anc_trust:
-            _check_trusted_dir_stat(st, cur, allow_sticky=not is_leaf)
-    if os.name == "posix":
-        flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
-        dfd = os.open(abs_path, flags)
-        try:
-            st = os.fstat(dfd)
-            if not stat.S_ISDIR(st.st_mode):
-                raise PermissionError(f"asset path is not a directory: {abs_path}")
-            _check_trusted_dir_stat(st, abs_path, allow_sticky=False)
-            os.fchmod(dfd, mode)
-        finally:
-            os.close(dfd)
-    return abs_path
+    return _load_bionic_helper().ensure_trusted_dir(path, mode=mode, parents=True)
 
 
 def install_runtime_assets(
@@ -1000,7 +825,6 @@ def build_worker_ld_library_path(
 
 def _prepare_worker_invocation(
     args: argparse.Namespace,
-    worker_args: list[str],
     *,
     require_dispatch: bool = True,
 ) -> tuple[Any, pathlib.Path, pathlib.Path, pathlib.Path, dict[str, pathlib.Path]]:
@@ -1040,6 +864,31 @@ def _prepare_worker_invocation(
             verify_sha256(ap["dispatch_so"], DISPATCH_SO_SHA256, label=DISPATCH_SO_RELPATH.name)
 
     return bio, runtime_dir, worker, shim_dir, ap
+
+
+@contextlib.contextmanager
+def _worker_session(
+    args: argparse.Namespace,
+    *,
+    require_dispatch: bool = True,
+) -> Iterator[tuple[pathlib.Path, pathlib.Path, dict[str, str]]]:
+    bio, runtime_dir, worker, shim_dir, ap = _prepare_worker_invocation(
+        args, require_dispatch=require_dispatch
+    )
+    with bio.use_runtime(runtime_dir, auto_setup=True) as paths:
+        warn_fn = getattr(bio, "warn_android_compat_sysctls", None)
+        if callable(warn_fn):
+            warn_fn("lm-ctl")
+        ld_library_path = build_worker_ld_library_path(
+            bio,
+            runtime_dir,
+            shim_dir,
+            ap,
+            include_dispatch=require_dispatch,
+            paths=paths,
+        )
+        env = build_worker_env(dict(os.environ), ld_library_path, verbose=bool(args.verbose))
+        yield pathlib.Path(paths["linker"]), worker, env
 
 
 def _common_engine_flags(args: argparse.Namespace, ap: dict[str, pathlib.Path]) -> list[str]:
@@ -1086,24 +935,9 @@ def _run_worker_json(
     *,
     require_dispatch: bool = True,
 ) -> dict[str, Any]:
-    bio, runtime_dir, worker, shim_dir, ap = _prepare_worker_invocation(
-        args, worker_args, require_dispatch=require_dispatch
-    )
-    with bio.use_runtime(runtime_dir, auto_setup=True) as paths:
-        warn_fn = getattr(bio, "warn_android_compat_sysctls", None)
-        if callable(warn_fn):
-            warn_fn("lm-ctl")
-        ld_library_path = build_worker_ld_library_path(
-            bio,
-            runtime_dir,
-            shim_dir,
-            ap,
-            include_dispatch=require_dispatch,
-            paths=paths,
-        )
-        env = build_worker_env(dict(os.environ), ld_library_path, verbose=bool(args.verbose))
+    with _worker_session(args, require_dispatch=require_dispatch) as (linker, worker, env):
         proc = subprocess.run(
-            [str(paths["linker"]), str(worker), *worker_args],
+            [str(linker), str(worker), *worker_args],
             env=env,
             capture_output=True,
             text=True,
@@ -1118,6 +952,17 @@ def _run_worker_json(
     if not lines:
         raise RuntimeError("LM worker produced empty output")
     return json.loads(lines[-1])
+
+
+def _print_bench_summary(bench: dict[str, Any], stream: Any = sys.stderr) -> None:
+    if not bench:
+        return
+    print(
+        f"[lm] init={bench.get('init_time_s')}s ttft={bench.get('ttft_s')}s "
+        f"prefill={bench.get('prefill_tokens')} tok ({bench.get('prefill_tokens_per_sec')} tok/s) "
+        f"decode={bench.get('decode_tokens')} tok ({bench.get('decode_tokens_per_sec')} tok/s)",
+        file=stream,
+    )
 
 
 def _print_tpu_delta_line(tpu_delta: dict[str, Any], stream: Any = sys.stderr) -> None:
@@ -1337,33 +1182,18 @@ def _run_generate_stream(
     tpu_sysfs: pathlib.Path | None,
 ) -> int:
     include_dispatch = args.backend == "npu"
-    bio, runtime_dir, worker, shim_dir, ap = _prepare_worker_invocation(
-        args, worker_args, require_dispatch=include_dispatch
-    )
     before = read_tpu_sysfs_snapshot(tpu_sysfs)
     done_event: dict[str, Any] | None = None
     chunks: list[str] = []
 
-    with bio.use_runtime(runtime_dir, auto_setup=True) as paths:
-        warn_fn = getattr(bio, "warn_android_compat_sysctls", None)
-        if callable(warn_fn):
-            warn_fn("lm-ctl")
-        ld_library_path = build_worker_ld_library_path(
-            bio,
-            runtime_dir,
-            shim_dir,
-            ap,
-            include_dispatch=include_dispatch,
-            paths=paths,
-        )
-        env = build_worker_env(dict(os.environ), ld_library_path, verbose=bool(args.verbose))
+    with _worker_session(args, require_dispatch=include_dispatch) as (linker, worker, env):
         err_file = None if args.verbose else tempfile.TemporaryFile(mode="w+t", encoding="utf-8", errors="replace")
         proc: subprocess.Popen[str] | None = None
         rc = -1
         stderr_out = ""
         try:
             proc = subprocess.Popen(
-                [str(paths["linker"]), str(worker), *worker_args],
+                [str(linker), str(worker), *worker_args],
                 env=env,
                 stdout=subprocess.PIPE,
                 stderr=None if args.verbose else err_file,
@@ -1426,25 +1256,15 @@ def _run_generate_stream(
         if chunks and not chunks[-1].endswith("\n"):
             sys.stdout.write("\n")
             sys.stdout.flush()
-        bench = (done_event or {}).get("benchmark") or {}
-        if bench:
-            print(
-                f"[lm] init={bench.get('init_time_s')}s ttft={bench.get('ttft_s')}s "
-                f"prefill={bench.get('prefill_tokens')} tok ({bench.get('prefill_tokens_per_sec')} tok/s) "
-                f"decode={bench.get('decode_tokens')} tok ({bench.get('decode_tokens_per_sec')} tok/s)",
-                file=sys.stderr,
-            )
+        _print_bench_summary((done_event or {}).get("benchmark") or {}, stream=sys.stderr)
         _print_tpu_delta_line(tpu_delta, stream=sys.stderr)
     return 0
 
 
-def cmd_generate(args: argparse.Namespace) -> int:
+def _build_generate_worker_args(args: argparse.Namespace) -> tuple[pathlib.Path, list[str]]:
     model_path = pathlib.Path(args.model).resolve()
     if not model_path.is_file():
         raise FileNotFoundError(f"model file not found: {model_path}")
-    if not args.prompt and not args.prompt_file:
-        raise ValueError("either --prompt or --prompt-file is required")
-
     ap = runtime_asset_paths(pathlib.Path(args.assets_dir))
     worker_args = ["generate", str(model_path), *_common_engine_flags(args, ap)]
     if args.prompt_file:
@@ -1454,20 +1274,34 @@ def cmd_generate(args: argparse.Namespace) -> int:
         worker_args.extend(["--prompt-file", str(pf)])
     else:
         worker_args.extend(["--prompt", args.prompt])
+    return model_path, worker_args
 
+
+def _run_single_turn_with_tpu(
+    args: argparse.Namespace,
+    worker_args: list[str],
+    tpu_sysfs: pathlib.Path | None,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    before = read_tpu_sysfs_snapshot(tpu_sysfs)
+    data = _run_worker_json(args, worker_args, require_dispatch=(args.backend == "npu"))
+    after = read_tpu_sysfs_snapshot(tpu_sysfs)
+    tpu_delta = compute_tpu_delta(before, after)
+    if "text" not in data:
+        data["text"] = extract_response_text(data.get("response_json"))
+    data["tpu_telemetry"] = tpu_delta
+    return data, tpu_delta
+
+
+def cmd_generate(args: argparse.Namespace) -> int:
+    if not args.prompt and not args.prompt_file:
+        raise ValueError("either --prompt or --prompt-file is required")
+    _model_path, worker_args = _build_generate_worker_args(args)
     tpu = discover_tpu_device()
     if args.stream and not args.raw:
         worker_args.append("--stream")
         return _run_generate_stream(args, worker_args, tpu["sysfs_dir"])
 
-    before = read_tpu_sysfs_snapshot(tpu["sysfs_dir"])
-    data = _run_worker_json(args, worker_args, require_dispatch=(args.backend == "npu"))
-    after = read_tpu_sysfs_snapshot(tpu["sysfs_dir"])
-    tpu_delta = compute_tpu_delta(before, after)
-
-    if "text" not in data:
-        data["text"] = extract_response_text(data.get("response_json"))
-    data["tpu_telemetry"] = tpu_delta
+    data, tpu_delta = _run_single_turn_with_tpu(args, worker_args, tpu["sysfs_dir"])
 
     if args.json:
         print(json.dumps(data, indent=2))
@@ -1476,42 +1310,16 @@ def cmd_generate(args: argparse.Namespace) -> int:
         sys.stdout.write(text)
         if text and not text.endswith("\n"):
             sys.stdout.write("\n")
-        bench = data.get("benchmark") or {}
-        if bench and not args.no_benchmark:
-            print(
-                f"[lm] init={bench.get('init_time_s')}s ttft={bench.get('ttft_s')}s "
-                f"prefill={bench.get('prefill_tokens')} tok ({bench.get('prefill_tokens_per_sec')} tok/s) "
-                f"decode={bench.get('decode_tokens')} tok ({bench.get('decode_tokens_per_sec')} tok/s)",
-                file=sys.stderr,
-            )
+        if not args.no_benchmark:
+            _print_bench_summary(data.get("benchmark") or {}, stream=sys.stderr)
         _print_tpu_delta_line(tpu_delta, stream=sys.stderr)
     return 0
 
 
 def cmd_bench(args: argparse.Namespace) -> int:
-    model_path = pathlib.Path(args.model).resolve()
-    if not model_path.is_file():
-        raise FileNotFoundError(f"model file not found: {model_path}")
-
-    ap = runtime_asset_paths(pathlib.Path(args.assets_dir))
-    worker_args = ["generate", str(model_path), *_common_engine_flags(args, ap)]
-    if args.prompt_file:
-        pf = pathlib.Path(args.prompt_file).resolve()
-        if not pf.is_file():
-            raise FileNotFoundError(f"prompt file not found: {pf}")
-        worker_args.extend(["--prompt-file", str(pf)])
-    else:
-        worker_args.extend(["--prompt", args.prompt])
-
+    model_path, worker_args = _build_generate_worker_args(args)
     tpu = discover_tpu_device()
-    before = read_tpu_sysfs_snapshot(tpu["sysfs_dir"])
-    data = _run_worker_json(args, worker_args, require_dispatch=(args.backend == "npu"))
-    after = read_tpu_sysfs_snapshot(tpu["sysfs_dir"])
-    tpu_delta = compute_tpu_delta(before, after)
-
-    if "text" not in data:
-        data["text"] = extract_response_text(data.get("response_json"))
-    data["tpu_telemetry"] = tpu_delta
+    data, tpu_delta = _run_single_turn_with_tpu(args, worker_args, tpu["sysfs_dir"])
     data["model"] = str(model_path)
 
     npu_verified = True
@@ -1565,25 +1373,9 @@ def cmd_serve(args: argparse.Namespace) -> int:
     if args.stream:
         worker_args.append("--stream")
 
-    include_dispatch = args.backend == "npu"
-    bio, runtime_dir, worker, shim_dir, ap = _prepare_worker_invocation(
-        args, worker_args, require_dispatch=include_dispatch
-    )
-    with bio.use_runtime(runtime_dir, auto_setup=True) as paths:
-        warn_fn = getattr(bio, "warn_android_compat_sysctls", None)
-        if callable(warn_fn):
-            warn_fn("lm-ctl")
-        ld_library_path = build_worker_ld_library_path(
-            bio,
-            runtime_dir,
-            shim_dir,
-            ap,
-            include_dispatch=include_dispatch,
-            paths=paths,
-        )
-        env = build_worker_env(dict(os.environ), ld_library_path, verbose=bool(args.verbose))
+    with _worker_session(args, require_dispatch=(args.backend == "npu")) as (linker, worker, env):
         proc = subprocess.run(
-            [str(paths["linker"]), str(worker), *worker_args],
+            [str(linker), str(worker), *worker_args],
             env=env,
             check=False,
         )
@@ -1597,32 +1389,16 @@ def cmd_chat(args: argparse.Namespace) -> int:
     ap = runtime_asset_paths(pathlib.Path(args.assets_dir))
     worker_args = ["serve", str(model_path), *_common_engine_flags(args, ap), "--stream"]
 
-    include_dispatch = args.backend == "npu"
-    bio, runtime_dir, worker, shim_dir, ap = _prepare_worker_invocation(
-        args, worker_args, require_dispatch=include_dispatch
-    )
     tpu = discover_tpu_device()
     last_bench: dict[str, Any] = {}
     last_tpu: dict[str, Any] = {}
 
-    with bio.use_runtime(runtime_dir, auto_setup=True) as paths:
-        warn_fn = getattr(bio, "warn_android_compat_sysctls", None)
-        if callable(warn_fn):
-            warn_fn("lm-ctl")
-        ld_library_path = build_worker_ld_library_path(
-            bio,
-            runtime_dir,
-            shim_dir,
-            ap,
-            include_dispatch=include_dispatch,
-            paths=paths,
-        )
-        env = build_worker_env(dict(os.environ), ld_library_path, verbose=bool(args.verbose))
+    with _worker_session(args, require_dispatch=(args.backend == "npu")) as (linker, worker, env):
         err_file = None if args.verbose else tempfile.TemporaryFile(mode="w+t", encoding="utf-8", errors="replace")
         proc: subprocess.Popen[str] | None = None
         try:
             proc = subprocess.Popen(
-                [str(paths["linker"]), str(worker), *worker_args],
+                [str(linker), str(worker), *worker_args],
                 env=env,
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
@@ -1665,8 +1441,9 @@ def cmd_chat(args: argparse.Namespace) -> int:
                     proc.stdin.write("RESET\n")
                     proc.stdin.flush()
                     rline = proc.stdout.readline()
-                    if rline:
-                        print("[conversation reset]", file=sys.stderr)
+                    if not rline:
+                        raise RuntimeError("LM worker closed stdout unexpectedly during /reset")
+                    print("[conversation reset]", file=sys.stderr)
                     continue
 
                 before = read_tpu_sysfs_snapshot(tpu["sysfs_dir"])

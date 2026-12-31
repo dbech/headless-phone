@@ -4,24 +4,23 @@
 from __future__ import annotations
 
 import contextlib
-import importlib.machinery
-import importlib.util
 import io
 import json
 import os
 import pathlib
+import sys
 import tempfile
 import unittest
 from unittest import mock
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
-SCRIPT_PATH = REPO_ROOT / "rootfs" / "overlay" / "usr" / "local" / "bin" / "display-ctl"
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
 
-_loader = importlib.machinery.SourceFileLoader("headless_display_ctl", str(SCRIPT_PATH))
-_spec = importlib.util.spec_from_file_location("headless_display_ctl", SCRIPT_PATH, loader=_loader)
-assert _spec and _spec.loader
-dctl = importlib.util.module_from_spec(_spec)
-_spec.loader.exec_module(dctl)
+from tests._helpers import load_script_module
+
+SCRIPT_PATH = REPO_ROOT / "rootfs" / "overlay" / "usr" / "local" / "bin" / "display-ctl"
+dctl = load_script_module(SCRIPT_PATH, "headless_display_ctl")
 
 
 class TestDisplayCtl(unittest.TestCase):
@@ -117,15 +116,18 @@ class TestDisplayCtl(unittest.TestCase):
                 self.assertIn(want, err)
 
     def test_on_reports_a_panel_it_cannot_bring_back(self) -> None:
-        bl, _ = self._tablet()
+        bl, fb = self._tablet()
         self._connector("disabled")
         (bl / "bl_power").write_text("4\n", encoding="utf-8")
+        (fb / "blank").write_text("4\n", encoding="utf-8")
         for argv in (("on",), ("on", "--brightness", "50"), ("brightness", "50")):
             with self.subTest(argv=argv):
                 rc, _, err = self._run(*argv)
                 self.assertEqual(rc, 1)
                 self.assertIn("card0-DSI-1", err)
                 self.assertEqual(self._read(bl / "bl_power"), "4")
+                # BUG149: fb0/blank must not be mutated before live output validation fails
+                self.assertEqual(self._read(fb / "blank"), "4")
 
     def test_no_display_is_an_error_except_for_status(self) -> None:
         self.assertEqual(self._run("status")[0], 0)
@@ -136,8 +138,11 @@ class TestDisplayCtl(unittest.TestCase):
         self.assertFalse(self.off_log.exists())
 
     def test_unknown_backlight_and_missing_root(self) -> None:
-        bl, _ = self._tablet()
+        bl, fb = self._tablet()
+        (fb / "blank").write_text("4\n", encoding="utf-8")
         self.assertEqual(self._run("on", "--device", "nope")[0], 1)
+        # BUG149: invalid --device must not mutate fb0/blank before raising DisplayError
+        self.assertEqual(self._read(fb / "blank"), "4")
         with mock.patch.object(dctl.os, "geteuid", return_value=1000), mock.patch.object(
             dctl, "_write_sysfs", side_effect=PermissionError(13, "Permission denied")
         ):

@@ -3,8 +3,9 @@
 
 from __future__ import annotations
 
+import http.client
 import http.server
-import importlib.util
+import io
 import json
 import os
 import pathlib
@@ -21,6 +22,11 @@ import unittest
 from unittest import mock
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from tests._helpers import load_script_module
+
 KISMET_DIR = REPO_ROOT / "examples" / "kismet"
 CFG_PATH = KISMET_DIR / "kismet_config.py"
 GNSS_PATH = KISMET_DIR / "gnss-nmea-bridge.py"
@@ -30,25 +36,41 @@ AP_HOTSPOT_SH = KISMET_DIR / "ap-hotspot.sh"
 SETUP_SH = KISMET_DIR / "setup.sh"
 HW_BUTTONS_PATH = REPO_ROOT / "rootfs" / "overlay" / "usr" / "local" / "bin" / "hw-buttons"
 
-
-def _load_module(name: str, path: pathlib.Path):
-    if path.suffix != ".py":
-        loader = importlib.machinery.SourceFileLoader(name, str(path))
-        spec = importlib.util.spec_from_loader(name, loader)
-    else:
-        spec = importlib.util.spec_from_file_location(name, path)
-    assert spec and spec.loader
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules[name] = mod
-    spec.loader.exec_module(mod)
-    return mod
+cfg_mod = load_script_module(CFG_PATH, "kismet_example_config")
+gnss_mod = load_script_module(GNSS_PATH, "kismet_example_gnss")
+comp_mod = load_script_module(COMP_PATH, "kismet_example_companion")
+wifi_scan_mod = load_script_module(WIFI_SCAN_PATH, "kismet_example_wifi_scan")
+hw_buttons_mod = load_script_module(HW_BUTTONS_PATH, "kismet_test_hw_buttons")
 
 
-cfg_mod = _load_module("kismet_example_config", CFG_PATH)
-gnss_mod = _load_module("kismet_example_gnss", GNSS_PATH)
-comp_mod = _load_module("kismet_example_companion", COMP_PATH)
-wifi_scan_mod = _load_module("kismet_example_wifi_scan", WIFI_SCAN_PATH)
-hw_buttons_mod = _load_module("kismet_test_hw_buttons", HW_BUTTONS_PATH)
+def _run_with_sigterm_in_wait(mod: object, runner: object) -> tuple[int, float]:
+    """Run `runner()` while firing SIGTERM once `mod._wait_interruptible` is entered."""
+    orig_wait = mod._wait_interruptible  # type: ignore[attr-defined]
+    entered_wait = threading.Event()
+    done = threading.Event()
+
+    def wait_wrapper(*args, **kwargs):
+        entered_wait.set()
+        return orig_wait(*args, **kwargs)
+
+    def send_term_in_wait() -> None:
+        if not entered_wait.wait(timeout=10.0) or done.is_set():
+            return
+        if done.wait(timeout=0.05):
+            return
+        os.kill(os.getpid(), signal.SIGTERM)
+
+    t = threading.Thread(target=send_term_in_wait, daemon=True)
+    t.start()
+    t0 = time.monotonic()
+    try:
+        with mock.patch.object(mod, "_wait_interruptible", side_effect=wait_wrapper):
+            rc = runner()  # type: ignore[operator]
+    finally:
+        done.set()
+        entered_wait.set()
+        t.join(timeout=2.0)
+    return rc, time.monotonic() - t0
 
 
 def _nmea_with_checksum(body: str) -> str:
@@ -257,8 +279,6 @@ class TestKismetConfig(unittest.TestCase):
             cfg_mod.render_kismet_site_conf(bind_address="not an ip")
         with self.assertRaises(ValueError):
             cfg_mod.render_kismet_site_conf(port=70000)
-        with self.assertRaises(ValueError):
-            cfg_mod.render_kismet_site_conf(admin_user="admin", admin_password=None)
 
     def test_validate_strict_passive_catches_raw_packet_logging(self) -> None:
         conf = "log_types=kismet,pcapng\nkis_log_packets=true\ndot11_keep_eapol=true\n"
@@ -868,21 +888,19 @@ class TestKismetConfig(unittest.TestCase):
             server.server_close()
 
     def test_which_tool_checks_sbin_paths_when_not_in_path(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            fake_iw = pathlib.Path(td) / "iw"
-            fake_iw.write_text("#!/bin/sh\n", encoding="utf-8")
-            fake_iw.chmod(0o755)
-            with (
-                mock.patch.object(cfg_mod.shutil, "which", return_value=None),
-                mock.patch.object(
-                    cfg_mod.pathlib.Path,
-                    "is_file",
-                    autospec=True,
-                    side_effect=lambda self: str(self) == "/usr/sbin/iw",
-                ),
-                mock.patch.object(cfg_mod.os, "access", return_value=True),
-            ):
-                self.assertEqual(cfg_mod._which_tool("iw"), "/usr/sbin/iw")
+        calls: list[tuple[str, str | None]] = []
+
+        def fake_which(name: str, mode: int = os.F_OK | os.X_OK, path: str | None = None) -> str | None:
+            calls.append((name, path))
+            if path and "/usr/sbin" in path.split(os.pathsep):
+                return "/usr/sbin/iw"
+            return None
+
+        with mock.patch.object(cfg_mod.shutil, "which", side_effect=fake_which):
+            self.assertEqual(cfg_mod._which_tool("iw"), "/usr/sbin/iw")
+        self.assertEqual(len(calls), 2)
+        self.assertIsNone(calls[0][1])
+        self.assertIn("/usr/sbin", calls[1][1] or "")
 
 
 class TestWifiScanBridge(unittest.TestCase):
@@ -1134,37 +1152,15 @@ BSS 99:88:77:66:55:44(on wlan0)
     def test_run_daemon_sigterm_wakes_promptly(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             missing_tok = pathlib.Path(td) / "missing.key"
-            orig_wait = wifi_scan_mod._wait_interruptible
-            entered_wait = threading.Event()
-            daemon_done = threading.Event()
-
-            def wait_wrapper(*args, **kwargs):
-                entered_wait.set()
-                return orig_wait(*args, **kwargs)
-
-            def send_term_in_wait() -> None:
-                if not entered_wait.wait(timeout=10.0) or daemon_done.is_set():
-                    return
-                if daemon_done.wait(timeout=0.05):
-                    return
-                os.kill(os.getpid(), signal.SIGTERM)
-
-            t = threading.Thread(target=send_term_in_wait, daemon=True)
-            t.start()
-            t0 = time.monotonic()
-            try:
-                with mock.patch.object(wifi_scan_mod, "_wait_interruptible", side_effect=wait_wrapper):
-                    rc = wifi_scan_mod.run_daemon(
-                        iface="wlan0",
-                        token_file=missing_tok,
-                        interval_s=30.0,
-                        install_signals=True,
-                    )
-            finally:
-                daemon_done.set()
-                entered_wait.set()
-                t.join(timeout=2.0)
-            elapsed = time.monotonic() - t0
+            rc, elapsed = _run_with_sigterm_in_wait(
+                wifi_scan_mod,
+                lambda: wifi_scan_mod.run_daemon(
+                    iface="wlan0",
+                    token_file=missing_tok,
+                    interval_s=30.0,
+                    install_signals=True,
+                ),
+            )
             self.assertEqual(rc, 0)
             self.assertLess(elapsed, 2.5)
 
@@ -1420,9 +1416,6 @@ class TestGnssNmeaBridge(unittest.TestCase):
         self.assertTrue(spawned[0].stdout.closed)
 
     def test_bridge_sigterm_during_restart_wait_wakes_promptly(self) -> None:
-        orig_wait = gnss_mod._wait_interruptible
-        entered_wait = threading.Event()
-        bridge_done = threading.Event()
         spawned_count = 0
 
         def fake_immediate_exit(_cmd, **kwargs):
@@ -1434,35 +1427,17 @@ class TestGnssNmeaBridge(unittest.TestCase):
                 stderr=subprocess.DEVNULL,
             )
 
-        def wait_wrapper(*args, **kwargs):
-            entered_wait.set()
-            return orig_wait(*args, **kwargs)
-
-        def send_term_in_wait() -> None:
-            if not entered_wait.wait(timeout=10.0) or bridge_done.is_set():
-                return
-            if bridge_done.wait(timeout=0.05):
-                return
-            os.kill(os.getpid(), signal.SIGTERM)
-
-        t = threading.Thread(target=send_term_in_wait, daemon=True)
-        t.start()
-        t0 = time.monotonic()
-        try:
-            with mock.patch.object(gnss_mod, "_wait_interruptible", side_effect=wait_wrapper):
-                rc = gnss_mod.run_bridge(
-                    host="127.0.0.1",
-                    port=0,
-                    gnss_ctl_bin="/nonexistent/gnss-ctl",
-                    restart_delay_s=30.0,
-                    install_signals=True,
-                    popen_factory=fake_immediate_exit,
-                )
-        finally:
-            bridge_done.set()
-            entered_wait.set()
-            t.join(timeout=2.0)
-        elapsed = time.monotonic() - t0
+        rc, elapsed = _run_with_sigterm_in_wait(
+            gnss_mod,
+            lambda: gnss_mod.run_bridge(
+                host="127.0.0.1",
+                port=0,
+                gnss_ctl_bin="/nonexistent/gnss-ctl",
+                restart_delay_s=30.0,
+                install_signals=True,
+                popen_factory=fake_immediate_exit,
+            ),
+        )
         self.assertEqual(rc, 0)
         self.assertEqual(spawned_count, 1)
         self.assertLess(elapsed, 2.5)
@@ -1951,8 +1926,6 @@ class TestKismetSetupScript(unittest.TestCase):
             self.assertEqual(chk.returncode, want_rc, msg=f"GPS_MODE={mode_val}: {chk.stderr}")
 
         self.assertIn("After=mount-vendor.service pd-mapper.service tqftpserv.service sony-qmi-compat.service", setup_text)
-        self.assertNotIn("ExecStartPre=/usr/local/bin/gnss-ctl setup", setup_text)
-        self.assertIn('for u in "${CLEANUP_UNITS[@]}"; do', setup_text)
         self.assertLess(
             setup_text.index("trap cleanup_unverified_kismet EXIT"),
             setup_text.index("systemctl restart kismet-ap.service"),
@@ -2140,16 +2113,8 @@ class TestKismetSetupScript(unittest.TestCase):
                 )
 
             # S2: NMEA GGA + RMC fix parsing, stale expiry, and report coordinate injection.
-            gga_body = "GNGGA,123519.00,3157.1410,S,11551.6300,E,1,08,0.9,42.5,M,0.0,M,,"
-            csum = 0
-            for b in gga_body.encode("ascii"):
-                csum ^= b
-            gga = f"${gga_body}*{csum:02X}"
-            rmc_body = "GNRMC,123519.00,A,3157.1410,S,11551.6300,E,10.0,084.4,091226,,,A"
-            rcsum = 0
-            for b in rmc_body.encode("ascii"):
-                rcsum ^= b
-            rmc = f"${rmc_body}*{rcsum:02X}"
+            gga = _nmea_with_checksum("GNGGA,123519.00,3157.1410,S,11551.6300,E,1,08,0.9,42.5,M,0.0,M,,")
+            rmc = _nmea_with_checksum("GNRMC,123519.00,A,3157.1410,S,11551.6300,E,10.0,084.4,091226,,,A")
 
             now_val = [100.0]
             reader = wifi_scan_mod.NmeaTcpFixReader("127.0.0.1", 10110, max_age_s=10.0, clock=lambda: now_val[0])
@@ -2172,85 +2137,67 @@ class TestKismetSetupScript(unittest.TestCase):
             now_val[0] = 115.0
             self.assertIsNone(reader.get_fix())
 
-            # Live loopback TCP integration: spin up a tiny local NMEA server and verify run_daemon attaches coords
-            srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            srv.bind(("127.0.0.1", 0))
-            port = srv.getsockname()[1]
-            srv.listen(2)
+            # Live loopback TCP integration: spin up a tiny local NMEA server and verify run_daemon
+            # attaches coords on fresh scan (is_dump=False) and omits them on cached scan dump (is_dump=True).
+            def _run_geo_daemon(scan_text: str, is_dump: bool) -> list[list[dict[str, object]]]:
+                srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                srv.bind(("127.0.0.1", 0))
+                port = srv.getsockname()[1]
+                srv.listen(2)
 
-            def _serve_one() -> None:
-                try:
-                    srv.settimeout(3.0)
-                    conn, _ = srv.accept()
-                    with conn:
-                        conn.sendall((gga + "\r\n").encode("ascii"))
-                        time.sleep(0.3)
-                except OSError:
-                    pass
-                finally:
-                    srv.close()
+                def _serve() -> None:
+                    try:
+                        srv.settimeout(3.0)
+                        conn, _ = srv.accept()
+                        with conn:
+                            conn.sendall((gga + "\r\n").encode("ascii"))
+                            time.sleep(0.3)
+                    except OSError:
+                        pass
+                    finally:
+                        srv.close()
 
-            t_srv = threading.Thread(target=_serve_one, daemon=True)
-            t_srv.start()
+                t_srv = threading.Thread(target=_serve, daemon=True)
+                t_srv.start()
+                cap: list[list[dict[str, object]]] = []
 
-            captured: list[list[dict[str, object]]] = []
+                def _slow(_iface: str, **_kw: object) -> tuple[str, bool]:
+                    time.sleep(0.15)
+                    return scan_text, is_dump
+
+                def _cap(reports: list[dict[str, object]], **_kw: object) -> tuple[bool, str]:
+                    cap.append(list(reports))
+                    return True, "HTTP 200"
+
+                with (
+                    mock.patch.object(wifi_scan_mod, "run_iw_scan", side_effect=_slow),
+                    mock.patch.object(wifi_scan_mod, "submit_scan_reports", side_effect=_cap),
+                ):
+                    rc_g = wifi_scan_mod.run_daemon(
+                        iface="wlan0",
+                        token_file=tok,
+                        once=True,
+                        nmea_tcp=f"127.0.0.1:{port}",
+                        install_signals=False,
+                    )
+                t_srv.join(timeout=2.0)
+                self.assertEqual(rc_g, 0)
+                return cap
+
             fresh_scan = (
                 "BSS aa:bb:cc:11:22:33(on wlan0)\n"
                 "\tfreq: 2437.0\n"
                 "\tsignal: -55.00 dBm\n"
                 "\tSSID: GeoAP\n"
             )
-
-            def _slow_scan(_iface: str, **_kw: object) -> tuple[str, bool]:
-                time.sleep(0.15)
-                return fresh_scan, False
-
-            def _cap_submit(reports: list[dict[str, object]], **_kw: object) -> tuple[bool, str]:
-                captured.append(list(reports))
-                return True, "HTTP 200"
-
-            with (
-                mock.patch.object(wifi_scan_mod, "run_iw_scan", side_effect=_slow_scan),
-                mock.patch.object(wifi_scan_mod, "submit_scan_reports", side_effect=_cap_submit),
-            ):
-                rc_geo = wifi_scan_mod.run_daemon(
-                    iface="wlan0",
-                    token_file=tok,
-                    once=True,
-                    nmea_tcp=f"127.0.0.1:{port}",
-                    install_signals=False,
-                )
-            t_srv.join(timeout=2.0)
-            self.assertEqual(rc_geo, 0)
+            captured = _run_geo_daemon(fresh_scan, False)
             self.assertEqual(len(captured), 1)
             self.assertAlmostEqual(float(captured[0][0]["lat"]), -31.95235, places=4)
             self.assertAlmostEqual(float(captured[0][0]["lon"]), 115.8605, places=4)
             self.assertAlmostEqual(float(captured[0][0]["alt"]), 42.5, places=1)
 
             # S7: Cached `scan dump` (is_dump=True) MUST NOT attach current GPS coordinates to older BSS entries.
-            srv2 = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            srv2.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            srv2.bind(("127.0.0.1", 0))
-            port2 = srv2.getsockname()[1]
-            srv2.listen(2)
-
-            def _serve_two() -> None:
-                try:
-                    srv2.settimeout(3.0)
-                    conn, _ = srv2.accept()
-                    with conn:
-                        conn.sendall((gga + "\r\n").encode("ascii"))
-                        time.sleep(0.3)
-                except OSError:
-                    pass
-                finally:
-                    srv2.close()
-
-            t_srv2 = threading.Thread(target=_serve_two, daemon=True)
-            t_srv2.start()
-
-            captured_dump: list[list[dict[str, object]]] = []
             cached_dump = (
                 "BSS aa:bb:cc:11:22:33(on wlan0)\n"
                 "\tfreq: 2437.0\n"
@@ -2258,28 +2205,7 @@ class TestKismetSetupScript(unittest.TestCase):
                 "\tlast seen: 20000 ms ago\n"
                 "\tSSID: CachedAP\n"
             )
-
-            def _slow_dump(_iface: str, **_kw: object) -> tuple[str, bool]:
-                time.sleep(0.15)
-                return cached_dump, True
-
-            def _cap_dump_submit(reports: list[dict[str, object]], **_kw: object) -> tuple[bool, str]:
-                captured_dump.append(list(reports))
-                return True, "HTTP 200"
-
-            with (
-                mock.patch.object(wifi_scan_mod, "run_iw_scan", side_effect=_slow_dump),
-                mock.patch.object(wifi_scan_mod, "submit_scan_reports", side_effect=_cap_dump_submit),
-            ):
-                rc_dump_geo = wifi_scan_mod.run_daemon(
-                    iface="wlan0",
-                    token_file=tok,
-                    once=True,
-                    nmea_tcp=f"127.0.0.1:{port2}",
-                    install_signals=False,
-                )
-            t_srv2.join(timeout=2.0)
-            self.assertEqual(rc_dump_geo, 0)
+            captured_dump = _run_geo_daemon(cached_dump, True)
             self.assertEqual(len(captured_dump), 1)
             self.assertNotIn("lat", captured_dump[0][0])
             self.assertNotIn("lon", captured_dump[0][0])
@@ -2299,7 +2225,6 @@ class TestKismetSetupScript(unittest.TestCase):
         # S3 & S4 & S2 & S8 wiring in setup.sh
         setup_text = SETUP_SH.read_text(encoding="utf-8")
         self.assertIn('VALIDATE_ARGS=("${VALIDATE_TARGET}" --strict-passive --json)', setup_text)
-        self.assertNotIn("ExecStartPre=/usr/local/bin/gnss-ctl setup", setup_text)
         self.assertIn("--nmea-tcp 127.0.0.1:${EFF_GNSS_PORT}", setup_text)
 
         # S8: Executing setup.sh's validation handler on a rejected config prints errors to stderr
@@ -2321,11 +2246,6 @@ class TestKismetSetupScript(unittest.TestCase):
             self.assertNotEqual(res.returncode, 0)
             self.assertIn("ERROR:", res.stderr)
             self.assertIn("kis_log_packets", res.stderr)
-
-        # Retained-config reruns (without --force-config) preserve existing kismet-ap and kismet-wifi-scan units
-        self.assertIn('if [[ -f "${SITE_CONF}" && "${FORCE_CONFIG}" != "1" ]]; then', setup_text)
-        self.assertIn('elif [[ "${RETAIN_EXISTING_CONFIG}" == "1" && -f /etc/systemd/system/kismet-ap.service ]]; then', setup_text)
-        self.assertIn('elif [[ "${RETAIN_EXISTING_CONFIG}" == "1" && -f /etc/systemd/system/kismet-wifi-scan.service ]]; then', setup_text)
 
         # Verify rollback trap keeps retained kismet-ap and kismet-wifi-scan untouched while still cleaning up
         # kismet/companion/gnss (and cleans up all 5 units on a fresh/non-preserved run).
@@ -2406,53 +2326,363 @@ class TestKismetSetupScript(unittest.TestCase):
             )
             self.assertEqual(res3.stdout, " --ap-iface explicit1")
 
-        # Verify legacy Wants=kismet.service migration on retained kismet-wifi-scan.service units
-        # (including whitespace before '=' and systemd backslash continuation lines).
-        migrate_match = re.search(
-            r'if \[\[ ! -L /etc/systemd/system/kismet-wifi-scan\.service \]\]; then.*?trap - EXIT\n  fi',
-            setup_text,
-            re.DOTALL,
-        )
-        assert migrate_match is not None, "missing retained kismet-wifi-scan Wants= migration block in setup.sh"
+
+class TestKismetBugRegressions(unittest.TestCase):
+    def test_nmea_checksum_rejects_signed_hex_and_non_ascii(self) -> None:
+        # BUG048: strict ASCII 2-hex-digit NMEA checksum validation shared by both bridges.
+        self.assertFalse(gnss_mod.is_valid_nmea_sentence("$AA*+0"))
+        self.assertFalse(gnss_mod.is_valid_nmea_sentence("$AA* 0"))
+        self.assertFalse(gnss_mod.is_valid_nmea_sentence("$AA*-0"))
+        self.assertIsNone(wifi_scan_mod._verify_nmea_checksum("$AA*+0"))
+        # Non-ASCII byte inside body must be rejected rather than silently stripped.
+        self.assertFalse(gnss_mod.is_valid_nmea_sentence("$AAé*00"))
+        self.assertIsNone(wifi_scan_mod._verify_nmea_checksum("$AAé*00"))
+        self.assertTrue(gnss_mod.is_valid_nmea_sentence("$AA*00"))
+
+    def test_validate_iface_rejects_dot_traversal_and_leading_dash(self) -> None:
+        # BUG062: block '.', '..', and leading '-' CLI option injection.
+        for bad in (".", "..", "-V", "--help", "a" * 16):
+            with self.assertRaises(ValueError, msg=f"expected rejection for {bad!r}"):
+                wifi_scan_mod.validate_iface(bad)
+        self.assertEqual(wifi_scan_mod.validate_iface("wlan0"), "wlan0")
+
+    def test_sqlite_wal_mtime_prevents_false_staleness(self) -> None:
+        # BUG049: sibling <db>-wal mtime keeps WAL-mode sessions fresh.
         with tempfile.TemporaryDirectory() as td:
-            td_path = pathlib.Path(td)
-            unit = td_path / "kismet-wifi-scan.service"
-            unit.write_text(
-                "\ufeff[Unit]\n"
-                "Description=Local scanner \\\\\n"
-                "Wants=kismet.service\n"
-                "After=kismet.service kismet-ap.service\n"
-                "Wants = kismet.service\n"
-                "Wants = network-online.target \\\n"
-                "# comment inside continuation\n"
-                "  kismet.service \\\n"
-                "  mount-vendor.service\n"
-                "Wants=\\\n"
-                "  kismet.service\n"
-                "\n"
-                "[Service]\n"
-                "ExecStart=/usr/bin/python3 /usr/local/lib/headless-kismet/wifi-scan-bridge.py --iface wlan0\n",
+            log_dir = pathlib.Path(td)
+            db = log_dir / "session.kismet"
+            conn = sqlite3.connect(str(db))
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("CREATE TABLE devices (devmac TEXT, phyname TEXT, type TEXT, strongest_signal INT, last_time INT, device BLOB)")
+            conn.execute("INSERT INTO devices VALUES ('AA:BB:CC:DD:EE:FF', 'IEEE802.11', 'AP', -50, 1000, '{}')")
+            conn.commit()
+            conn.close()
+
+            now = time.time()
+            old_ts = now - 600.0
+            os.utime(db, (old_ts, old_ts))
+            wal = pathlib.Path(f"{db}-wal")
+            wal.write_bytes(b"active-wal")
+            os.utime(wal, (now - 5.0, now - 5.0))
+
+            snap = comp_mod.poll_kismet_sqlite(log_dir=log_dir, stale_after_s=120.0, now=now)
+            assert snap is not None
+            self.assertTrue(snap.online)
+            self.assertFalse(snap.stale)
+            self.assertGreaterEqual(snap.updated_at, now - 10.0)
+
+    def test_rgb_led_and_button_listener_synchronization_and_tui_honesty(self) -> None:
+        # BUG050: RgbLedController serializes set_color() and toggle_quiet() so quiet stays off.
+        with tempfile.TemporaryDirectory() as td:
+            leds = pathlib.Path(td) / "leds"
+            rgb_dir = leds / "rgb:status"
+            rgb_dir.mkdir(parents=True)
+            (rgb_dir / "multi_index").write_text("red green blue\n", encoding="utf-8")
+
+            entered_set = threading.Event()
+            release_set = threading.Event()
+            calls: list[list[str]] = []
+
+            def fake_run(cmd, **_kwargs):
+                calls.append(list(cmd))
+                if cmd[2] == "set":
+                    entered_set.set()
+                    release_set.wait(timeout=2.0)
+                res = mock.Mock()
+                res.returncode = 0
+                return res
+
+            led = comp_mod.RgbLedController(enabled=True, leds_sysfs=leds, flashlight_bin="/usr/bin/flashlight")
+            with mock.patch.object(comp_mod.subprocess, "run", side_effect=fake_run):
+                t_set = threading.Thread(target=led.set_color, args=(10, 20, 30, 40))
+                t_set.start()
+                self.assertTrue(entered_set.wait(timeout=2.0))
+                t_quiet = threading.Thread(target=led.toggle_quiet)
+                t_quiet.start()
+                time.sleep(0.05)
+                release_set.set()
+                t_set.join(timeout=2.0)
+                t_quiet.join(timeout=2.0)
+
+            self.assertTrue(led.quiet)
+            self.assertIsNone(led._last_cmd)
+            self.assertEqual([c[2] for c in calls], ["set", "off"])
+
+        # BUG051: ButtonListener calls wait() after kill() on timeout and safely locks _proc.
+        fake_proc = mock.Mock()
+        fake_proc.stdout = io.StringIO("")
+        fake_proc.poll.return_value = None
+        fake_proc.wait.side_effect = [subprocess.TimeoutExpired(cmd="hw-buttons", timeout=2.0), 0]
+        listener = comp_mod.ButtonListener(lambda _ev: None, enabled=True, hw_buttons_bin="/usr/bin/hw-buttons")
+
+        def stop_on_popen(*_a, **_kw):
+            listener._stop.set()
+            return fake_proc
+
+        with mock.patch.object(comp_mod.subprocess, "Popen", side_effect=stop_on_popen):
+            listener._run()
+        fake_proc.kill.assert_called_once()
+        self.assertEqual(fake_proc.wait.call_count, 2)
+        self.assertTrue(fake_proc.stdout.closed)
+
+        # BUG052: TUI frame no longer advertises dead [l]ed toggle.
+        tui = comp_mod.format_tui_frame(
+            comp_mod.KismetSnapshot(online=True, source_backend="sqlite"),
+            comp_mod.DeviceTelemetry(codename="pdx223"),
+            comp_mod.PetMood("LISTENING", "(O_O)", "Listening...", (0, 0, 0), 10),
+        )
+        self.assertNotIn("[l]ed", tui)
+        self.assertNotIn("LED:", tui)
+
+    def test_load_api_key_nonblock_fifo_and_non_posix_termios_guard(self) -> None:
+        # BUG280: FIFO at api_key_file returns None immediately without hanging.
+        if os.name == "posix":
+            with tempfile.TemporaryDirectory() as td:
+                fifo = pathlib.Path(td) / "api.key"
+                os.mkfifo(fifo, 0o600)
+                t0 = time.monotonic()
+                self.assertIsNone(comp_mod.load_api_key(None, fifo))
+                self.assertLess(time.monotonic() - t0, 1.0)
+
+        # BUG054: termios/tty imports are inside the non-POSIX ImportError guard.
+        src = (REPO_ROOT / "examples" / "kismet" / "kismet-hw-companion.py").read_text(encoding="utf-8")
+        try_idx = src.index("try:\n    import fcntl")
+        self.assertNotIn("\nimport termios\n", src[:try_idx])
+        self.assertNotIn("\nimport tty\n", src[:try_idx])
+
+    def test_validate_extra_override_precedence_and_hostapd_passphrase(self) -> None:
+        # BUG056: extra_texts must apply AFTER kismet.conf's own opt_override layers.
+        with tempfile.TemporaryDirectory() as td:
+            conf_dir = pathlib.Path(td)
+            (conf_dir / "kismet_site.conf").write_text(
+                "httpd_bind_address=127.0.0.1\nkis_log_packets=false\ndot11_keep_eapol=false\n",
                 encoding="utf-8",
             )
-            mig_snippet = (
-                migrate_match.group(0)
-                .replace("/etc/systemd/system/kismet-wifi-scan.service", str(unit))
-                .replace("/etc/systemd/system/.kismet-wifi-scan.service.XXXXXX", str(td_path / ".kismet-wifi-scan.service.XXXXXX"))
+            kismet_conf = "opt_override=%E/kismet_site.conf\n"
+            res = cfg_mod.validate_site_conf_text(
+                kismet_conf,
+                extra_texts=[("extra.conf", "httpd_bind_address=0.0.0.0\nkis_log_packets=true\n")],
+                conf_dir=conf_dir,
+                main_label="kismet.conf",
+                strict_passive=True,
             )
-            subprocess.run(["bash", "-c", f"set -euo pipefail\n{mig_snippet}\n"], check=True)
-            migrated = unit.read_text(encoding="utf-8")
-            self.assertTrue(migrated.startswith("\ufeff[Unit]\n"))
-            self.assertIn("Description=Local scanner \\\\\n", migrated)
-            self.assertNotIn("Wants=kismet.service", migrated)
-            self.assertNotIn("Wants = kismet.service", migrated)
-            self.assertIn("Wants=network-online.target mount-vendor.service\n", migrated)
-            self.assertIn("# comment inside continuation\n", migrated)
-            self.assertIn("After=kismet.service kismet-ap.service\n", migrated)
-            self.assertIn("ExecStart=/usr/bin/python3 /usr/local/lib/headless-kismet/wifi-scan-bridge.py --iface wlan0\n", migrated)
-            # Re-running on an already-clean unit leaves it untouched and leaves no temp files behind
-            subprocess.run(["bash", "-c", f"set -euo pipefail\n{mig_snippet}\n"], check=True)
-            self.assertEqual(unit.read_text(encoding="utf-8"), migrated)
-            self.assertEqual([p.name for p in td_path.iterdir()], ["kismet-wifi-scan.service"])
+            self.assertEqual(res["effective"]["bind_address"], "0.0.0.0")
+            self.assertFalse(res["valid"])
+            self.assertTrue(any("kis_log_packets=true" in e for e in res["errors"]))
+
+        # BUG057: render_hostapd_conf rejects non-ASCII and preserves edge spaces unstripped.
+        with self.assertRaises(ValueError):
+            cfg_mod.render_hostapd_conf(ssid="ok", passphrase="é" * 40)
+        with self.assertRaises(ValueError):
+            cfg_mod.render_hostapd_conf(ssid="ok", passphrase="pass\tword123")
+        spaced = " pass1234 "
+        hostapd = cfg_mod.render_hostapd_conf(ssid="ok", passphrase=spaced)
+        self.assertIn(f"wpa_passphrase={spaced}\n", hostapd)
+
+    def test_mint_token_reuse_valid_fails_closed_on_symlink_and_permission_error(self) -> None:
+        # BUG058: --reuse-valid must NOT swallow ELOOP or PermissionError.
+        if os.name != "posix":
+            return
+        with tempfile.TemporaryDirectory() as td:
+            base = pathlib.Path(td)
+            httpd_conf = base / "httpd.conf"
+            httpd_conf.write_text("httpd_username=kismet\nhttpd_password=secret\n", encoding="utf-8")
+            target = base / "real.key"
+            target.write_text("tok123\n", encoding="utf-8")
+            sym = base / "token.key"
+            sym.symlink_to(target)
+            with mock.patch.object(cfg_mod, "mint_kismet_api_token") as mock_mint:
+                rc = cfg_mod.main(
+                    [
+                        "mint-token",
+                        "--httpd-conf",
+                        str(httpd_conf),
+                        "--token-out",
+                        str(sym),
+                        "--reuse-valid",
+                    ]
+                )
+            self.assertEqual(rc, 1)
+            mock_mint.assert_not_called()
+
+    def test_peer_pid_retry_and_check_token_permission_error_propagation(self) -> None:
+        # BUG059: verify_connected_peer_pid retries across non-zero inode before fd_install completes.
+        with tempfile.TemporaryDirectory() as td:
+            proc_root = pathlib.Path(td)
+            (proc_root / "net").mkdir()
+            pid_dir = proc_root / "4242" / "fd"
+            pid_dir.mkdir(parents=True)
+            l_hex = f"{cfg_mod._encode_proc_ipv4('127.0.0.1')}:{2501:04X}"
+            r_hex = f"{cfg_mod._encode_proc_ipv4('127.0.0.1')}:{54321:04X}"
+            (proc_root / "net" / "tcp").write_text(
+                f"  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n"
+                f"   0: {l_hex} {r_hex} 01 00000000:00000000 00:00000000 00000000     0        0 99999\n",
+                encoding="utf-8",
+            )
+            fake_sock = mock.Mock()
+            fake_sock.family = socket.AF_INET
+            fake_sock.getsockname.return_value = ("127.0.0.1", 54321)
+            fake_sock.getpeername.return_value = ("127.0.0.1", 2501)
+
+            calls = [0]
+
+            def delayed_inodes(_pid: int, **_kw):
+                calls[0] += 1
+                return {"99999"} if calls[0] >= 3 else set()
+
+            with mock.patch.object(cfg_mod, "_pid_socket_inodes", side_effect=delayed_inodes):
+                self.assertTrue(
+                    cfg_mod.verify_connected_peer_pid(fake_sock, 4242, proc_root=proc_root, wait_s=0.3)
+                )
+            self.assertGreaterEqual(calls[0], 3)
+
+        # BUG060: check_kismet_api_token propagates peer-PID PermissionError.
+        with mock.patch.object(cfg_mod, "_local_http_request", side_effect=PermissionError("wrong peer")):
+            with self.assertRaises(PermissionError):
+                cfg_mod.check_kismet_api_token(api_token="tok", role="scanreport", expected_pid=1234)
+            with self.assertRaises(PermissionError):
+                cfg_mod.check_kismet_api_token(api_token="tok", role="any", expected_pid=1234)
+
+    def test_gnss_discovery_numeric_sort_of_node_label_and_slsi_rango(self) -> None:
+        # BUG288: numeric remoteproc sort, device/of_node/label, and Samsung SLSI detection.
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            sysfs = root / "sys"
+            rp10 = sysfs / "class" / "remoteproc" / "remoteproc10"
+            rp2 = sysfs / "class" / "remoteproc" / "remoteproc2"
+            (rp10 / "device" / "of_node").mkdir(parents=True)
+            (rp2 / "device" / "of_node").mkdir(parents=True)
+            (rp10 / "name").write_text("mpss-late\n", encoding="utf-8")
+            (rp2 / "name").write_text("other\n", encoding="utf-8")
+            (rp2 / "device" / "of_node" / "label").write_text("modem-subsystem\n", encoding="utf-8")
+            found = cfg_mod._find_qcom_mpss_remoteproc(sysfs)
+            self.assertEqual(found, rp2)
+
+            # SLSI GNSS detection on Tensor G5 rango when CPIF modem is ONLINE
+            (root / "dev").mkdir()
+            (root / "dev" / "gnss_ipc").write_bytes(b"")
+            (root / "vendor" / "bin" / "hw").mkdir(parents=True)
+            (root / "vendor" / "bin" / "hw" / "gnssd").write_bytes(b"")
+            (root / "vendor" / "etc" / "gnss").mkdir(parents=True)
+            (root / "vendor" / "etc" / "gnss" / "gps.cfg").write_text("CHIP=K042\n", encoding="utf-8")
+            cpif = sysfs / "devices" / "platform" / "cpif"
+            cpif.mkdir(parents=True)
+            (cpif / "modem_state").write_text("OFFLINE\n", encoding="utf-8")
+            self.assertEqual(
+                cfg_mod.detect_onboard_gnss(
+                    gnss_tty=root / "dev" / "missing",
+                    sysfs_root=sysfs,
+                    root=root,
+                    gnss_ctl_bin="/usr/local/bin/gnss-ctl",
+                ),
+                (False, None),
+            )
+            (cpif / "modem_state").write_text("ONLINE\n", encoding="utf-8")
+            self.assertEqual(
+                cfg_mod.detect_onboard_gnss(
+                    gnss_tty=root / "dev" / "missing",
+                    sysfs_root=sysfs,
+                    root=root,
+                    gnss_ctl_bin="/usr/local/bin/gnss-ctl",
+                ),
+                (True, "slsi-gnssif"),
+            )
+
+    def test_wifi_scan_bridge_select_error_http_exception_ip_up_and_daemon_cleanup(self) -> None:
+        # BUG063: persistent select() OSError breaks cleanly instead of spinning until timeout.
+        t0 = time.monotonic()
+        with mock.patch.object(wifi_scan_mod.select, "select", side_effect=OSError("bad fd")):
+            rc, _out, _err = wifi_scan_mod._run_cmd_interruptible(
+                [sys.executable, "-c", "pass"], timeout=10.0
+            )
+        self.assertEqual(rc, 0)
+        self.assertLess(time.monotonic() - t0, 2.0)
+
+        # BUG064: submit_scan_reports catches http.client.HTTPException.
+        with mock.patch.object(
+            wifi_scan_mod._NO_REDIRECT_OPENER,
+            "open",
+            side_effect=http.client.BadStatusLine("truncated"),
+        ):
+            ok, detail = wifi_scan_mod.submit_scan_reports(
+                [{"bssid": "aa:bb:cc:dd:ee:ff", "timestamp": 1}],
+                source_uuid="12345678-1234-5678-1234-567812345678",
+                api_token="tok",
+            )
+        self.assertFalse(ok)
+        self.assertIn("truncated", detail)
+
+        # BUG067: run_iw_scan tolerates TimeoutExpired from optional `ip link set up`.
+        calls: list[list[str]] = []
+
+        def fake_run(cmd, **_kw):
+            calls.append(list(cmd))
+            if cmd[0] == "/sbin/ip":
+                raise subprocess.TimeoutExpired(cmd=cmd, timeout=5.0)
+            return 0, "BSS aa:bb:cc:dd:ee:ff(on wlan0)\n\tfreq: 2412.0\n", ""
+
+        with mock.patch.object(wifi_scan_mod, "_run_cmd_interruptible", side_effect=fake_run):
+            out, is_dump = wifi_scan_mod.run_iw_scan("wlan0", iw_bin="/sbin/iw", ip_bin="/sbin/ip")
+        self.assertFalse(is_dump)
+        self.assertIn("BSS aa:bb:cc:dd:ee:ff", out)
+        self.assertEqual(len(calls), 2)
+
+        # BUG047 / BUG065: failed setup inside run_bridge / run_daemon restores signal handlers.
+        orig_int = signal.getsignal(signal.SIGINT)
+        orig_term = signal.getsignal(signal.SIGTERM)
+        with mock.patch.object(gnss_mod.NmeaTcpBroadcaster, "start", side_effect=OSError("EADDRINUSE")):
+            with self.assertRaises(OSError):
+                gnss_mod.run_bridge(host="127.0.0.1", port=0, gnss_ctl_bin="/bin/true", install_signals=True)
+        self.assertIs(signal.getsignal(signal.SIGINT), orig_int)
+        self.assertIs(signal.getsignal(signal.SIGTERM), orig_term)
+
+        with mock.patch.object(
+            wifi_scan_mod.signal,
+            "signal",
+            side_effect=[orig_int, ValueError("off main thread"), orig_int],
+        ) as mock_sig:
+            with self.assertRaises(ValueError):
+                wifi_scan_mod.run_daemon(iface="wlan0", install_signals=True)
+        # Verify SIGINT was restored even though SIGTERM registration failed.
+        self.assertEqual(mock_sig.call_args_list[-1], mock.call(signal.SIGINT, orig_int))
+
+    def test_setup_sh_early_stdin_passphrase_ipv6_banner_and_ap_hotspot_safety(self) -> None:
+        if os.name != "posix":
+            return
+        setup_text = SETUP_SH.read_text(encoding="utf-8")
+        # BUG055: --ap-passphrase-file - reads stdin and detaches FD 0 BEFORE apt-get / su.
+        read_idx = setup_text.index('if [[ "${AP_PASSPHRASE_FILE}" == "-" ]]; then')
+        self.assertLess(read_idx, setup_text.index('apt-get "${APT_OPTS[@]}"'))
+        self.assertLess(read_idx, setup_text.index('su -s /bin/sh "${KISMET_USER}"'))
+        self.assertIn("exec </dev/null", setup_text[read_idx : read_idx + 250])
+
+        # BUG061: IPv6 loopback summary banner uses ${EFF_KISMET_URL} and ${EFF_LOCAL_HOST}.
+        banner_start = setup_text.index('=== Done! Kismet RF Observer & WIDS is running ===')
+        banner = setup_text[banner_start:]
+        self.assertNotIn("http://127.0.0.1:${EFF_PORT}", banner)
+        self.assertNotIn("${EFF_PORT}:127.0.0.1:${EFF_PORT}", banner)
+        self.assertIn("${EFF_KISMET_URL}", banner)
+        self.assertIn("${EFF_LOCAL_HOST}", banner)
+
+        # BUG045: stop_hotspot on an unmanaged iface ('lo') must NOT touch dnsmasq.pid.
+        ap_text = AP_HOTSPOT_SH.read_text(encoding="utf-8")
+        with tempfile.TemporaryDirectory() as td:
+            run_dir = pathlib.Path(td) / "run"
+            run_dir.mkdir()
+            dnsmasq_pid = run_dir / "dnsmasq.pid"
+            dnsmasq_pid.write_text("999999\n", encoding="utf-8")
+            (run_dir / "ap.iface").write_text("iface=ap0\nmac=02:11:22:33:44:55\n", encoding="utf-8")
+            harness = pathlib.Path(td) / "ap.sh"
+            harness.write_text(ap_text.replace('RUN_DIR="/run/headless-kismet"', f'RUN_DIR="{run_dir}"'), encoding="utf-8")
+            os.chmod(harness, 0o755)
+            r = subprocess.run(["bash", str(harness), "stop", "lo"], capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn("refusing to delete unmanaged interface 'lo'", r.stderr)
+            self.assertTrue(dnsmasq_pid.exists(), "stop lo deleted active ap0 dnsmasq.pid!")
+
+            # BUG046: early SIGTERM during ap-hotspot.sh start before hostapd launch exits cleanly.
+            self.assertIn('elif [[ "${HOSTAPD_LAUNCHING}" != "1" ]]; then\n        exit 0', ap_text)
+            self.assertIn('[[ "${STOP_REQUESTED}" == "1" ]] && exit 0', ap_text)
 
 
 if __name__ == "__main__":

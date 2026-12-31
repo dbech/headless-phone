@@ -714,32 +714,160 @@ static errcode_t verify_seed_file(
  * ------------------------------------------------------------------------- */
 
 /*
+ * Open the staged ext4 image read-only and verify its declared filesystem geometry
+ * fits inside the staged backing image (rejecting truncated images before probing).
+ */
+static int open_ro_and_validate_geometry(ext2_filsys *out_fs) {
+    uint32_t sz_lo = 0, sz_hi = 0;
+    js_get_image_size(&sz_lo, &sz_hi);
+    uint64_t image_size = ((uint64_t)sz_hi << 32) | (uint64_t)sz_lo;
+    if (image_size < 2048u) {
+        set_err(
+            "Rootfs image is not a valid ext4 filesystem (image size %llu bytes is smaller than the ext4 superblock)",
+            (unsigned long long)image_size
+        );
+        return -1;
+    }
+
+    ext2_filsys fs = NULL;
+    errcode_t rc = ext2fs_open("/userdata.ext4", EXT2_FLAG_64BITS, 0, 0, opfs_io_manager, &fs);
+    if (rc) {
+        if (rc == EXT2_ET_SHORT_READ) {
+            set_err(
+                "Rootfs image ext4 filesystem geometry is truncated or inconsistent with image size (%llu bytes)",
+                (unsigned long long)image_size
+            );
+        } else {
+            set_err("Failed to open ext4 image: %ld", (long)rc);
+        }
+        return -1;
+    }
+
+    uint64_t total_blocks = (uint64_t)ext2fs_blocks_count(fs->super);
+    uint64_t blk_sz = (uint64_t)fs->blocksize;
+    if (total_blocks == 0 || blk_sz == 0 || total_blocks > UINT64_MAX / blk_sz ||
+        total_blocks * blk_sz > image_size) {
+        uint64_t fs_bytes = (blk_sz > 0 && total_blocks <= UINT64_MAX / blk_sz) ? total_blocks * blk_sz : 0;
+        set_err(
+            "Rootfs image ext4 filesystem geometry (%llu bytes, %llu x %u B blocks) is truncated or inconsistent with image size (%llu bytes)",
+            (unsigned long long)fs_bytes,
+            (unsigned long long)total_blocks,
+            (unsigned)fs->blocksize,
+            (unsigned long long)image_size
+        );
+        ext2fs_close_free(&fs);
+        return -1;
+    }
+
+    *out_fs = fs;
+    return 0;
+}
+
+/*
+ * Walk an absolute path without following symlinks at any component.
+ * Return codes:
+ *    0 = ok (regular file found; writes *out_ino and *out_inode)
+ *    1 = absent (genuine EXT2_ET_FILE_NOT_FOUND along valid directories)
+ *   -1 = invalid (trailing slash, intermediate component not a dir, or leaf not a regular file)
+ *   -3 = unreadable (corrupt directory/inode or I/O error)
+ */
+static int lookup_regular_file_nofollow(
+    ext2_filsys fs,
+    const char *path,
+    ext2_ino_t *out_ino,
+    struct ext2_inode *out_inode
+) {
+    if (!path || path[0] == '\0') return -3;
+
+    char *dir_buf = NULL;
+    if (ext2fs_get_mem(fs->blocksize, &dir_buf) != 0) {
+        set_err("Out of WASM heap allocating directory lookup buffer");
+        return -3;
+    }
+
+    ext2_ino_t cur_ino = EXT2_ROOT_INO;
+    const char *p = path;
+    int saw_component = 0;
+
+    while (*p != '\0') {
+        while (*p == '/') p++;
+        if (*p == '\0') {
+            /* Trailing slash denotes a directory, never a regular file (ENOTDIR). */
+            ext2fs_free_mem(&dir_buf);
+            return -1;
+        }
+        const char *seg = p;
+        while (*p != '\0' && *p != '/') p++;
+        size_t seg_len = (size_t)(p - seg);
+        if (seg_len == 0 || seg_len > 255) {
+            ext2fs_free_mem(&dir_buf);
+            return -1;
+        }
+        saw_component = 1;
+
+        struct ext2_inode dir_inode;
+        memset(&dir_inode, 0, sizeof(dir_inode));
+        errcode_t rc = ext2fs_read_inode(fs, cur_ino, &dir_inode);
+        if (rc) {
+            ext2fs_free_mem(&dir_buf);
+            return -3;
+        }
+        if (!LINUX_S_ISDIR(dir_inode.i_mode)) {
+            ext2fs_free_mem(&dir_buf);
+            return -1;
+        }
+
+        ext2_ino_t next_ino = 0;
+        rc = ext2fs_lookup(fs, cur_ino, seg, (int)seg_len, dir_buf, &next_ino);
+        if (rc == EXT2_ET_FILE_NOT_FOUND) {
+            ext2fs_free_mem(&dir_buf);
+            return 1;
+        }
+        if (rc != 0) {
+            ext2fs_free_mem(&dir_buf);
+            return -3;
+        }
+        cur_ino = next_ino;
+    }
+
+    ext2fs_free_mem(&dir_buf);
+    if (!saw_component) return -1;
+
+    struct ext2_inode leaf;
+    memset(&leaf, 0, sizeof(leaf));
+    if (ext2fs_read_inode(fs, cur_ino, &leaf) != 0) {
+        return -3;
+    }
+    if (!LINUX_S_ISREG(leaf.i_mode)) {
+        return -1;
+    }
+    if (out_ino) *out_ino = cur_ino;
+    if (out_inode) *out_inode = leaf;
+    return 0;
+}
+
+/*
  * Probe the ext4 rootfs image read-only for optional accelerator & Docker capabilities.
- * Accepts both current descriptive CLI names (tpu-ctl, mfc-encode, camera-ctl) and
- * legacy v0.2.0 names (headless-tpu.py, headless-mfc-encode.py, headless-camera.py),
- * and reports per-era presence bits so callers can reject mismatched archive pins.
+ * Accepts both current descriptive CLI names (tpu-ctl, mfc-encode, camera-ctl in /usr/local/bin
+ * or FHS /usr/bin) and legacy v0.2.0 names (headless-tpu.py, headless-mfc-encode.py,
+ * headless-camera.py), plus Tensor G5 WAVE6 VPU worker, and reports per-era presence bits so
+ * callers can reject mismatched archive pins.
  * Bitmask return (>= 0 on success, < 0 on error):
  *   bit 0  (1):    TPU CLI present (tpu-ctl OR headless-tpu.py)
  *   bit 1  (2):    MFC encode CLI present (mfc-encode OR headless-mfc-encode.py)
  *   bit 2  (4):    Camera CLI present (camera-ctl OR headless-camera.py)
  *   bit 3  (8):    /usr/libexec/docker/cli-plugins/docker-compose exists
  *   bit 4  (16):   /usr/bin/docker exists
- *   bit 5  (32):   /usr/local/bin/tpu-ctl exists (descriptive layout)
- *   bit 6  (64):   /usr/local/bin/mfc-encode exists (descriptive layout)
- *   bit 7  (128):  /usr/local/bin/camera-ctl exists (descriptive layout)
+ *   bit 5  (32):   /usr/local/bin/tpu-ctl OR /usr/bin/tpu-ctl exists (descriptive layout)
+ *   bit 6  (64):   /usr/local/bin/mfc-encode OR /usr/bin/mfc-encode exists (descriptive layout)
+ *   bit 7  (128):  /usr/local/bin/camera-ctl OR /usr/bin/camera-ctl exists (descriptive layout)
  *   bit 8  (256):  /usr/local/bin/headless-tpu.py exists (legacy v0.2.x layout)
  *   bit 9  (512):  /usr/local/bin/headless-mfc-encode.py exists (legacy v0.2.x layout)
  *   bit 10 (1024): /usr/local/bin/headless-camera.py exists (legacy v0.2.x layout)
+ *   bit 11 (2048): WAVE6 VPU worker exists (/usr/lib/headless-phone/vpu/ or /usr/local/lib/headless-vpu/)
  */
 static int probe_regular_file(ext2_filsys fs, const char *path) {
-    ext2_ino_t ino = 0;
-    if (ext2fs_namei(fs, EXT2_ROOT_INO, EXT2_ROOT_INO, path, &ino) == 0) {
-        struct ext2_inode inode;
-        if (ext2fs_read_inode(fs, ino, &inode) == 0 && LINUX_S_ISREG(inode.i_mode)) {
-            return 1;
-        }
-    }
-    return 0;
+    return lookup_regular_file_nofollow(fs, path, NULL, NULL) == 0 ? 1 : 0;
 }
 
 int32_t headless_probe_rootfs_capabilities(void) {
@@ -747,19 +875,20 @@ int32_t headless_probe_rootfs_capabilities(void) {
     initialize_ext2_error_table();
 
     ext2_filsys fs = NULL;
-    errcode_t rc = ext2fs_open("/userdata.ext4", EXT2_FLAG_64BITS, 0, 0, opfs_io_manager, &fs);
-    if (rc) {
-        set_err("Failed to open ext4 image for capability probe: %ld", (long)rc);
+    if (open_ro_and_validate_geometry(&fs) != 0) {
         return -1;
     }
 
     int32_t mask = 0;
-    int tpu_new = probe_regular_file(fs, "/usr/local/bin/tpu-ctl");
-    int mfc_new = probe_regular_file(fs, "/usr/local/bin/mfc-encode");
-    int cam_new = probe_regular_file(fs, "/usr/local/bin/camera-ctl");
+    int tpu_new = probe_regular_file(fs, "/usr/local/bin/tpu-ctl") || probe_regular_file(fs, "/usr/bin/tpu-ctl");
+    int mfc_new = probe_regular_file(fs, "/usr/local/bin/mfc-encode") || probe_regular_file(fs, "/usr/bin/mfc-encode");
+    int cam_new = probe_regular_file(fs, "/usr/local/bin/camera-ctl") || probe_regular_file(fs, "/usr/bin/camera-ctl");
     int tpu_old = probe_regular_file(fs, "/usr/local/bin/headless-tpu.py");
     int mfc_old = probe_regular_file(fs, "/usr/local/bin/headless-mfc-encode.py");
     int cam_old = probe_regular_file(fs, "/usr/local/bin/headless-camera.py");
+    int vpu_worker =
+        probe_regular_file(fs, "/usr/lib/headless-phone/vpu/headless-vpu-worker") ||
+        probe_regular_file(fs, "/usr/local/lib/headless-vpu/headless-vpu-worker");
 
     if (tpu_new || tpu_old) mask |= (1 << 0);
     if (mfc_new || mfc_old) mask |= (1 << 1);
@@ -772,9 +901,102 @@ int32_t headless_probe_rootfs_capabilities(void) {
     if (tpu_old) mask |= (1 << 8);
     if (mfc_old) mask |= (1 << 9);
     if (cam_old) mask |= (1 << 10);
+    if (vpu_worker) mask |= (1 << 11);
 
     ext2fs_close_free(&fs);
     return mask;
+}
+
+/*
+ * Read a small regular file from the staged ext4 image via libext2fs without following symlinks.
+ * Supports extent trees, direct/indirect blocks, inline_data, sparse holes, and unwritten extents.
+ * Return codes:
+ *    0 = ok (*out_len_ptr receives byte length, bytes copied to out_ptr)
+ *    1 = absent (path does not exist)
+ *   -1 = invalid (symlink, directory, special file, or non-directory ancestor)
+ *   -2 = oversized (regular file larger than max_bytes)
+ *   -3 = unreadable (corrupt directory/inode, short read, or I/O error)
+ */
+int32_t headless_read_regular_file(
+    const char *path_ptr,
+    uint32_t path_len,
+    uint8_t *out_ptr,
+    uint32_t max_bytes,
+    uint32_t *out_len_ptr
+) {
+    clear_err();
+    initialize_ext2_error_table();
+
+    if (!path_ptr || path_len == 0 || path_len >= 4096u || !out_len_ptr) {
+        set_err("Invalid arguments to headless_read_regular_file");
+        return -3;
+    }
+    *out_len_ptr = 0;
+
+    char path_buf[4096];
+    for (uint32_t i = 0; i < path_len; i++) {
+        if (path_ptr[i] == '\0') {
+            set_err("Path contains embedded NUL byte");
+            return -1;
+        }
+        path_buf[i] = path_ptr[i];
+    }
+    path_buf[path_len] = '\0';
+
+    ext2_filsys fs = NULL;
+    if (open_ro_and_validate_geometry(&fs) != 0) {
+        return -3;
+    }
+
+    ext2_ino_t ino = 0;
+    struct ext2_inode inode;
+    int status = lookup_regular_file_nofollow(fs, path_buf, &ino, &inode);
+    if (status != 0) {
+        ext2fs_close_free(&fs);
+        return status;
+    }
+
+    uint64_t fsize = EXT2_I_SIZE(&inode);
+    if (fsize > (uint64_t)max_bytes) {
+        ext2fs_close_free(&fs);
+        return -2;
+    }
+    if (fsize == 0) {
+        *out_len_ptr = 0;
+        ext2fs_close_free(&fs);
+        return 0;
+    }
+    if (!out_ptr) {
+        ext2fs_close_free(&fs);
+        return -3;
+    }
+
+    ext2_file_t e2_file = NULL;
+    errcode_t rc = ext2fs_file_open(fs, ino, 0, &e2_file);
+    if (rc) {
+        set_err("ext2fs_file_open failed for '%s': %ld", path_buf, (long)rc);
+        ext2fs_close_free(&fs);
+        return -3;
+    }
+
+    uint32_t want = (uint32_t)fsize;
+    uint32_t total_read = 0;
+    while (total_read < want) {
+        unsigned int got = 0;
+        rc = ext2fs_file_read(e2_file, out_ptr + total_read, want - total_read, &got);
+        if (rc || got == 0) {
+            ext2fs_file_close(e2_file);
+            ext2fs_close_free(&fs);
+            set_err("ext2fs_file_read failed for '%s' (rc=%ld, got=%u/%u)", path_buf, (long)rc, total_read, want);
+            return -3;
+        }
+        total_read += got;
+    }
+
+    ext2fs_file_close(e2_file);
+    ext2fs_close_free(&fs);
+    *out_len_ptr = total_read;
+    return 0;
 }
 
 /*
@@ -873,10 +1095,18 @@ int32_t headless_inject_nocloud_seed(
     }
 
     struct ext2_inode dir_inode;
+    memset(&dir_inode, 0, sizeof(dir_inode));
     rc = ext2fs_read_inode(fs, verify_dir, &dir_inode);
-    if (rc || dir_inode.i_mode != (uint16_t)(LINUX_S_IFDIR | 0700u) || dir_inode.i_uid != 0 || dir_inode.i_gid != 0) {
+    if (rc) {
+        set_err("Read-back verify failed: cannot stat /var/lib/cloud/seed/nocloud (rc=%ld)", (long)rc);
+        ext2fs_close_free(&fs);
+        return -11;
+    }
+    if (dir_inode.i_mode != (uint16_t)(LINUX_S_IFDIR | 0700u) ||
+        inode_uid(dir_inode) != 0 ||
+        inode_gid(dir_inode) != 0) {
         set_err("Read-back verify failed: /var/lib/cloud/seed/nocloud mode/owner invalid (0%o %u:%u)",
-                (unsigned)dir_inode.i_mode, (unsigned)dir_inode.i_uid, (unsigned)dir_inode.i_gid);
+                (unsigned)dir_inode.i_mode, (unsigned)inode_uid(dir_inode), (unsigned)inode_gid(dir_inode));
         ext2fs_close_free(&fs);
         return -11;
     }

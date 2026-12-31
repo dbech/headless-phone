@@ -3,6 +3,7 @@
 import json
 import os
 from pathlib import Path
+import re
 import shlex
 import subprocess
 import tempfile
@@ -37,9 +38,22 @@ def bash(script, *args):
 
 class ArchWorkflowTests(unittest.TestCase):
     def test_workflow_syntax_and_inputs(self):
-        for path in WORKFLOWS.glob("*.yml"):
+        sha_pin_re = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*@[0-9a-f]{40}$")
+        all_yaml_files = [*sorted(WORKFLOWS.glob("*.yml")), *sorted(ACTIONS.glob("*/action.yml"))]
+        for path in all_yaml_files:
             with self.subTest(path=path):
-                self.assertIn("jobs", yaml.safe_load(path.read_text(encoding="utf-8")))
+                doc = yaml.safe_load(path.read_text(encoding="utf-8"))
+                self.assertTrue("jobs" in doc or "runs" in doc, f"unexpected YAML structure in {path}")
+                step_lists = (
+                    [job.get("steps", []) for job in doc["jobs"].values()]
+                    if "jobs" in doc
+                    else [doc["runs"].get("steps", [])]
+                )
+                for steps in step_lists:
+                    for step in steps:
+                        uses = step.get("uses")
+                        if uses and not uses.startswith("./"):
+                            self.assertRegex(uses, sha_pin_re, f"unpinned external action in {path}: {uses}")
         # PyYAML treats the unquoted key "on" as True.
         from tools import distros as distro_registry
         inputs = WORKFLOW[True]["workflow_dispatch"]["inputs"]
@@ -50,11 +64,16 @@ class ArchWorkflowTests(unittest.TestCase):
         self.assertEqual(inputs["panel"]["default"], "")
         self.assertEqual(JOBS["kernel"]["env"]["INPUT_PANEL"], "${{ inputs.panel }}")
         scripts = [step["run"] for job in JOBS.values() for step in job["steps"] if "run" in step]
-        for action in (DISPATCH_ROOTFS_ACTION, DEBIAN_ROOTFS_ACTION, ARCH_ROOTFS_ACTION):
+        for action_yml in sorted(ACTIONS.glob("*/action.yml")):
+            action = yaml.safe_load(action_yml.read_text(encoding="utf-8"))
             scripts.extend(step["run"] for step in action["runs"]["steps"] if "run" in step)
         self.assertIn('PANEL="${INPUT_PANEL:-}"', "\n".join(scripts))
         result = bash("\n".join(scripts), "-n")
         self.assertEqual(result.returncode, 0, result.stderr.decode())
+        for sh_path in sorted(ACTIONS.glob("*/*.sh")):
+            with self.subTest(sh=sh_path):
+                chk = subprocess.run(["bash", "-n", str(sh_path)], capture_output=True)
+                self.assertEqual(chk.returncode, 0, chk.stderr.decode())
 
     def test_matrix_verification_gate(self):
         errors, statuses = profiles.validate_repo_devices(ROOT)
@@ -63,8 +82,7 @@ class ArchWorkflowTests(unittest.TestCase):
         self.assertEqual(arch_statuses, {"flame": "verified", "raven": "verified", "xun": "experimental"})
         # Prove the actual default assignment is visible to the verifier:
         # experimental Arch profiles (xun) are refused, while Arch-verified flame and
-        # raven pass the profile gate (ci.yml still keeps [] until complete GPL
-        # corresponding source publication is wired for public releases).
+        # raven pass the profile gate.
         for device, status in arch_statuses.items():
             with self.subTest(device=device), tempfile.TemporaryDirectory() as tmp:
                 ci = Path(tmp) / ".github/workflows/ci.yml"
@@ -79,9 +97,10 @@ class ArchWorkflowTests(unittest.TestCase):
                 else:
                     self.assertIn(f"unverified device '{device}'", "\n".join(errors))
 
-    def plan(self, device, distro, *, event="workflow_dispatch", ref="refs/heads/master", panel="", error=None,
-             script=PLAN):
+    def plan(self, device, distro, *, event="workflow_dispatch", ref="refs/heads/master", panel="",
+             package_sources="true", error=None, script=PLAN):
         env = dict(INPUT_PANEL=panel, INPUT_DEVICE=device, INPUT_DISTRO=distro, INPUT_BUILD_MODE="custom",
+                   INPUT_PACKAGE_SOURCES=package_sources,
                    GITHUB_EVENT_NAME=event, GITHUB_REF=ref, GITHUB_EVENT_BEFORE="")
         setup = "".join(f"{key}={shlex.quote(value)}\n" for key, value in env.items())
         setup += 'set -e\nGITHUB_OUTPUT="$(mktemp)"\ntrap \'rm -f "$GITHUB_OUTPUT"\' EXIT\n'
@@ -142,6 +161,13 @@ class ArchWorkflowTests(unittest.TestCase):
                 self.assertEqual(out["run_arch_build"], "true" if arch else "false")
         self.plan("pdx223", "arch", error="SUPPORTED_DISTROS")
         self.plan("xun", "unknown", error="unknown distro")
+        # BUG006: workflow_dispatch verification-only Arch builds (package_sources=false) route to rootfs-arch-verify.
+        for distro in ("arch", "all"):
+            with self.subTest(verify_only_distro=distro):
+                out = self.plan("raven", distro, package_sources="false")
+                self.assertEqual(out["run_arch_build"], "true")
+                self.assertEqual(out["package_sources"], "false")
+                self.assertEqual(json.loads(out["arch_devices"]), ["raven"])
 
     def test_automatic_arch_matrix_is_checked_when_it_runs(self):
         # The static check does not follow `read`; the check of the resolved list has to refuse it.
@@ -224,6 +250,7 @@ class ArchWorkflowTests(unittest.TestCase):
         fixture = textwrap.dedent(r"""
             set -euo pipefail
             repo="$PWD"
+            export GITHUB_WORKSPACE="$repo"
             tmp="$(mktemp -d)"
             trap 'rm -rf -- "$tmp"' EXIT
             cd "$tmp"
@@ -376,6 +403,7 @@ PY
             set -euo pipefail
             umask 022
             repo="$PWD"
+            export GITHUB_WORKSPACE="$repo"
             tmp="$(mktemp -d)"
             trap 'rm -rf -- "$tmp"' EXIT
             cd "$tmp"
@@ -393,10 +421,12 @@ PY
               install -m755 "$f" "root/usr/bin/$b"
             done
             install -m755 "$repo/packages/migrate/headless-migrate-pacman" root/usr/bin/headless-migrate-pacman
-            for lib in headless_bionic.py headless_bootctrl.py headless_bootimg.py; do
-              install -m644 "$repo/rootfs/overlay/usr/local/lib/$lib" "root/usr/lib/headless-phone/$lib"
+            for f in "$repo"/rootfs/overlay/usr/local/lib/headless_*.py; do
+              [[ -f "$f" ]] || continue
+              install -m644 "$f" "root/usr/lib/headless-phone/$(basename "$f")"
             done
             install -m644 "$repo/packages/migrate/headless_pacman_migrate.py" root/usr/lib/headless-phone/headless_pacman_migrate.py
+            install -m644 "$repo/packages/migrate/headless_migrate_common.py" root/usr/lib/headless-phone/headless_migrate_common.py
             install -m644 /dev/null root/etc/pacman.d/headless-phone.conf
             install -m644 /dev/null root/usr/share/pacman/keyrings/headless-phone.gpg
             install -m644 /dev/null root/usr/share/pacman/keyrings/headless-phone-trusted
@@ -506,6 +536,54 @@ PY
         leftover = "printf 'gcc\\t16-1\\n' >> out/xun/rootfs-arch/pacman-manifest-xun-arch.tsv\n"
         self.assertIn("build tools were left", run("xun", leftover + verify).stderr.decode())
         self.assertEqual(run("xun", "INSTALL_BTOP=0\n" + verify, "rm root/usr/bin/btop").returncode, 0)
+
+    def test_debian_shared_verify_catches_missing_sony_qmi_compat_and_retired_os_upgrade(self):
+        # BUG322: Debian verification derives daemons dynamically so sony-qmi-compat is enforced.
+        script_tpl = textwrap.dedent(r"""
+            set -euo pipefail
+            umask 022
+            repo="$PWD"
+            tmp="$(mktemp -d)"
+            trap 'rm -rf -- "$tmp"' EXIT
+            cd "$tmp"
+            mkdir -p root/{home/admin,etc/headless-phone,usr/bin,usr/sbin,usr/lib/headless-phone,usr/lib/systemd/journald.conf.d,usr/lib/systemd/logind.conf.d}
+            for f in "$repo"/rootfs/overlay/usr/local/bin/*; do
+              [[ -f "$f" ]] || continue
+              install -m755 "$f" "root/usr/bin/$(basename "$f")"
+            done
+            for f in "$repo"/rootfs/overlay/usr/local/sbin/*; do
+              [[ -f "$f" ]] || continue
+              b="$(basename "$f")"
+              case "$b" in os-upgrade|apt-repo-sync|pacman-repo-sync) continue ;; esac
+              install -m755 "$f" "root/usr/sbin/$b"
+            done
+            install -m755 "$repo/packages/migrate/headless-migrate-apt" root/usr/sbin/headless-migrate-apt
+            for f in "$repo"/rootfs/overlay/usr/local/lib/headless_*.py; do
+              [[ -f "$f" ]] || continue
+              install -m644 "$f" "root/usr/lib/headless-phone/$(basename "$f")"
+            done
+            install -m644 "$repo/packages/migrate/headless_apt_migrate.py" root/usr/lib/headless-phone/headless_apt_migrate.py
+            if [[ -f "$repo/packages/migrate/headless_migrate_common.py" ]]; then
+              install -m644 "$repo/packages/migrate/headless_migrate_common.py" root/usr/lib/headless-phone/headless_migrate_common.py
+            fi
+            install -m644 /dev/null root/usr/lib/systemd/journald.conf.d/90-headless-phone.conf
+            install -m644 /dev/null root/usr/lib/systemd/logind.conf.d/90-headless-phone.conf
+            echo admin > root/etc/headless-phone/factory-user
+            echo raven > root/etc/headless-phone/device
+            @MUTATE@
+            mkfs.ext4 -q -F -d root rootfs.ext4 16M
+            for field in uid gid; do debugfs -w -R "sif /home/admin $field 1000" rootfs.ext4; done
+            bash "$repo/.github/actions/scripts/verify-rootfs-image.sh" \
+              --distro debian --raw-img rootfs.ext4 --device raven --repo-root "$repo"
+        """)
+        ok = bash(script_tpl.replace("@MUTATE@", "true"))
+        self.assertEqual(ok.returncode, 0, ok.stderr.decode())
+        miss_qmi = bash(script_tpl.replace("@MUTATE@", "rm root/usr/sbin/sony-qmi-compat"))
+        self.assertNotEqual(miss_qmi.returncode, 0)
+        self.assertIn("/usr/sbin/sony-qmi-compat", miss_qmi.stderr.decode())
+        retired_ota = bash(script_tpl.replace("@MUTATE@", "install -m755 /dev/null root/usr/sbin/os-upgrade"))
+        self.assertNotEqual(retired_ota.returncode, 0)
+        self.assertIn("/usr/sbin/os-upgrade", retired_ota.stderr.decode())
 
 
 if __name__ == "__main__":

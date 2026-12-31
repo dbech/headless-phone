@@ -115,14 +115,6 @@
 #define VPU_DEC_WORK_BUF_SIZE                  0x280000UL /* 2.5 MiB */
 #define VPU_DEC_TEMP_BUF_SIZE                  0x900000UL /* 9 MiB */
 
-/* DMA-BUF sync ioctl (standard Linux UAPI) */
-#define DMA_BUF_IOCTL_SYNC                     0x40086200UL
-#define DMA_BUF_SYNC_READ                      (1ULL << 0)
-#define DMA_BUF_SYNC_WRITE                     (2ULL << 0)
-#define DMA_BUF_SYNC_RW                        (DMA_BUF_SYNC_READ | DMA_BUF_SYNC_WRITE)
-#define DMA_BUF_SYNC_START                     (0ULL << 2)
-#define DMA_BUF_SYNC_END                       (1ULL << 2)
-
 /* VPU_Init parameter (24 bytes, passed by value in AAPCS64 via x0) */
 typedef struct {
     uint32_t f0;

@@ -2,8 +2,6 @@
 """Redmi Pad SE (xun): panel variants, kernel patch series and the xun-firmware helper."""
 
 import contextlib
-import importlib.machinery
-import importlib.util
 import io
 import json
 import os
@@ -19,6 +17,10 @@ import unittest
 from unittest import mock
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
+if str(REPO) not in sys.path:
+    sys.path.insert(0, str(REPO))
+
+from tests._helpers import load_script_module
 XUN = REPO / "devices" / "xun"
 OVERLAY = XUN / "overlay"
 HELPER = OVERLAY / "usr/local/sbin/xun-firmware"
@@ -47,15 +49,7 @@ def fragment(path: pathlib.Path) -> dict[str, str]:
 
 
 def load_helper():
-    loader = importlib.machinery.SourceFileLoader("xun_firmware_shared", str(HELPER))
-    module = importlib.util.module_from_spec(importlib.util.spec_from_loader("xun_firmware_shared", loader))
-    # no __pycache__ in the overlay: it would end up in the image
-    old, sys.dont_write_bytecode = sys.dont_write_bytecode, True
-    try:
-        loader.exec_module(module)
-    finally:
-        sys.dont_write_bytecode = old
-    return module
+    return load_script_module(HELPER, "xun_firmware_shared")
 
 
 class PatchSeriesTest(unittest.TestCase):
@@ -148,8 +142,7 @@ class ProfileTest(unittest.TestCase):
 class BuildScriptTest(unittest.TestCase):
     def test_python_syntax(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            for path in (HELPER, pathlib.Path(__file__)):
-                py_compile.compile(str(path), cfile=f"{tmp}/out.pyc", doraise=True)
+            py_compile.compile(str(HELPER), cfile=f"{tmp}/out.pyc", doraise=True)
 
     def test_overlay_files(self) -> None:
         for path in filter(pathlib.Path.is_file, OVERLAY.rglob("*")):
@@ -235,6 +228,88 @@ class PanelBuildTest(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0)
                 self.assertRegex(result.stderr, r"ERROR: .*PANEL=")
                 self.assertFalse(boot.exists())
+
+    def test_header_v4_boot_shim_without_vendor_boot_merges_staged_modules_into_generic_ramdisk(self) -> None:
+        """BUG019: Header v4 BOOT_SHIM without vendor_boot merges Stage 1 modules into generic ramdisk."""
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        repo = pathlib.Path(tmp.name)
+        (repo / "initramfs").mkdir()
+        for name in ("build.sh", "init"):
+            shutil.copy(REPO / "initramfs" / name, repo / "initramfs" / name)
+        (repo / "kernel").symlink_to(REPO / "kernel")
+        (repo / "devices/testshim/shim").mkdir(parents=True)
+        shim_record = repo / "shim-rd.gz"
+        shim_build = repo / "devices/testshim/shim/build.sh"
+        shim_build.write_text(
+            f"#!/usr/bin/env bash\nset -euo pipefail\ncp \"$3\" '{shim_record}'\ncp \"$2\" \"$5\"\n",
+            encoding="utf-8",
+        )
+        shim_build.chmod(0o755)
+        (repo / "devices/testshim/modules.boot").write_text("stage1_drv.ko\n", encoding="utf-8")
+        (repo / "devices/testshim/device.env").write_text(
+            'DEVICE_CODENAME="testshim"\nKERNEL_BACKEND="mainline"\nBOOT_HEADER_VERSION="4"\n'
+            'HAS_INIT_BOOT="1"\nHAS_VENDOR_BOOT="0"\nHAS_VENDOR_KERNEL_BOOT="0"\nHAS_DTBO="0"\n'
+            'RAMDISK_COMPRESSION="gzip"\nBOOT_PARTITION_SIZE="67108864"\nINIT_BOOT_PARTITION_SIZE="8388608"\n'
+            'BOOT_SHIM="devices/testshim/shim"\nKERNEL_IMAGE="Image"\nKERNEL_CMDLINE=""\n'
+            f'ROOTFS_PARTITION="userdata"\nDTB_FILES="{HUAXING_DTB}"\n',
+            encoding="utf-8",
+        )
+        kver = "7.2.9-shimtest"
+        vm = f"{kver} SMP preempt mod_unload aarch64"
+        kernel = repo / "out/kernel"
+        (kernel / "dtbs/qcom").mkdir(parents=True)
+        (kernel / "kernel.release").write_text(f"{kver}\n", encoding="utf-8")
+        (kernel / "Image").write_bytes(vm.encode("ascii") + b"\x00" * 64)
+        (kernel / "dtbs" / HUAXING_DTB).write_bytes(b"DTB")
+        (kernel / "stage1_drv.ko").write_bytes(b"\x7fELFSTAGE1")
+
+        stub_bin = repo / "bin"
+        stub_bin.mkdir()
+        (stub_bin / "depmod").write_text(
+            "#!/usr/bin/env python3\n"
+            "import pathlib, sys\n"
+            "b = pathlib.Path(sys.argv[sys.argv.index('-b') + 1])\n"
+            "k = sys.argv[-1]\n"
+            "(b / 'lib/modules' / k / 'modules.dep').write_text('stage1_drv.ko:\\n', encoding='utf-8')\n",
+            encoding="utf-8",
+        )
+        (stub_bin / "depmod").chmod(0o755)
+        (stub_bin / "modinfo").write_text(f"#!/bin/sh\necho '{vm}'\n", encoding="utf-8")
+        (stub_bin / "modinfo").chmod(0o755)
+        mkbootimg = repo / "mkbootimg.py"
+        mkbootimg.write_text(
+            "import pathlib, sys\na = sys.argv\n"
+            "out = pathlib.Path(a[a.index('--output') + 1])\n"
+            "if '--ramdisk' in a:\n"
+            "    out.write_bytes(pathlib.Path(a[a.index('--ramdisk') + 1]).read_bytes())\n"
+            "else:\n"
+            "    out.write_bytes(b'BOOT')\n",
+            encoding="utf-8",
+        )
+        busybox = repo / "busybox"
+        busybox.write_text("#!/bin/sh\n", encoding="utf-8")
+        busybox.chmod(0o755)
+        env = {
+            **os.environ,
+            "PATH": f"{stub_bin}:{os.environ.get('PATH', '')}",
+            "OUT_DIR": str(repo / "out"),
+            "MKBOOTIMG": str(mkbootimg),
+            "UNPACK_BOOTIMG": "/nonexistent",
+            "BUSYBOX_ARM64": str(busybox),
+            "E2FSCK_ARM64": "",
+        }
+        res = subprocess.run(["bash", str(repo / "initramfs/build.sh"), "testshim"], env=env, capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        import gzip
+        shim_cpio = gzip.decompress(shim_record.read_bytes())
+        init_cpio = gzip.decompress((repo / "out/boot/init_boot.img").read_bytes())
+        for payload in (shim_cpio, init_cpio):
+            self.assertIn(f"lib/modules/{kver}/stage1_drv.ko".encode(), payload)
+            self.assertIn(b"lib/modules/modules.boot", payload)
+            self.assertIn(b"\x7fELFSTAGE1", payload)
+        self.assertFalse((repo / "out/boot/vendor_boot.img").exists())
+        self.assertFalse((repo / "out/boot/vendor_kernel_boot.img").exists())
 
 
 class XunFirmwareTest(unittest.TestCase):
@@ -537,6 +612,78 @@ class XunFirmwareTest(unittest.TestCase):
                 mv = self.mount_vendor(get_mount_entry=mock.Mock(return_value=("/dev/part", ["rw"])))
                 self.mod.mount_readonly(mv, "persist", self.tmp / "writable", "1.mmc")
             self.assertEqual(run.call_args.args[0][0], "umount")
+
+    def test_source_stamp_tracks_symlink_target_updates_and_rejects_escapes(self) -> None:
+        """BUG014: source_stamp() hashes resolved intra-partition symlink targets and rejects escapes."""
+        self.sensor_sources()
+        shared = self.write("dsp/shared/real.so", "v1", 1_600_000_010)
+        self.symlink("dsp/adsp/alias.so", shared)
+
+        stamp1 = self.mod.source_stamp("_a", self.tmp / "vendor", self.tmp / "dsp")
+        # Update the target in place (same symlink path, symlink metadata unchanged).
+        self.write("dsp/shared/real.so", "v2-longer", 1_600_000_099)
+        stamp2 = self.mod.source_stamp("_a", self.tmp / "vendor", self.tmp / "dsp")
+        self.assertNotEqual(stamp1["fingerprint"], stamp2["fingerprint"])
+
+        # Escaping symlink out of dsp partition must be rejected.
+        outside = self.write("outside/secret.so", "secret", 1_600_000_010)
+        self.symlink("dsp/adsp/escape.so", outside)
+        with self.assertRaisesRegex(RuntimeError, "leads out of"):
+            self.mod.source_stamp("_a", self.tmp / "vendor", self.tmp / "dsp")
+
+    def test_import_sensor_files_preserves_primary_error_when_umount_leaves_dir_busy(self) -> None:
+        """BUG013: failed umount / rmdir OSError in finally must not mask primary exception or abort cleanup."""
+        self.slot_sources()
+        state, run_dir = self.tmp / "state", self.tmp / "run"
+        run_dir.mkdir(exist_ok=True)
+        mounted_dirs: list[pathlib.Path] = []
+
+        def mount(_mv, partition, mountpoint, _boot_device) -> None:
+            mounted_dirs.append(mountpoint)
+            shutil.copytree(self.tmp / partition, mountpoint)
+
+        def run(command, **_kwargs):
+            if command[0] == "umount":
+                # Simulate persist umount succeeding while dsp umount fails (leaving files inside).
+                if pathlib.Path(command[1]).name == "persist":
+                    shutil.rmtree(command[1])
+                    pathlib.Path(command[1]).mkdir()
+                return subprocess.CompletedProcess(command, 1)
+            if command[0] == "chown":
+                raise RuntimeError("primary-chown-failure")
+            return subprocess.run(command, check=True)
+
+        fake = types.SimpleNamespace(run=run, CalledProcessError=subprocess.CalledProcessError)
+        err_buf = io.StringIO()
+        with (
+            mock.patch.object(self.mod, "VENDOR", self.tmp / "vendor"),
+            mock.patch.object(self.mod, "ADSP", state / "adsp"),
+            mock.patch.object(self.mod, "STAMP", state / ".stage-stamp.json"),
+            mock.patch.object(self.mod, "RUN", run_dir),
+            mock.patch.object(self.mod, "mount_readonly", mount),
+            mock.patch.object(self.mod, "subprocess", fake),
+            contextlib.redirect_stderr(err_buf),
+        ):
+            mv = self.mount_vendor(read_slot_suffix=mock.Mock(return_value="_a"))
+            with self.assertRaisesRegex(RuntimeError, "primary-chown-failure"):
+                self.mod.import_sensor_files(mv, "1.mmc")
+
+        # persist mountpoint was still cleaned up even though dsp rmdir failed with ENOTEMPTY!
+        persist_dir = next(p for p in mounted_dirs if p.name == "persist")
+        dsp_dir = next(p for p in mounted_dirs if p.name == "dsp")
+        self.assertFalse(persist_dir.exists())
+        self.assertTrue(dsp_dir.exists())
+        self.assertIn("failed to remove temporary mount dir", err_buf.getvalue())
+
+    def test_qcom_userspace_pkgbuilds_have_distinct_names(self) -> None:
+        """BUG319: xun and flame qcom-userspace PKGBUILDs do not collide on pkgname."""
+        xun_pb = (XUN / "arch/packages/qcom-userspace/PKGBUILD").read_text(encoding="utf-8")
+        flame_pb = (REPO / "devices/flame/arch/packages/qcom-userspace/PKGBUILD").read_text(encoding="utf-8")
+        xun_name = re.search(r"(?m)^pkgname=(\S+)$", xun_pb)
+        flame_name = re.search(r"(?m)^pkgname=(\S+)$", flame_pb)
+        self.assertIsNotNone(xun_name)
+        self.assertIsNotNone(flame_name)
+        self.assertNotEqual(xun_name.group(1), flame_name.group(1))
 
 
 if __name__ == "__main__":

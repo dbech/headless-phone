@@ -1,7 +1,7 @@
 # Userspace that the Pixel 4 modem DSP needs before Wi-Fi works: rmtfs, tqftpserv
 # and pd-mapper. None of it is in the Arch Linux ARM repositories, so it is one
 # local package. Keep the shared commits in step with devices/xun/arch.
-pkgname=headless-qcom-userspace
+pkgname=headless-qcom-userspace-flame
 pkgver=1
 pkgrel=1
 pkgdesc='rmtfs, tqftpserv, pd-mapper and qrtr for Qualcomm phones'
@@ -11,7 +11,7 @@ license=(BSD-3-Clause)
 depends=(glibc systemd-libs xz zstd)
 makedepends=(git meson systemd)
 provides=(qrtr rmtfs tqftpserv pd-mapper)
-conflicts=(qrtr rmtfs tqftpserv pd-mapper)
+conflicts=(qrtr rmtfs tqftpserv pd-mapper headless-qcom-userspace)
 options=(!debug)
 source=(
   'git+https://github.com/linux-msm/qrtr.git#commit=29e36ae164389580a0f8ea7a7fdb728140ae978d'

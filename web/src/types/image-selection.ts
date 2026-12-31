@@ -1,4 +1,5 @@
 import { rootfsForDistro, type ReleaseSummary } from "../api/releases";
+import { getRequiredBootPartitionSpecs } from "../fastboot/guardrails";
 import type { VbmetaInspection } from "../fastboot/vbmeta";
 import { DEFAULT_DISTRO, DISTRO_LABELS, type Distro, type DeviceProfile } from "./devices";
 
@@ -233,11 +234,7 @@ export function imageSelectionProblem(
   const local = selection.local;
   const hasBoot =
     Boolean(local.bootBundleFile) ||
-    (Boolean(local.bootImgFile) &&
-      (!device.hasInitBoot || Boolean(local.initBootImgFile)) &&
-      (!device.hasVendorBoot || Boolean(local.vendorBootImgFile)) &&
-      (!device.hasVendorKernelBoot || Boolean(local.vendorKernelBootImgFile)) &&
-      (!device.hasDtbo || Boolean(local.dtboImgFile)));
+    getRequiredBootPartitionSpecs(device).every((spec) => Boolean(local[spec.localFileKey]));
   if (!hasBoot) return "Select a boot bundle or the complete set of boot images.";
   if (!selection.bootOnly) {
     if (!local.userdataFile) return "Select a rootfs image, or choose boot images only.";

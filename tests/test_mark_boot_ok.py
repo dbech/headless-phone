@@ -4,13 +4,12 @@
 from __future__ import annotations
 
 import hashlib
-import importlib.machinery
-import importlib.util
 import json
 import os
 import pathlib
 import struct
 import subprocess
+import sys
 import tempfile
 import unittest
 import uuid
@@ -18,54 +17,40 @@ import zlib
 from unittest import mock
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
-SCRIPT_PATH = REPO_ROOT / "rootfs" / "overlay" / "usr" / "local" / "sbin" / "mark-boot-ok"
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+from tests._helpers import (  # noqa: E402
+    assemble_gpt_disk,
+    load_script_module,
+    make_devinfo_bytes,
+)
 
-if os.name == "posix":
-    _loader = importlib.machinery.SourceFileLoader("headless_mark_boot_ok", str(SCRIPT_PATH))
-    _spec = importlib.util.spec_from_file_location("headless_mark_boot_ok", SCRIPT_PATH, loader=_loader)
-    assert _spec and _spec.loader
-    hmb = importlib.util.module_from_spec(_spec)
-    _spec.loader.exec_module(hmb)
-else:
-    hmb = None
+SCRIPT_PATH = REPO_ROOT / "rootfs" / "overlay" / "usr" / "local" / "sbin" / "mark-boot-ok"
+hmb = load_script_module(SCRIPT_PATH, "headless_mark_boot_ok") if os.name == "posix" else None
 
 
 def make_fake_abl_elf(payload: bytes, *, elf64: bool = False, pad_to: int = 16384) -> tuple[bytes, str]:
     """Build a minimal signed-style little-endian ELF32/ELF64 image and return (padded_part, exact_elf_sha256)."""
     if not elf64:
-        phoff = 52
-        phentsize = 32
-        phnum = 2
-        seg1_off = 0x1000
+        phoff, phentsize, phnum, seg1_off = 52, 32, 2, 0x1000
         elf_end = seg1_off + len(payload)
         raw = bytearray(elf_end)
         raw[0:4] = b"\x7fELF"
-        raw[4] = 1  # ELFCLASS32
-        raw[5] = 1  # ELFDATA2LSB
-        raw[6] = 1  # EV_CURRENT
+        raw[4], raw[5], raw[6] = 1, 1, 1
         struct.pack_into("<I", raw, 28, phoff)
         struct.pack_into("<HH", raw, 42, phentsize, phnum)
-        # PHDR 0: header + phdrs
         struct.pack_into("<IIIII", raw, phoff, 0, 0, 0, 0, phoff + phentsize * phnum)
-        # PHDR 1: payload segment
         struct.pack_into("<IIIII", raw, phoff + phentsize, 1, seg1_off, 0, 0, len(payload))
         raw[seg1_off:elf_end] = payload
     else:
-        phoff = 64
-        phentsize = 56
-        phnum = 2
-        seg1_off = 0x1000
+        phoff, phentsize, phnum, seg1_off = 64, 56, 2, 0x1000
         elf_end = seg1_off + len(payload)
         raw = bytearray(elf_end)
         raw[0:4] = b"\x7fELF"
-        raw[4] = 2  # ELFCLASS64
-        raw[5] = 1  # ELFDATA2LSB
-        raw[6] = 1  # EV_CURRENT
+        raw[4], raw[5], raw[6] = 2, 1, 1
         struct.pack_into("<Q", raw, 32, phoff)
         struct.pack_into("<HH", raw, 54, phentsize, phnum)
-        # PHDR 0: header + phdrs
         struct.pack_into("<IIQQQQ", raw, phoff, 0, 0, 0, 0, 0, phoff + phentsize * phnum)
-        # PHDR 1: payload segment
         struct.pack_into("<IIQQQQ", raw, phoff + phentsize, 1, 5, seg1_off, 0, 0, len(payload))
         raw[seg1_off:elf_end] = payload
     exact_sha = hashlib.sha256(bytes(raw)).hexdigest()
@@ -82,56 +67,46 @@ def make_fake_xbl_mbn_v7(
     slack_only: bool = False,
     pad_to: int = 32768,
 ) -> tuple[bytes, str]:
-    """Build a realistic Qualcomm ELF64 + MBN v7 SHA-384 hash-table XBL image and return (padded_bytes, exact_elf_sha256)."""
-    phoff = 64
-    phentsize = 56
-    phnum = 3  # phdr[0]=ehdr+phdrs (PT_NULL), phdr[1]=PT_LOAD code/rodata, phdr[2]=MBN v7 hash seg
-    seg1_off = 0x1000
+    """Build a realistic Qualcomm ELF64 + MBN v7 SHA-384 hash-table XBL image."""
+    phoff, phentsize, phnum = 64, 56, 3
+    seg1_off, seg2_off = 0x1000, 0x2000
     seg1_payload = bytearray(0x1000)
     if not slack_only:
         seg1_payload[0x100 : 0x100 + len(version_bytes)] = version_bytes
-    seg2_off = 0x2000
 
-    # Build ehdr + phdrs first (phdr[2] filesz includes 512B header/meta + 144B hash table + 256B sig/cert region)
-    htbl_off = 512  # 40B fixed MBN v7 hdr + 24 common + 224 qti + 224 oem
+    htbl_off = 512
     htbl_sz = phnum * 48
     sig_cert_sz = 256
     hseg_sz = htbl_off + htbl_sz + sig_cert_sz
-
     elf_end = seg2_off + hseg_sz
     raw = bytearray(elf_end)
     raw[0:4] = b"\x7fELF"
-    raw[4], raw[5], raw[6] = 2, 1, 1  # ELF64, LE, EV_CURRENT
+    raw[4], raw[5], raw[6] = 2, 1, 1
     struct.pack_into("<Q", raw, 32, phoff)
     struct.pack_into("<HH", raw, 54, phentsize, phnum)
-    # phdr[0]: ELF header + program headers
     ph0_sz = phoff + phentsize * phnum
     struct.pack_into("<IIQQQQQQ", raw, phoff + 0 * phentsize, 0, 0x07000000, 0, 0, 0, ph0_sz, ph0_sz, 0)
-    # phdr[1]: PT_LOAD segment containing version string
-    struct.pack_into("<IIQQQQQQ", raw, phoff + 1 * phentsize, 1, 5, seg1_off, 0, 0, len(seg1_payload), len(seg1_payload), 0x1000)
-    # phdr[2]: MBN v7 hash segment (PT_NULL, MI_PBT_HASH_SEGMENT 0x02000000)
+    struct.pack_into(
+        "<IIQQQQQQ", raw, phoff + 1 * phentsize, 1, 5, seg1_off, 0, 0, len(seg1_payload), len(seg1_payload), 0x1000
+    )
     struct.pack_into("<IIQQQQQQ", raw, phoff + 2 * phentsize, 0, 0x02000000, seg2_off, 0, 0, hseg_sz, hseg_sz, 0x1000)
-
     raw[seg1_off : seg1_off + len(seg1_payload)] = seg1_payload
 
     hseg = bytearray(hseg_sz)
     struct.pack_into("<10I", hseg, 0, 0, 7, 24, 224, 224, htbl_sz, 0, 0, 128, 128)
     hseg[htbl_off + 0 * 48 : htbl_off + 1 * 48] = hashlib.sha384(bytes(raw[0:ph0_sz])).digest()
     hseg[htbl_off + 1 * 48 : htbl_off + 2 * 48] = hashlib.sha384(bytes(seg1_payload)).digest()
-    # Synthetic QTI/OEM signature & certificate chain bytes after hash table
     hseg[htbl_off + htbl_sz : hseg_sz] = b"\xaa" * sig_cert_sz
     if signature_flip:
-        # Flip 1 bit inside the MBN signature/certificate bytes while leaving all segments & hash table intact!
         hseg[htbl_off + htbl_sz + 17] ^= 0x01
     raw[seg2_off : seg2_off + hseg_sz] = hseg
 
     if corrupt_segment:
-        raw[seg1_off + 4] ^= 0xFF  # flip bit inside PT_LOAD without touching version string
+        raw[seg1_off + 4] ^= 0xFF
 
     exact_sha = hashlib.sha256(bytes(raw)).hexdigest()
     tail = bytearray(max(0, pad_to - len(raw)))
     if append_corrupt_chained_elf and len(tail) >= 128:
-        # Simulate a 2nd chained ELF immediately after ELF[0] whose leading ELF magic byte 0x7f was corrupted!
         tail[0:4] = b"\x00ELF"
         tail[4:8] = b"\x02\x01\x01\x00"
     elif slack_only and len(tail) >= len(version_bytes) + 16:
@@ -148,22 +123,20 @@ def make_fake_xbl_gpt_disk(
     xbl_guid: bytes | None = None,
     extra_xbl_entry: bool = False,
 ) -> bytes:
-    """Build a valid Primary + Backup Boot LUN GPT disk image containing xbl_a or xbl_b."""
-    num_entries = 4
-    entry_size = 128
+    """Build a valid Primary + Backup Boot LUN GPT disk image containing `xbl_a` or `xbl_b`."""
+    assert hmb is not None
+    bc_mod = hmb._bc
+    num_entries, entry_size = 4, 128
     arr_sectors = (num_entries * entry_size + sector_size - 1) // sector_size
     first_usable = 2 + arr_sectors
-    last_disk_lba = total_sectors - 1
-    bak_arr_lba = last_disk_lba - arr_sectors
-    last_usable = bak_arr_lba - 1
     xbl_name = f"xbl_{'a' if slot_idx == 0 else 'b'}"
-    eff_guid = xbl_guid if xbl_guid is not None else hmb._bc.GPT_QCOM_XBL_TYPE_GUID
-    xbl_start, xbl_end = first_usable, first_usable + 15  # 64 KiB
+    eff_guid = xbl_guid if xbl_guid is not None else bc_mod.GPT_QCOM_XBL_TYPE_GUID
+    xbl_start, xbl_end = first_usable, first_usable + 15
 
     entries = bytearray(num_entries * entry_size)
     rows = [(eff_guid, 100, xbl_start, xbl_end, xbl_name)]
     if extra_xbl_entry:
-        rows.append((hmb._bc.GPT_QCOM_XBL_TYPE_GUID, 101, first_usable + 16, first_usable + 19, "xbl_rogue"))
+        rows.append((bc_mod.GPT_QCOM_XBL_TYPE_GUID, 101, first_usable + 16, first_usable + 19, "xbl_rogue"))
     for idx, (tg, seed, fl, ll, nm) in enumerate(rows):
         ent = bytearray(entry_size)
         ent[0:16] = tg
@@ -173,26 +146,15 @@ def make_fake_xbl_gpt_disk(
         ent[56 : 56 + len(enc)] = enc
         entries[idx * entry_size : (idx + 1) * entry_size] = ent
 
-    entries_crc = zlib.crc32(entries) & 0xFFFFFFFF
-    disk_guid = uuid.UUID("22222222-3333-4444-5555-666666666666").bytes_le
-
-    def _hdr(my_lba: int, alt_lba: int, part_lba: int) -> bytes:
-        h = bytearray(sector_size)
-        struct.pack_into("<8sIIII", h, 0, b"EFI PART", 0x00010000, 92, 0, 0)
-        struct.pack_into("<QQQQ", h, 24, my_lba, alt_lba, first_usable, last_usable)
-        h[56:72] = disk_guid
-        struct.pack_into("<QIII", h, 72, part_lba, num_entries, entry_size, entries_crc)
-        struct.pack_into("<I", h, 16, zlib.crc32(h[:92]) & 0xFFFFFFFF)
-        return bytes(h)
-
-    disk = bytearray(total_sectors * sector_size)
-    disk[sector_size : 2 * sector_size] = _hdr(1, last_disk_lba, 2)
-    disk[2 * sector_size : 2 * sector_size + len(entries)] = entries
-    disk[bak_arr_lba * sector_size : bak_arr_lba * sector_size + len(entries)] = entries
-    disk[last_disk_lba * sector_size : (last_disk_lba + 1) * sector_size] = _hdr(last_disk_lba, 1, bak_arr_lba)
-    if xbl_bytes:
-        off = xbl_start * sector_size
-        disk[off : off + len(xbl_bytes)] = xbl_bytes
+    disk, _ = assemble_gpt_disk(
+        sector_size=sector_size,
+        total_sectors=total_sectors,
+        entries=bytes(entries),
+        num_entries=num_entries,
+        entry_size=entry_size,
+        disk_guid=uuid.UUID("22222222-3333-4444-5555-666666666666").bytes_le,
+        payloads=[(xbl_start, xbl_bytes)] if xbl_bytes else (),
+    )
     return bytes(disk)
 
 
@@ -209,41 +171,32 @@ def make_fake_qcom_gpt_disk(
     boot_a_unbootable: bool = False,
     boot_a_successful: bool = True,
 ) -> bytes:
-    """Build a valid Primary + Backup GPT disk image with Qualcomm abl_a/abl_b & boot_a/boot_b entries."""
-    num_entries = 16
-    entry_size = 128
+    """Build a valid Primary + Backup GPT disk with Qualcomm `abl_a`/`abl_b` and `boot_a`/`boot_b`."""
+    assert hmb is not None
+    bc_mod = hmb._bc
+    num_entries, entry_size = 16, 128
     arr_sectors = (num_entries * entry_size + sector_size - 1) // sector_size
     first_usable = 2 + arr_sectors
-    last_disk_lba = total_sectors - 1
-    bak_arr_lba = last_disk_lba - arr_sectors
-    last_usable = bak_arr_lba - 1
 
-    active_guid = hmb._bc.GPT_QCOM_ABL_ACTIVE_TYPE_GUID
-    inactive_guid = hmb._bc.GPT_QCOM_INACTIVE_TYPE_GUID
+    active_guid = bc_mod.GPT_QCOM_ABL_ACTIVE_TYPE_GUID
+    inactive_guid = bc_mod.GPT_QCOM_INACTIVE_TYPE_GUID
     boot_active_guid = uuid.UUID("20117f86-e985-4357-b9ee-374bc1d8487d").bytes_le
     if abl_a_guid is None:
         abl_a_guid = active_guid if active_slot == 0 else inactive_guid
     if abl_b_guid is None:
         abl_b_guid = active_guid if active_slot == 1 else inactive_guid
 
-    def _make_entry(tguid: bytes, uguid_seed: int, start_lba: int, end_lba: int, flag_byte54: int, name: str) -> bytes:
-        ent = bytearray(entry_size)
-        ent[0:16] = tguid
-        ent[16:32] = uuid.UUID(int=uguid_seed).bytes_le
-        struct.pack_into("<QQ", ent, 32, start_lba, end_lba)
-        ent[54] = flag_byte54
-        enc = name.encode("utf-16-le")
-        ent[56 : 56 + len(enc)] = enc
-        return bytes(ent)
-
-    # Byte 54 flags: prio(0..1) | active(2) | tries(3..5) | successful(6) | unbootable(7)
-    flag_a = (3 | (1 << 2) | (4 << 3) | ((1 << 6) if boot_a_successful else 0)) if active_slot == 0 else (2 | (7 << 3) | (1 << 6))
+    flag_a = (
+        (3 | (1 << 2) | (4 << 3) | ((1 << 6) if boot_a_successful else 0))
+        if active_slot == 0
+        else (2 | (7 << 3) | (1 << 6))
+    )
     if boot_a_unbootable:
         flag_a |= 1 << 7
     flag_b = (3 | (1 << 2) | (4 << 3) | (1 << 6)) if active_slot == 1 else (2 | (7 << 3) | (1 << 6))
 
-    abl_a_start, abl_a_end = first_usable, first_usable + 19  # 80 KiB
-    abl_b_start, abl_b_end = first_usable + 20, first_usable + 39  # 80 KiB
+    abl_a_start, abl_a_end = first_usable, first_usable + 19
+    abl_b_start, abl_b_end = first_usable + 20, first_usable + 39
 
     entries = bytearray(num_entries * entry_size)
     rows = [
@@ -255,32 +208,24 @@ def make_fake_qcom_gpt_disk(
     if extra_active_abl:
         rows.append((active_guid, 14, first_usable + 48, first_usable + 51, 0x00, "abl_rogue"))
     for idx, (tg, us, fl, ll, fb, nm) in enumerate(rows):
-        entries[idx * entry_size : (idx + 1) * entry_size] = _make_entry(tg, us, fl, ll, fb, nm)
+        ent = bytearray(entry_size)
+        ent[0:16] = tg
+        ent[16:32] = uuid.UUID(int=us).bytes_le
+        struct.pack_into("<QQ", ent, 32, fl, ll)
+        ent[54] = fb
+        enc = nm.encode("utf-16-le")
+        ent[56 : 56 + len(enc)] = enc
+        entries[idx * entry_size : (idx + 1) * entry_size] = ent
 
-    entries_crc = zlib.crc32(entries) & 0xFFFFFFFF
-    disk_guid = uuid.UUID("11111111-2222-3333-4444-555555555555").bytes_le
-
-    def _hdr(my_lba: int, alt_lba: int, part_lba: int) -> bytes:
-        h = bytearray(sector_size)
-        struct.pack_into("<8sIIII", h, 0, b"EFI PART", 0x00010000, 92, 0, 0)
-        struct.pack_into("<QQQQ", h, 24, my_lba, alt_lba, first_usable, last_usable)
-        h[56:72] = disk_guid
-        struct.pack_into("<QIII", h, 72, part_lba, num_entries, entry_size, entries_crc)
-        hcrc = zlib.crc32(h[:92]) & 0xFFFFFFFF
-        struct.pack_into("<I", h, 16, hcrc)
-        return bytes(h)
-
-    disk = bytearray(total_sectors * sector_size)
-    disk[sector_size : 2 * sector_size] = _hdr(1, last_disk_lba, 2)
-    disk[2 * sector_size : 2 * sector_size + len(entries)] = entries
-    disk[bak_arr_lba * sector_size : bak_arr_lba * sector_size + len(entries)] = entries
-    disk[last_disk_lba * sector_size : (last_disk_lba + 1) * sector_size] = _hdr(last_disk_lba, 1, bak_arr_lba)
-    if abl_a_bytes:
-        off_a = abl_a_start * sector_size
-        disk[off_a : off_a + len(abl_a_bytes)] = abl_a_bytes
-    if abl_b_bytes:
-        off_b = abl_b_start * sector_size
-        disk[off_b : off_b + len(abl_b_bytes)] = abl_b_bytes
+    disk, _ = assemble_gpt_disk(
+        sector_size=sector_size,
+        total_sectors=total_sectors,
+        entries=bytes(entries),
+        num_entries=num_entries,
+        entry_size=entry_size,
+        disk_guid=uuid.UUID("11111111-2222-3333-4444-555555555555").bytes_le,
+        payloads=[(abl_a_start, abl_a_bytes), (abl_b_start, abl_b_bytes)],
+    )
     return bytes(disk)
 
 
@@ -291,11 +236,7 @@ def make_devinfo(
     slot0: tuple[int, int] = (3, 0),
     slot1: tuple[int, int] = (2, 1 << 2),
 ) -> bytes:
-    buf = bytearray(128)
-    struct.pack_into("<IHH", buf, 0, magic, major, minor)
-    buf[48], buf[49] = slot0
-    buf[52], buf[53] = slot1
-    return bytes(buf)
+    return make_devinfo_bytes(magic=magic, major=major, minor=minor, slot0=slot0, slot1=slot1)
 
 
 # Realistic Debian 13 iproute2 `ip -j` fixtures (including trailing empty {} entry in addr_info).
@@ -362,17 +303,17 @@ class TestHeadlessMarkBootOk(unittest.TestCase):
 
             cmd.write_text("console=tty0 androidboot.slot_suffix=_b quiet\n", encoding="utf-8")
             bc.write_text('androidboot.slot_suffix = "_b"\n', encoding="utf-8")
-            self.assertEqual(hmb.read_slot_suffix((str(cmd), str(bc))), "_b")
+            self.assertEqual(hmb._bc.read_slot_suffix((str(cmd), str(bc))), "_b")
 
             # Reject malformed value like _bad
             cmd.write_text("androidboot.slot_suffix=_bad\n", encoding="utf-8")
             bc.write_text("", encoding="utf-8")
-            self.assertIsNone(hmb.read_slot_suffix((str(cmd), str(bc))))
+            self.assertIsNone(hmb._bc.read_slot_suffix((str(cmd), str(bc))))
 
             # Reject disagreement between cmdline and bootconfig
             cmd.write_text("androidboot.slot_suffix=_a\n", encoding="utf-8")
             bc.write_text('androidboot.slot_suffix = "_b"\n', encoding="utf-8")
-            self.assertIsNone(hmb.read_slot_suffix((str(cmd), str(bc))))
+            self.assertIsNone(hmb._bc.read_slot_suffix((str(cmd), str(bc))))
 
     def test_bootloader_version_and_allowlist_gate(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -380,21 +321,21 @@ class TestHeadlessMarkBootOk(unittest.TestCase):
             bc = pathlib.Path(td) / "bootconfig"
             cmd.write_text("quiet\n", encoding="utf-8")
             bc.write_text('androidboot.bootloader = "slider-17.0-15681480"\n', encoding="utf-8")
-            self.assertEqual(hmb.read_bootloader_version((str(cmd), str(bc))), "slider-17.0-15681480")
+            self.assertEqual(hmb._bc.read_bootloader_version_detailed((str(cmd), str(bc))), ("slider-17.0-15681480", "ok"))
 
-            # Conflict between cmdline and bootconfig returns None
+            # Conflict between cmdline and bootconfig returns (None, "conflict")
             cmd.write_text("androidboot.bootloader=slider-1.2-9883526\n", encoding="utf-8")
-            self.assertIsNone(hmb.read_bootloader_version((str(cmd), str(bc))))
+            self.assertEqual(hmb._bc.read_bootloader_version_detailed((str(cmd), str(bc))), (None, "conflict"))
 
-        ok, _ = hmb.check_bootloader_allowlist("slider-17.0-15681480", "slider-17.0-15681480")
+        ok, _ = hmb._bc.check_bootloader_allowlist("slider-17.0-15681480", "slider-17.0-15681480")
         self.assertTrue(ok)
-        ok, _ = hmb.check_bootloader_allowlist("slider-17.0-15681480", "slider-18.0-99999999")
+        ok, _ = hmb._bc.check_bootloader_allowlist("slider-17.0-15681480", "slider-18.0-99999999")
         self.assertFalse(ok)
-        ok, _ = hmb.check_bootloader_allowlist("", "slider-17.0-15681480")
+        ok, _ = hmb._bc.check_bootloader_allowlist("", "slider-17.0-15681480")
         self.assertFalse(ok)
-        ok, _ = hmb.check_bootloader_allowlist("slider-17.0-15681480", None)
+        ok, _ = hmb._bc.check_bootloader_allowlist("slider-17.0-15681480", None)
         self.assertFalse(ok)
-        ok, _ = hmb.check_bootloader_allowlist("", None, allow_unverified=True)
+        ok, _ = hmb._bc.check_bootloader_allowlist("", None, allow_unverified=True)
         self.assertTrue(ok)
 
     def test_bootloader_detailed_and_abl_elf_sha256_verification(self) -> None:
@@ -406,7 +347,7 @@ class TestHeadlessMarkBootOk(unittest.TestCase):
             # Absent androidboot.bootloader (e.g. Sony SM8450 pdx223) returns (None, "absent").
             cmd.write_text("console=ttyMSM0,115200n8 androidboot.bootloader.extra=ignored bootconfig\n", encoding="utf-8")
             bc.write_text('androidboot.hardware = "qcom"\nandroidboot.slot_suffix = "_a"\n', encoding="utf-8")
-            self.assertEqual(hmb.read_bootloader_version_detailed((str(cmd), str(bc))), (None, "absent"))
+            self.assertEqual(hmb._bc.read_bootloader_version_detailed((str(cmd), str(bc))), (None, "absent"))
 
             # Unrelated quoted value containing `androidboot.bootloader=...` MUST be ignored (NEVER returns "ok").
             cmd.write_text(
@@ -418,30 +359,30 @@ class TestHeadlessMarkBootOk(unittest.TestCase):
                 'androidboot.slot_suffix = "_a"\n',
                 encoding="utf-8",
             )
-            self.assertEqual(hmb.read_bootloader_version_detailed((str(cmd), str(bc))), (None, "absent"))
+            self.assertEqual(hmb._bc.read_bootloader_version_detailed((str(cmd), str(bc))), (None, "absent"))
 
             # Valid primary returns (val, "ok") (including after Linux \v / \f separators) and exact-case check rejects wrong case.
             cmd.write_text("quiet androidboot.bootloader=c2f2-0.5-8906123\n", encoding="utf-8")
             self.assertEqual(
-                hmb.read_bootloader_version_detailed((str(cmd), str(bc))),
+                hmb._bc.read_bootloader_version_detailed((str(cmd), str(bc))),
                 ("c2f2-0.5-8906123", "ok"),
             )
             for sep in ("\v", "\f"):
                 cmd.write_text(f"quiet{sep}androidboot.bootloader=unqualified-evil\n", encoding="utf-8")
                 self.assertEqual(
-                    hmb.read_bootloader_version_detailed((str(cmd), str(bc))),
+                    hmb._bc.read_bootloader_version_detailed((str(cmd), str(bc))),
                     ("unqualified-evil", "ok"),
                     f"expected separator {sep!r} to split androidboot.bootloader cleanly",
                 )
             cmd.write_text("quiet androidboot.bootloader=c2f2-0.5-8906123\n", encoding="utf-8")
-            ok_exact, _ = hmb.check_bootloader_allowlist("c2f2-0.5-8906123", "c2f2-0.5-8906123")
+            ok_exact, _ = hmb._bc.check_bootloader_allowlist("c2f2-0.5-8906123", "c2f2-0.5-8906123")
             self.assertTrue(ok_exact)
-            ok_case, _ = hmb.check_bootloader_allowlist("c2f2-0.5-8906123", "C2F2-0.5-8906123")
+            ok_case, _ = hmb._bc.check_bootloader_allowlist("c2f2-0.5-8906123", "C2F2-0.5-8906123")
             self.assertFalse(ok_case)
 
             # Conflict between cmdline and bootconfig returns (None, "conflict").
             bc.write_text('androidboot.bootloader = "c2f2-0.5-other"\n', encoding="utf-8")
-            self.assertEqual(hmb.read_bootloader_version_detailed((str(cmd), str(bc))), (None, "conflict"))
+            self.assertEqual(hmb._bc.read_bootloader_version_detailed((str(cmd), str(bc))), (None, "conflict"))
 
             # Malformed / empty / quoted-whole-arg androidboot.bootloader MUST return (None, "malformed"), NEVER "absent".
             for bad_cmd, bad_bc in (
@@ -468,7 +409,7 @@ class TestHeadlessMarkBootOk(unittest.TestCase):
                 cmd.write_text(bad_cmd, encoding="utf-8")
                 bc.write_text(bad_bc, encoding="utf-8")
                 self.assertEqual(
-                    hmb.read_bootloader_version_detailed((str(cmd), str(bc))),
+                    hmb._bc.read_bootloader_version_detailed((str(cmd), str(bc))),
                     (None, "malformed"),
                     f"expected malformed for cmd={bad_cmd!r} bc={bad_bc!r}",
                 )
@@ -563,7 +504,7 @@ class TestHeadlessMarkBootOk(unittest.TestCase):
             # 1) Wrong UFS bBootLunEn (2 while booted on slot a) -> fails closed.
             lun_wrong = root / "boot_lun_wrong"
             lun_wrong.write_text("0x00000002\n", encoding="utf-8")
-            got_lun, err_lun = hmb._bc.read_active_abl_elf_sha256(
+            got_lun, _, err_lun = hmb._bc.read_active_bootchain_digests(
                 0, **{**common_bc_kwargs, "boot_lun_path": lun_wrong}
             )
             self.assertIsNone(got_lun)
@@ -580,7 +521,7 @@ class TestHeadlessMarkBootOk(unittest.TestCase):
                     abl_b_bytes=abl_b_bytes,
                 )
             )
-            got_gpt, err_gpt = hmb._bc.read_active_abl_elf_sha256(
+            got_gpt, _, err_gpt = hmb._bc.read_active_bootchain_digests(
                 0, **{**common_bc_kwargs, "disk_path": gpt_swapped}
             )
             self.assertIsNone(got_gpt)
@@ -589,7 +530,7 @@ class TestHeadlessMarkBootOk(unittest.TestCase):
             # 3) Duplicate active Qualcomm ABL Type GUID on another partition -> fails closed.
             gpt_dup = root / "gpt_dup.img"
             gpt_dup.write_bytes(make_fake_qcom_gpt_disk(active_slot=0, abl_a_bytes=abl_a_small, extra_active_abl=True))
-            got_dup, err_dup = hmb._bc.read_active_abl_elf_sha256(
+            got_dup, _, err_dup = hmb._bc.read_active_bootchain_digests(
                 0, **{**common_bc_kwargs, "disk_path": gpt_dup}
             )
             self.assertIsNone(got_dup)
@@ -598,7 +539,7 @@ class TestHeadlessMarkBootOk(unittest.TestCase):
             # 4) Silent PBL Boot LUN fallback: runtime SMEM XBL reports xbl_b's version (not in xbl_a) -> fails closed.
             smem_b = root / "smem_xbl_b"
             smem_b.write_text("00:BOOT.MXF.2.0-01090-WAIPIO-1.110390.2\n", encoding="utf-8")
-            got_smem, err_smem = hmb._bc.read_active_abl_elf_sha256(
+            got_smem, _, err_smem = hmb._bc.read_active_bootchain_digests(
                 0, **{**common_bc_kwargs, "smem_boot_path": smem_b}
             )
             self.assertIsNone(got_smem)
@@ -609,7 +550,7 @@ class TestHeadlessMarkBootOk(unittest.TestCase):
             xbl_corrupt.write_bytes(
                 make_fake_xbl_mbn_v7(b"BOOT.MXF.2.0-01078-WAIPIO-1.90341.3", corrupt_segment=True)[0]
             )
-            got_corrupt, err_corrupt = hmb._bc.read_active_abl_elf_sha256(
+            got_corrupt, _, err_corrupt = hmb._bc.read_active_bootchain_digests(
                 0, **{**common_bc_kwargs, "xbl_device_path": xbl_corrupt}
             )
             self.assertIsNone(got_corrupt)
@@ -627,7 +568,7 @@ class TestHeadlessMarkBootOk(unittest.TestCase):
                 0, **{**common_bc_kwargs, "xbl_device_path": xbl_sig_flip}
             )
             self.assertEqual((got_sf_a, got_sf_x), (sha_a, xbl_sig_flip_sha))
-            ok_sf, _ = hmb.check_bootloader_allowlist(
+            ok_sf, _ = hmb._bc.check_bootloader_allowlist(
                 "8450-0001_X_Boot_SM8450_LA2.0_U_205",
                 None,
                 allow_abl_sha256_csv=sha_a,
@@ -669,18 +610,18 @@ class TestHeadlessMarkBootOk(unittest.TestCase):
                 make_fake_xbl_mbn_v7(b"BOOT.MXF.2.0-01078-WAIPIO-1.90341.3", slack_only=True)[0]
             )
             self.assertIsNone(
-                hmb._bc.read_active_abl_elf_sha256(0, **{**common_bc_kwargs, "xbl_device_path": xbl_slack})[0]
+                hmb._bc.read_active_bootchain_digests(0, **{**common_bc_kwargs, "xbl_device_path": xbl_slack})[0]
             )
 
             # 7) Prefix-only version string (BOOT.MXF...39 vs SMEM BOOT.MXF...3) fails closed on token boundary!
             xbl_prefix = root / "xbl_a_prefix.img"
             xbl_prefix.write_bytes(make_fake_xbl_mbn_v7(b"BOOT.MXF.2.0-01078-WAIPIO-1.90341.39")[0])
             self.assertIsNone(
-                hmb._bc.read_active_abl_elf_sha256(0, **{**common_bc_kwargs, "xbl_device_path": xbl_prefix})[0]
+                hmb._bc.read_active_bootchain_digests(0, **{**common_bc_kwargs, "xbl_device_path": xbl_prefix})[0]
             )
 
             # 8) require_blkdev=True rejects regular files.
-            got_reg, err_reg = hmb._bc.read_active_abl_elf_sha256(
+            got_reg, _, err_reg = hmb._bc.read_active_bootchain_digests(
                 0, **{**common_bc_kwargs, "require_blkdev": True}
             )
             self.assertIsNone(got_reg)
@@ -696,33 +637,33 @@ class TestHeadlessMarkBootOk(unittest.TestCase):
                 sym = root / f"sym_{field_name}"
                 sym.symlink_to(target)
                 kw = {**common_bc_kwargs, field_name: sym}
-                self.assertIsNone(hmb._bc.read_active_abl_elf_sha256(0, **kw)[0], f"symlink allowed for {field_name}")
+                self.assertIsNone(hmb._bc.read_active_bootchain_digests(0, **kw)[0], f"symlink allowed for {field_name}")
 
             fifo = root / "disk_fifo"
             os.mkfifo(fifo)
-            got_fifo, err_fifo = hmb._bc.read_active_abl_elf_sha256(0, **{**common_bc_kwargs, "disk_path": fifo})
+            got_fifo, _, err_fifo = hmb._bc.read_active_bootchain_digests(0, **{**common_bc_kwargs, "disk_path": fifo})
             self.assertIsNone(got_fifo)
             self.assertIn("not a regular file or block device", err_fifo)
 
             # 10) Invalid ELF magic, endianness, or out-of-bounds segment inside GPT abl_a slice fail closed.
             bad_magic_disk = root / "bad_magic_disk.img"
             bad_magic_disk.write_bytes(make_fake_qcom_gpt_disk(active_slot=0, abl_a_bytes=b"NOT_ELF" + b"\x00" * 4096))
-            self.assertIsNone(hmb._bc.read_active_abl_elf_sha256(0, **{**common_bc_kwargs, "disk_path": bad_magic_disk})[0])
+            self.assertIsNone(hmb._bc.read_active_bootchain_digests(0, **{**common_bc_kwargs, "disk_path": bad_magic_disk})[0])
 
             bad_be = bytearray(abl_a_small)
             bad_be[5] = 2  # big-endian
             p_be = root / "bad_be_disk.img"
             p_be.write_bytes(make_fake_qcom_gpt_disk(active_slot=0, abl_a_bytes=bytes(bad_be)))
-            self.assertIsNone(hmb._bc.read_active_abl_elf_sha256(0, **{**common_bc_kwargs, "disk_path": p_be})[0])
+            self.assertIsNone(hmb._bc.read_active_bootchain_digests(0, **{**common_bc_kwargs, "disk_path": p_be})[0])
 
             bad_oob = bytearray(abl_a_small)
             struct.pack_into("<I", bad_oob, 52 + 32 + 16, 0x200000)  # p_filesz > abl_a slice size
             p_oob = root / "bad_oob_disk.img"
             p_oob.write_bytes(make_fake_qcom_gpt_disk(active_slot=0, abl_a_bytes=bytes(bad_oob)))
-            self.assertIsNone(hmb._bc.read_active_abl_elf_sha256(0, **{**common_bc_kwargs, "disk_path": p_oob})[0])
+            self.assertIsNone(hmb._bc.read_active_bootchain_digests(0, **{**common_bc_kwargs, "disk_path": p_oob})[0])
 
             # Allowlist gate: requires EXPLICIT bootloader_status="absent" AND positional (abl_sha256, xbl_sha256) pair match!
-            ok_abl, _ = hmb.check_bootloader_allowlist(
+            ok_abl, _ = hmb._bc.check_bootloader_allowlist(
                 "8450-0001_X_Boot_SM8450_LA2.0_U_205",
                 None,
                 allow_abl_sha256_csv=f"{sha_a},{sha_b}",
@@ -749,7 +690,7 @@ class TestHeadlessMarkBootOk(unittest.TestCase):
                 ("uppercase_abl_allowlist", None, "absent", sha_a, xbl_sha_a, sha_a.upper(), xbl_sha_a),
                 ("uppercase_xbl_allowlist", None, "absent", sha_a, xbl_sha_a, sha_a, xbl_sha_a.upper()),
             ):
-                ok_bad, _ = hmb.check_bootloader_allowlist(
+                ok_bad, _ = hmb._bc.check_bootloader_allowlist(
                     "8450-0001_X_Boot_SM8450_LA2.0_U_205",
                     bl_val,
                     allow_abl_sha256_csv=a_csv,
@@ -771,28 +712,32 @@ class TestHeadlessMarkBootOk(unittest.TestCase):
             }
             # 1. Absent primary + matching paired (abl_a, xbl_a) SHA-256 -> succeeds and invokes mark_gpt_ab.
             with (
-                mock.patch.object(hmb, "read_config", return_value=pdx_cfg),
-                mock.patch.object(hmb, "read_slot_suffix", return_value="_a"),
-                mock.patch.object(hmb, "read_bootloader_version_detailed", return_value=(None, "absent")),
-                mock.patch.object(hmb, "read_active_bootchain_digests", return_value=(sha_a, xbl_sha_a, "bootchain")),
-                mock.patch.object(hmb, "mark_gpt_ab", return_value=0) as mock_mark,
+                mock.patch.object(hmb._bc, "read_config", return_value=pdx_cfg),
+                mock.patch.object(hmb._bc, "read_slot_suffix", return_value="_a"),
+                mock.patch.object(hmb._bc, "read_bootloader_version_detailed", return_value=(None, "absent")),
+                mock.patch.object(hmb._bc, "read_active_bootchain_digests", return_value=(sha_a, xbl_sha_a, "bootchain")),
+                mock.patch.object(hmb._bc, "mark_gpt_ab", return_value=0) as mock_mark,
+                mock.patch.object(hmb, "_sync_apt_pins_best_effort"),
             ):
                 self.assertEqual(hmb.main(["--force-offline"]), 0)
-                mock_mark.assert_called_once_with(0, boot_device="1d84000.ufshc", inspect_only=False)
+                mock_mark.assert_called_once_with(
+                    0, boot_device="1d84000.ufshc", inspect_only=False, log_prefix=hmb.LOG_PREFIX
+                )
 
             # 2. Unrelated quoted value `foo="bar androidboot.bootloader=U_205"` MUST NOT skip ABL/XBL digest check!
             cmd.write_text('quiet foo="bar androidboot.bootloader=8450-0001_X_Boot_SM8450_LA2.0_U_205"\n', encoding="utf-8")
             bc.write_text('androidboot.slot_suffix = "_a"\n', encoding="utf-8")
+            orig_read_bl = hmb._bc.read_bootloader_version_detailed
             with (
-                mock.patch.object(hmb, "read_config", return_value=pdx_cfg),
-                mock.patch.object(hmb, "read_slot_suffix", return_value="_a"),
+                mock.patch.object(hmb._bc, "read_config", return_value=pdx_cfg),
+                mock.patch.object(hmb._bc, "read_slot_suffix", return_value="_a"),
                 mock.patch.object(
-                    hmb,
+                    hmb._bc,
                     "read_bootloader_version_detailed",
-                    side_effect=lambda: hmb._bc.read_bootloader_version_detailed((str(cmd), str(bc))),
+                    side_effect=lambda **_kw: orig_read_bl((str(cmd), str(bc))),
                 ),
-                mock.patch.object(hmb, "read_active_bootchain_digests", return_value=(sha_b, xbl_sha_b, "bootchain")) as mock_bc,
-                mock.patch.object(hmb, "mark_gpt_ab", return_value=0) as mock_mark,
+                mock.patch.object(hmb._bc, "read_active_bootchain_digests", return_value=(sha_b, xbl_sha_b, "bootchain")) as mock_bc,
+                mock.patch.object(hmb._bc, "mark_gpt_ab", return_value=0) as mock_mark,
             ):
                 self.assertEqual(hmb.main(["--force-offline"]), 1)
                 mock_bc.assert_called_once()
@@ -801,15 +746,15 @@ class TestHeadlessMarkBootOk(unittest.TestCase):
             # 3. Quoted whole arg `"androidboot.bootloader=evil"` MUST NOT fall back to ABL/XBL digest check!
             cmd.write_text('quiet "androidboot.bootloader=evil"\n', encoding="utf-8")
             with (
-                mock.patch.object(hmb, "read_config", return_value=pdx_cfg),
-                mock.patch.object(hmb, "read_slot_suffix", return_value="_a"),
+                mock.patch.object(hmb._bc, "read_config", return_value=pdx_cfg),
+                mock.patch.object(hmb._bc, "read_slot_suffix", return_value="_a"),
                 mock.patch.object(
-                    hmb,
+                    hmb._bc,
                     "read_bootloader_version_detailed",
-                    side_effect=lambda: hmb._bc.read_bootloader_version_detailed((str(cmd), str(bc))),
+                    side_effect=lambda **_kw: orig_read_bl((str(cmd), str(bc))),
                 ),
-                mock.patch.object(hmb, "read_active_bootchain_digests", return_value=(sha_a, xbl_sha_a, "bootchain")) as mock_bc,
-                mock.patch.object(hmb, "mark_gpt_ab", return_value=0) as mock_mark,
+                mock.patch.object(hmb._bc, "read_active_bootchain_digests", return_value=(sha_a, xbl_sha_a, "bootchain")) as mock_bc,
+                mock.patch.object(hmb._bc, "mark_gpt_ab", return_value=0) as mock_mark,
             ):
                 self.assertEqual(hmb.main(["--force-offline"]), 1)
                 mock_bc.assert_not_called()
@@ -822,11 +767,11 @@ class TestHeadlessMarkBootOk(unittest.TestCase):
                 (sha_a, xbl_sha_b, "xbl mismatch"),
             ):
                 with (
-                    mock.patch.object(hmb, "read_config", return_value=pdx_cfg),
-                    mock.patch.object(hmb, "read_slot_suffix", return_value="_a"),
-                    mock.patch.object(hmb, "read_bootloader_version_detailed", return_value=(None, "absent")),
-                    mock.patch.object(hmb, "read_active_bootchain_digests", return_value=bad_ret),
-                    mock.patch.object(hmb, "mark_gpt_ab", return_value=0) as mock_mark,
+                    mock.patch.object(hmb._bc, "read_config", return_value=pdx_cfg),
+                    mock.patch.object(hmb._bc, "read_slot_suffix", return_value="_a"),
+                    mock.patch.object(hmb._bc, "read_bootloader_version_detailed", return_value=(None, "absent")),
+                    mock.patch.object(hmb._bc, "read_active_bootchain_digests", return_value=bad_ret),
+                    mock.patch.object(hmb._bc, "mark_gpt_ab", return_value=0) as mock_mark,
                 ):
                     self.assertEqual(hmb.main(["--force-offline"]), 1)
                     mock_mark.assert_not_called()
@@ -921,21 +866,30 @@ class TestHeadlessMarkBootOk(unittest.TestCase):
                 disk = root / f"{name}.img"
                 disk.write_bytes(raw_img)
 
-                def _real_mark(slot: int, boot_device: str = "", inspect_only: bool = False, _disk: pathlib.Path = disk) -> int:
+                def _real_mark(
+                    slot: int,
+                    boot_device: str = "",
+                    inspect_only: bool = False,
+                    log_prefix: str = hmb.LOG_PREFIX,
+                    _disk: pathlib.Path = disk,
+                ) -> int:
                     fd = os.open(str(_disk), os.O_RDWR)
                     try:
-                        return hmb.mark_gpt_ab_fd(fd, slot=slot, inspect_only=inspect_only, sector_size=ssz, label=str(_disk))
+                        return hmb._bc.mark_gpt_ab_fd(
+                            fd, slot=slot, inspect_only=inspect_only, sector_size=ssz, label=str(_disk), log_prefix=log_prefix
+                        )
                     finally:
                         os.close(fd)
 
+                orig_bc_digests = hmb._bc.read_active_bootchain_digests
                 with (
-                    mock.patch.object(hmb, "read_config", return_value=pdx_cfg),
-                    mock.patch.object(hmb, "read_slot_suffix", return_value="_a"),
-                    mock.patch.object(hmb, "read_bootloader_version_detailed", return_value=(None, "absent")),
+                    mock.patch.object(hmb._bc, "read_config", return_value=pdx_cfg),
+                    mock.patch.object(hmb._bc, "read_slot_suffix", return_value="_a"),
+                    mock.patch.object(hmb._bc, "read_bootloader_version_detailed", return_value=(None, "absent")),
                     mock.patch.object(
-                        hmb,
+                        hmb._bc,
                         "read_active_bootchain_digests",
-                        side_effect=lambda s, boot_device="", _disk=disk: hmb._bc.read_active_bootchain_digests(
+                        side_effect=lambda s, boot_device="", log_prefix=hmb.LOG_PREFIX, _disk=disk: orig_bc_digests(
                             s,
                             boot_device=boot_device,
                             disk_path=_disk,
@@ -943,9 +897,11 @@ class TestHeadlessMarkBootOk(unittest.TestCase):
                             smem_boot_path=smem_ok,
                             xbl_device_path=xbl_a,
                             require_blkdev=False,
+                            log_prefix=log_prefix,
                         ),
                     ),
-                    mock.patch.object(hmb, "mark_gpt_ab", side_effect=_real_mark),
+                    mock.patch.object(hmb._bc, "mark_gpt_ab", side_effect=_real_mark),
+                    mock.patch.object(hmb, "_sync_apt_pins_best_effort"),
                 ):
                     rc = hmb.main(["--force-offline"])
                     self.assertEqual(rc, 0, f"expected recovery to succeed for {name}")
@@ -1037,28 +993,28 @@ class TestHeadlessMarkBootOk(unittest.TestCase):
                 self.assertIn("ABL GPT binding failed", err)
 
     def test_validate_devinfo_bytes_guards(self) -> None:
-        ok, detail = hmb.validate_devinfo_bytes(make_devinfo(), slot=1)
+        ok, detail = hmb._bc.validate_devinfo_bytes(make_devinfo(), slot=1)
         self.assertTrue(ok)
         self.assertEqual(detail, "v3.15")
 
-        ok, _ = hmb.validate_devinfo_bytes(make_devinfo(), slot=0)
+        ok, _ = hmb._bc.validate_devinfo_bytes(make_devinfo(), slot=0)
         self.assertFalse(ok)
-        ok, _ = hmb.validate_devinfo_bytes(make_devinfo(slot0=(3, 1 << 2), slot1=(2, 1 << 2)), slot=1)
+        ok, _ = hmb._bc.validate_devinfo_bytes(make_devinfo(slot0=(3, 1 << 2), slot1=(2, 1 << 2)), slot=1)
         self.assertFalse(ok)
-        ok, _ = hmb.validate_devinfo_bytes(make_devinfo(slot1=(2, (1 << 2) | (1 << 0))), slot=1)
+        ok, _ = hmb._bc.validate_devinfo_bytes(make_devinfo(slot1=(2, (1 << 2) | (1 << 0))), slot=1)
         self.assertFalse(ok)
-        ok, _ = hmb.validate_devinfo_bytes(make_devinfo(major=4, minor=0), slot=1)
+        ok, _ = hmb._bc.validate_devinfo_bytes(make_devinfo(major=4, minor=0), slot=1)
         self.assertFalse(ok)
-        ok, _ = hmb.validate_devinfo_bytes(make_devinfo(major=3, minor=2), slot=1)
+        ok, _ = hmb._bc.validate_devinfo_bytes(make_devinfo(major=3, minor=2), slot=1)
         self.assertFalse(ok)
-        ok, _ = hmb.validate_devinfo_bytes(make_devinfo(magic=0x12345678), slot=1)
+        ok, _ = hmb._bc.validate_devinfo_bytes(make_devinfo(magic=0x12345678), slot=1)
         self.assertFalse(ok)
 
         # Pixel 10 Pro Fold (rango / Tensor G5) 8 KiB devinfo v3.19 with trailing DIFR/DIUS TLV records.
         # Matches live hardware header layout: slot 0 = (3, 0x00), slot 1 = (2, 0x0c = active|fastboot_ok).
         rango_hdr = make_devinfo(major=3, minor=19, slot0=(3, 0x00), slot1=(2, 0x0C))
         rango_tail = b"DIFR" + b"\xAB" * (8192 - 128 - 4)
-        ok, detail = hmb.validate_devinfo_bytes(rango_hdr + rango_tail, slot=1)
+        ok, detail = hmb._bc.validate_devinfo_bytes(rango_hdr + rango_tail, slot=1)
         self.assertTrue(ok)
         self.assertEqual(detail, "v3.19")
         with tempfile.TemporaryDirectory() as td:
@@ -1086,9 +1042,9 @@ class TestHeadlessMarkBootOk(unittest.TestCase):
             self.assertFalse(inspected["slots"]["a"]["successful"])
 
         # Bootloader allowlist check for Tensor G5 rango bootloader version string.
-        ok, _ = hmb.check_bootloader_allowlist("deepspace-17.4-16433848", "deepspace-17.4-16433848")
+        ok, _ = hmb._bc.check_bootloader_allowlist("deepspace-17.4-16433848", "deepspace-17.4-16433848")
         self.assertTrue(ok)
-        ok, _ = hmb.check_bootloader_allowlist("deepspace-17.4-16433848", "deepspace-18.0-99999999")
+        ok, _ = hmb._bc.check_bootloader_allowlist("deepspace-17.4-16433848", "deepspace-18.0-99999999")
         self.assertFalse(ok)
 
         # BOOTCTRL_ALLOW_SLOT_SWITCH=0 keeps cross-slot OTA switching disabled while allowing mark-boot-ok.
@@ -1205,18 +1161,18 @@ class TestHeadlessMarkBootOk(unittest.TestCase):
         }
         # Deferred offline returns EXIT_DEFERRED (75)
         with (
-            mock.patch.object(hmb, "read_config", return_value=base_cfg),
-            mock.patch.object(hmb, "read_slot_suffix", return_value="_b"),
-            mock.patch.object(hmb, "read_bootloader_version_detailed", return_value=("slider-17.0-15681480", "ok")),
+            mock.patch.object(hmb._bc, "read_config", return_value=base_cfg),
+            mock.patch.object(hmb._bc, "read_slot_suffix", return_value="_b"),
+            mock.patch.object(hmb._bc, "read_bootloader_version_detailed", return_value=("slider-17.0-15681480", "ok")),
             mock.patch.object(hmb, "wait_for_network_and_ssh_ready", return_value=(False, "offline")),
         ):
             self.assertEqual(hmb.main(["--wait-seconds", "1"]), hmb.EXIT_DEFERRED)
 
         # Unverified bootloader returns permanent error (1) without waiting for network
         with (
-            mock.patch.object(hmb, "read_config", return_value=base_cfg),
-            mock.patch.object(hmb, "read_slot_suffix", return_value="_b"),
-            mock.patch.object(hmb, "read_bootloader_version_detailed", return_value=("slider-99.0-unverified", "ok")),
+            mock.patch.object(hmb._bc, "read_config", return_value=base_cfg),
+            mock.patch.object(hmb._bc, "read_slot_suffix", return_value="_b"),
+            mock.patch.object(hmb._bc, "read_bootloader_version_detailed", return_value=("slider-99.0-unverified", "ok")),
             mock.patch.object(hmb, "wait_for_network_and_ssh_ready") as mock_wait,
         ):
             self.assertEqual(hmb.main([]), 1)
@@ -1230,14 +1186,235 @@ class TestHeadlessMarkBootOk(unittest.TestCase):
         ):
             cfg = dict(base_cfg, BOOTCTRL_BACKEND=backend)
             with (
-                mock.patch.object(hmb, "read_config", return_value=cfg),
-                mock.patch.object(hmb, "read_slot_suffix", return_value="_b"),
-                mock.patch.object(hmb, "read_bootloader_version_detailed", return_value=("slider-17.0-15681480", "ok")),
+                mock.patch.object(hmb._bc, "read_config", return_value=cfg),
+                mock.patch.object(hmb._bc, "read_slot_suffix", return_value="_b"),
+                mock.patch.object(hmb._bc, "read_bootloader_version_detailed", return_value=("slider-17.0-15681480", "ok")),
                 mock.patch.object(hmb, "wait_for_network_and_ssh_ready") as mock_wait,
-                mock.patch.object(hmb, "mark_devinfo", return_value=0),
+                mock.patch.object(hmb._bc, "mark_devinfo", return_value=0),
+                mock.patch.object(hmb, "_sync_apt_pins_best_effort"),
             ):
                 self.assertEqual(hmb.main(argv), 0)
                 mock_wait.assert_not_called()
+
+    def test_boundary_c_preserve_target_successful_recovery_bugs_181_182(self) -> None:
+        """BUG181 & BUG182: Boundary C crash after set_active_slot(..., preserve_target_successful=True) recovers cleanly."""
+        ssz = 4096
+        total_sectors = 128
+        last_lba = total_sectors - 1
+        arr_size = 16 * 128
+        pri_arr_off = 2 * ssz
+        bak_arr_off = (last_lba - 1) * ssz
+        pri_hdr_off = 1 * ssz
+        bak_hdr_off = last_lba * ssz
+
+        abl_a_bytes, sha_a = make_fake_abl_elf(b"SONY-ABL-U205-ROLLBACK", elf64=False, pad_to=8192)
+        abl_b_bytes, _ = make_fake_abl_elf(b"SONY-ABL-U206-STOCK", elf64=False, pad_to=8192)
+        xbl_a_bytes, xbl_sha_a = make_fake_xbl_mbn_v7(b"BOOT.MXF.2.0-01078-WAIPIO-1.90341.3")
+
+        # Pre-rollback state: booted on slot b (active_slot=1); slot a was already successful=1.
+        pre_disk = make_fake_qcom_gpt_disk(
+            sector_size=ssz,
+            total_sectors=total_sectors,
+            active_slot=1,
+            abl_a_bytes=abl_a_bytes,
+            abl_b_bytes=abl_b_bytes,
+            boot_a_successful=True,
+        )
+        # Perform a real set_active_slot(0, preserve_target_successful=True) on a copy to get exact post_disk.
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            post_path = root / "post.img"
+            post_path.write_bytes(pre_disk)
+            ok_sw, msg_sw = hmb._bc.set_active_slot(
+                0,
+                backend="gpt-ab",
+                allow_bootloaders="u205",
+                bootloader="u205",
+                current_slot=1,
+                device_path=post_path,
+                require_blkdev=False,
+                preserve_target_successful=True,
+            )
+            self.assertTrue(ok_sw, msg_sw)
+            post_disk = post_path.read_bytes()
+
+            # Build Boundary C crash snapshots where backup holds post_disk (boot_a active + successful=1!)
+            # and primary is still pre_disk (or torn mid-write):
+            cut_after_w2 = bytearray(pre_disk)
+            cut_after_w2[bak_arr_off : bak_arr_off + arr_size] = post_disk[bak_arr_off : bak_arr_off + arr_size]
+            cut_after_w2[bak_hdr_off : bak_hdr_off + ssz] = post_disk[bak_hdr_off : bak_hdr_off + ssz]
+
+            cut_after_w3 = bytearray(cut_after_w2)
+            cut_after_w3[pri_arr_off : pri_arr_off + arr_size] = post_disk[pri_arr_off : pri_arr_off + arr_size]
+
+            cut_during_w4 = bytearray(cut_after_w3)
+            cut_during_w4[pri_hdr_off : pri_hdr_off + ssz] = b"\x00" * ssz
+
+            # Update abl_a/abl_b GUIDs to slot a active on a second fixture for BUG181 bootchain digest gate:
+            lun_ok = root / "boot_lun_enabled"
+            lun_ok.write_text("0x00000001\n", encoding="utf-8")
+            smem_ok = root / "smem_boot_name"
+            smem_ok.write_text("00:BOOT.MXF.2.0-01078-WAIPIO-1.90341.3\n", encoding="utf-8")
+            xbl_a = root / "xbl_a.img"
+            xbl_a.write_bytes(xbl_a_bytes)
+
+            for name, raw_img in (
+                ("boundary_c_after_w2", bytes(cut_after_w2)),
+                ("boundary_c_after_w3", bytes(cut_after_w3)),
+                ("boundary_c_during_w4", bytes(cut_during_w4)),
+            ):
+                disk = root / f"{name}.img"
+                disk.write_bytes(raw_img)
+
+                # BUG181: both primary+backup divergence (cut_after_w2) and single-copy partner verification
+                # (cut_after_w3 / cut_during_w4) must accept Boundary C with target successful=1!
+                fd_ro = os.open(str(disk), os.O_RDONLY)
+                try:
+                    pri_v, _ = hmb._bc._validate_gpt_copy(fd_ro, is_primary=True, sector_size=ssz, total_sectors=total_sectors)
+                    bak_v, _ = hmb._bc._validate_gpt_copy(fd_ro, is_primary=False, sector_size=ssz, total_sectors=total_sectors)
+                    self.assertIsNotNone(bak_v)
+                    assert bak_v is not None
+                    if pri_v is not None:
+                        div_kind, div_err = hmb._bc._classify_gpt_ab_divergence(pri_v, bak_v)
+                        self.assertEqual(div_kind, "set_active_slot", f"BUG181 divergence failed for {name}: {div_err}")
+                    else:
+                        ok_bc, err_bc = hmb._bc._verify_interrupted_gpt_ab_partner(
+                            fd_ro,
+                            valid_copy=bak_v,
+                            valid_is_primary=False,
+                            slot_idx=0,
+                            sector_size=ssz,
+                            total_sectors=total_sectors,
+                            disk_path=disk,
+                        )
+                        self.assertTrue(ok_bc, f"BUG181 failed for {name}: {err_bc}")
+                finally:
+                    os.close(fd_ro)
+
+                # BUG182: mark_gpt_ab_fd must repair primary GPT cleanly even when target already has successful=1
+                fd_rw = os.open(str(disk), os.O_RDWR)
+                try:
+                    rc = hmb._bc.mark_gpt_ab_fd(fd_rw, slot=0, inspect_only=False, sector_size=ssz, label=str(disk))
+                    self.assertEqual(rc, 0, f"BUG182 mark_gpt_ab_fd failed for {name}")
+                    pri_post, pri_err = hmb._bc._validate_gpt_copy(fd_rw, is_primary=True, sector_size=ssz, total_sectors=total_sectors)
+                    bak_post, bak_err = hmb._bc._validate_gpt_copy(fd_rw, is_primary=False, sector_size=ssz, total_sectors=total_sectors)
+                    self.assertIsNotNone(pri_post, pri_err)
+                    self.assertIsNotNone(bak_post, bak_err)
+                    assert pri_post is not None and bak_post is not None
+                    self.assertEqual(pri_post["entries"], bak_post["entries"])
+                    slots_post, active_post = hmb._bc._extract_gpt_slots(pri_post)
+                    self.assertEqual(active_post, [0])
+                    self.assertTrue(slots_post["a"]["successful"])
+                finally:
+                    os.close(fd_rw)
+
+    def test_mark_bcb_fd_validates_active_bootable_slot_bug184(self) -> None:
+        """BUG184: mark_bcb_fd must reject inactive, priority=0, or unbootable slots before mutating BCB."""
+        def _build_bcb(slot0: tuple[int, int, int], slot1: tuple[int, int, int], suffix: str = "_a") -> bytes:
+            disk = bytearray(4096)
+            raw = bytearray(hmb._bc.BCB_SIZE)
+            raw[0:4] = suffix.encode("ascii").ljust(4, b"\x00")
+            struct.pack_into("<I", raw, 4, hmb._bc.BOOT_CTRL_MAGIC)
+            raw[8] = hmb._bc.BOOT_CTRL_VERSION
+            raw[9] = 2
+            for idx, (prio, tries, ok_flag) in enumerate((slot0, slot1)):
+                raw[12 + idx * 2] = (prio & 0x0F) | ((tries & 0x07) << 4) | (0x80 if ok_flag else 0)
+            struct.pack_into("<I", raw, 28, zlib.crc32(raw[:28]) & 0xFFFFFFFF)
+            disk[hmb._bc.BCB_OFFSET : hmb._bc.BCB_OFFSET + hmb._bc.BCB_SIZE] = raw
+            return bytes(disk)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            # 1. Active slot mismatch (slot b active, caller tries to mark slot 0)
+            for label, raw_disk, slot in (
+                ("inactive_slot", _build_bcb((14, 3, 0), (15, 3, 0), suffix="_b"), 0),
+                ("zero_priority", _build_bcb((0, 3, 0), (0, 0, 0), suffix="_a"), 0),
+                ("unbootable_no_tries_not_ok", _build_bcb((15, 0, 0), (14, 3, 1), suffix="_a"), 0),
+            ):
+                p = root / f"{label}.img"
+                p.write_bytes(raw_disk)
+                fd = os.open(str(p), os.O_RDWR)
+                try:
+                    rc = hmb._bc.mark_bcb_fd(fd, slot=slot, inspect_only=False, label=str(p))
+                    self.assertEqual(rc, 1, f"expected mark_bcb_fd rejection for {label}")
+                finally:
+                    os.close(fd)
+                self.assertEqual(p.read_bytes(), raw_disk, f"BCB disk mutated on rejected {label}")
+
+            # 2. Valid active bootable slot (prio=15, tries=3, ok=0) -> marks successful=1 cleanly
+            ok_path = root / "valid_bcb.img"
+            ok_path.write_bytes(_build_bcb((15, 3, 0), (14, 3, 1), suffix="_a"))
+            fd = os.open(str(ok_path), os.O_RDWR)
+            try:
+                self.assertEqual(hmb._bc.mark_bcb_fd(fd, slot=0, inspect_only=False, label=str(ok_path)), 0)
+                insp = hmb._bc.inspect_bcb_fd(fd, label=str(ok_path))
+                self.assertTrue(insp["valid"])
+                self.assertEqual(insp["active_slot"], 0)
+                self.assertTrue(insp["slots"]["a"]["successful"])
+            finally:
+                os.close(fd)
+
+    def test_set_active_slot_resolves_bootchain_when_current_slot_omitted_bug185(self) -> None:
+        """BUG185: set_active_slot(current_slot=None) with absent bootloader still runs bootchain digest gate."""
+        abl_a, sha_a = make_fake_abl_elf(b"SONY-ABL-BUG185-A", elf64=False, pad_to=8192)
+        abl_b, _ = make_fake_abl_elf(b"SONY-ABL-BUG185-B", elf64=False, pad_to=8192)
+        _, xbl_sha_a = make_fake_xbl_mbn_v7(b"BOOT.MXF.2.0-01078-WAIPIO-1.90341.3")
+
+        with tempfile.TemporaryDirectory() as td:
+            disk = pathlib.Path(td) / "gpt.img"
+            disk.write_bytes(make_fake_qcom_gpt_disk(active_slot=0, abl_a_bytes=abl_a, abl_b_bytes=abl_b))
+            with (
+                mock.patch.object(hmb._bc, "read_bootloader_version_detailed", return_value=(None, "absent")),
+                mock.patch.object(hmb._bc, "read_slot_suffix", return_value="_a"),
+                mock.patch.object(
+                    hmb._bc, "read_active_bootchain_digests", return_value=(sha_a, xbl_sha_a, "verified")
+                ) as mock_bc,
+            ):
+                ok, msg = hmb._bc.set_active_slot(
+                    1,
+                    backend="gpt-ab",
+                    allow_bootloaders="u205",
+                    allow_abl_sha256=sha_a,
+                    allow_xbl_sha256=xbl_sha_a,
+                    current_slot=None,
+                    device_path=disk,
+                    require_blkdev=False,
+                )
+            self.assertTrue(ok, msg)
+            mock_bc.assert_called_once()
+            self.assertEqual(mock_bc.call_args.args[0], 0)
+
+    def test_mark_boot_ok_delegates_reconcile_pending_and_warns_on_error(self) -> None:
+        """F0702 / BUG263 / F0408: mark-boot-ok delegates pending-update reconciliation to boot-ctl and logs WARN on failure."""
+        base_cfg = {
+            "BOOTCTRL_BACKEND": "devinfo",
+            "BOOT_DEVICE": "14700000.ufs",
+            "BOOTCTRL_ALLOW_BOOTLOADERS": "slider-17.0-15681480",
+        }
+        with tempfile.TemporaryDirectory() as td:
+            state_dir = pathlib.Path(td)
+            (state_dir / "pending-update.json").write_text('{"policy":"inactive-ab"}\n', encoding="utf-8")
+            stderr_buf = mock.MagicMock()
+            with (
+                mock.patch.object(hmb, "STATE_DIR", state_dir),
+                mock.patch.object(hmb._bc, "read_config", return_value=base_cfg),
+                mock.patch.object(hmb._bc, "read_slot_suffix", return_value="_b"),
+                mock.patch.object(hmb._bc, "read_bootloader_version_detailed", return_value=("slider-17.0-15681480", "ok")),
+                mock.patch.object(hmb._bc, "mark_devinfo", return_value=0),
+                mock.patch.object(hmb, "_sync_apt_pins_best_effort"),
+                mock.patch.object(hmb, "_find_boot_ctl", return_value="/usr/sbin/boot-ctl"),
+                mock.patch.object(hmb.subprocess, "run", side_effect=OSError("EIO simulated")) as mock_run,
+                mock.patch("sys.stderr", stderr_buf),
+            ):
+                rc = hmb.main(["--force-offline"])
+            self.assertEqual(rc, 0)
+            mock_run.assert_called_once()
+            self.assertEqual(
+                mock_run.call_args.args[0],
+                ["/usr/sbin/boot-ctl", "reconcile-pending", "--slot", "b"],
+            )
+            printed = "".join(call.args[0] for call in stderr_buf.write.call_args_list)
+            self.assertIn("WARN: boot-ctl reconcile-pending skipped", printed)
 
 
 if __name__ == "__main__":

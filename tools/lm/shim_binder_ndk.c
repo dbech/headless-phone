@@ -8,14 +8,7 @@
  * License: AGPL-3.0-only
  */
 
-#include <stddef.h>
-#include <stdint.h>
-
-extern void *malloc(size_t size);
-extern void free(void *ptr);
-extern void *memset(void *dst, int c, size_t n);
-extern void *memcpy(void *dst, const void *src, size_t n);
-extern size_t strlen(const char *s);
+#include "../_bionic_common.h"
 
 #define EX_NONE 0
 #define EX_SERVICE_SPECIFIC (-8)

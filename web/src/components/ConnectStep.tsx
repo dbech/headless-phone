@@ -1,17 +1,9 @@
 import { useEffect, useState, type ReactNode } from "react";
-import { autoBootctrlMinReleaseLabel } from "../config/schema";
+import { describeBootctrlOrExperimentalNotice } from "../config/schema";
 import { describeWebUsbError, type WebUsbFastbootClient } from "../fastboot/client";
 import type { SlotName } from "../fastboot/guardrails";
 import { getPreflightBlockingErrorsForSlot, runFastbootPreflight, type PreflightReport } from "../fastboot/preflight";
-import {
-  DEFAULT_DISTRO,
-  DISTRO_LABELS,
-  getEffectiveVerificationStatus,
-  isExperimentalDistroInstall,
-  matchesDeviceProduct,
-  type DeviceProfile,
-  type Distro,
-} from "../types/devices";
+import { DEFAULT_DISTRO, matchesDeviceProduct, type DeviceProfile, type Distro } from "../types/devices";
 import type { BrowserEnvironment } from "./Environment";
 import { Check, Disclosure, Notice, StepTitle, cx } from "./ui";
 
@@ -166,19 +158,9 @@ export function ConnectStep({
         <Disclosure summary="USB driver help">
           <div className="space-y-4 text-sm text-muted">
             <DriverNote title="Windows" detected={env.os === "windows"}>
-              {device.usbVendorId === "0fce" ? (
-                <>
-                  Install the Sony Xperia USB driver, or use Zadig to bind WinUSB to{" "}
-                  <code>{device.fastbootInterfaceLabel}</code> (<code>{device.usbVendorId}:{device.usbProductId}</code>
-                  ). Close <code>adb</code>, <code>fastboot</code> and Android Studio so they don't hold the device.
-                </>
-              ) : (
-                <>
-                  Install the Google USB Driver, or use Zadig to bind WinUSB to{" "}
-                  <code>{device.fastbootInterfaceLabel}</code> (<code>{device.usbVendorId}:{device.usbProductId}</code>
-                  ). Close <code>adb</code>, <code>fastboot</code> and Android Studio so they don't hold the device.
-                </>
-              )}
+              Install the {device.windowsDriverLabel ?? "Google USB Driver"}, or use Zadig to bind WinUSB to{" "}
+              <code>{device.fastbootInterfaceLabel}</code> (<code>{device.usbVendorId}:{device.usbProductId}</code>
+              ). Close <code>adb</code>, <code>fastboot</code> and Android Studio so they don't hold the device.
             </DriverNote>
             <DriverNote title="Linux" detected={env.os === "linux"}>
               Allow your user to access your phone's USB vendor ID, then reload udev and replug the phone:
@@ -482,8 +464,7 @@ export function ConnectStep({
                 {needsVbmetaGate && (
                   <Check checked={vbmetaAttested} onChange={onVbmetaAttestedChange}>
                     AVB verification is already disabled on slot <code>{targetSlot}</code> (for example from a previous{" "}
-                    <code>headless-phone</code> install). For a first install over stock Android
-                    {device.soc === "gs101" || device.soc === "lga" ? "/GrapheneOS" : ""}, go back and set Verified Boot to Automatic under Image
+                    <code>headless-phone</code> install). For a first install over {device.stockOsLabel ?? "stock Android"}, go back and set Verified Boot to Automatic under Image
                     options.
                     {device.avbHashFooter
                       ? " Boot images for this device also require AVB hash footers (included in headless-phone builds)."
@@ -492,41 +473,16 @@ export function ConnectStep({
                 )}
                 {needsExperimentalGate && (
                   <Check checked={experimentalDeviceAcked} onChange={onExperimentalDeviceAckedChange}>
-                    {isExperimentalDistroInstall(device, distro, !includeUserdata) && device.verificationStatus === "verified" ? (
-                      <>
-                        {DISTRO_LABELS[distro]} is experimental on {device.name} (<code>{device.codename}</code>) and
-                        ships with automatic boot-success marking disabled (<code>BOOTCTRL_BACKEND=none</code>). Reboots
-                        will count down slot retries until marked successful manually. I accept the risks of installing
-                        an unverified OS.
-                      </>
-                    ) : !includeUserdata && distro !== DEFAULT_DISTRO && getEffectiveVerificationStatus(device, distro) === "experimental" && device.verificationStatus === "verified" ? (
-                      <>
-                        Boot-only updates only the shared boot images on {device.name} (<code>{device.codename}</code>)
-                        and keeps the existing rootfs in place. {DISTRO_LABELS[distro]} is experimental on this device
-                        and ships with <code>BOOTCTRL_BACKEND=none</code>; if the installed rootfs is{" "}
-                        {DISTRO_LABELS[distro]}, reboots will count down slot retries until marked successful manually.
-                      </>
-                    ) : (
-                      <>
-                        {getEffectiveVerificationStatus(device, distro) === "experimental" && (
-                          <span>{DISTRO_LABELS[distro]} is experimental on {device.name}. I accept the risks of installing an unverified OS. </span>
-                        )}
-                        {device.verificationStatus === "experimental"
-                          ? includeUserdata
-                            ? `${device.name} (${device.codename}) is an unverified experimental profile without automatic boot-success marking. Confirm you have already verified a non-destructive Stage 1 (boot-only) boot on this device before writing shared userdata, and note that reboots will count down slot retries until marked successful manually.`
-                            : `${device.name} (${device.codename}) is an experimental profile without automatic boot-success marking; reboots will count down slot retries until marked successful manually.`
-                          : autoBootctrlSupport === true ? null
-                          : device.bootctrlBackend === "none"
-                            ? `${device.name} (${device.codename}) does not mark A/B slot success automatically yet; reboots will count down slot retries until marked successful manually.`
-                            : autoBootctrlSupport === false
-                              ? `Release ${selectedReleaseTag ?? "selected"} predates automatic ${device.bootctrlBackend} boot-success marking on ${device.name} (${device.codename}); reboots will count down slot retries until you ${device.bootctrlBackend === "devinfo" ? "reflash a newer release or align both A/B bootloaders and adopt the verified devinfo bootctrl.conf" : `upgrade or enable ${device.bootctrlBackend}`}.`
-                              : !includeUserdata
-                                ? `Boot-only installs on ${device.name} (${device.codename}) keep the existing rootfs in place; automatic ${device.bootctrlBackend} boot-success marking only runs if that rootfs is ${autoBootctrlMinReleaseLabel(device.codename) ?? "v0.7.0+"} (older rootfs builds count down slot retries).`
-                                : selectedReleaseTag
-                                  ? `Release ${selectedReleaseTag} could not be verified as ${autoBootctrlMinReleaseLabel(device.codename) ?? "v0.7.0+"} for automatic ${device.bootctrlBackend} boot-success marking on ${device.name} (${device.codename}); older rootfs builds count down slot retries.`
-                                  : `Local image installs on ${device.name} (${device.codename}) only mark A/B slot success automatically if the rootfs is ${autoBootctrlMinReleaseLabel(device.codename) ?? "v0.7.0+"} (older rootfs builds count down slot retries).`}
-                      </>
-                    )}
+                    {describeBootctrlOrExperimentalNotice({
+                      device,
+                      distro,
+                      bootOnly: !includeUserdata,
+                      mode: selectedReleaseTag ? "release" : "local",
+                      autoBootctrlSupport,
+                      selectedReleaseTag,
+                      hasRelease: Boolean(selectedReleaseTag),
+                      context: "consent",
+                    })}
                   </Check>
                 )}
                 {includeUserdata && (

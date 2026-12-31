@@ -1,6 +1,6 @@
-import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
-import { pathToFileURL } from "node:url";
 import { describe, expect, it } from "vitest";
 import { sha256Hex, StreamingSha256 } from "../src/crypto/sha256";
 import { FastbootProtocolError, WebUsbFastbootClient } from "../src/fastboot/client";
@@ -36,13 +36,28 @@ import {
   findDeviceByFastbootProduct,
   getAcceptedFastbootProducts,
   getDeviceProfile,
-  KNOWN_DISTROS,
   matchesDeviceProduct,
   type DeviceProfile,
 } from "../src/types/devices";
-import { parseEnvFile, parseFastbootProducts } from "../scripts/sync-devices.mjs";
+import {
+  buildDeviceCatalog,
+  buildDeviceProfile,
+  DEVICE_METADATA,
+  parseEnvFile,
+  parseFastbootProducts,
+  validateHardwareVerificationRecord,
+} from "../scripts/sync-devices.mjs";
 import { supportsAutoBootctrlForSelection } from "../src/config/schema";
 import { createInitialImageFlowState, imageFlowReducer, imageSelectionProblem } from "../src/types/image-selection";
+import {
+  createBaseMockUsbDevice,
+  createFastbootVarMockDevice,
+  createMockUsbDevice,
+} from "./helpers/mock-usb";
+import {
+  makeHardwareVerificationContext,
+  makeHardwareVerificationRecord,
+} from "./helpers/test-fixtures";
 
 function roundUp(value: number, align: number): number {
   const rem = value % align;
@@ -419,17 +434,13 @@ function appendAvbHashFooter(
   rawImg: Uint8Array,
   partitionName: string,
   partitionSize: number,
-  opts?: { corruptDigest?: boolean; overridePartitionName?: string; saltByte?: number }
+  opts?: { corruptDigest?: boolean; overridePartitionName?: string }
 ): Uint8Array {
-  const salt = new Uint8Array(32).fill(opts?.saltByte ?? 0x19);
+  const salt = new Uint8Array(32).fill(0x19);
   const hasher = new StreamingSha256();
   hasher.update(salt);
   hasher.update(rawImg);
-  const digestHex = hasher.digestHex();
-  const digest = new Uint8Array(32);
-  for (let i = 0; i < 32; i += 1) {
-    digest[i] = Number.parseInt(digestHex.slice(i * 2, i * 2 + 2), 16);
-  }
+  const digest = hexToBytes(hasher.digestHex());
   if (opts?.corruptDigest) {
     digest[0] = (digest[0]! ^ 0xff) & 0xff;
   }
@@ -668,90 +679,38 @@ describe("AVB0 vbmeta header validation & flag patching", () => {
   });
 });
 
-interface MockUsbConfig {
-  responses: string[];
-  shortWriteOnTransfer?: number;
-  stallOnIn?: number;
-}
-
-function createMockUsbDevice(cfg: MockUsbConfig): { device: USBDevice; sentCommands: string[] } {
-  const sentCommands: string[] = [];
-  let outCalls = 0;
-  let inCalls = 0;
-  let respIdx = 0;
-  let opened = false;
-
-  const mock = {
-    get opened() {
-      return opened;
-    },
-    manufacturerName: "Google",
-    productName: "Android Bootloader",
-    configuration: { configurationValue: 1 },
-    configurations: [
-      {
-        configurationValue: 1,
-        interfaces: [
-          {
-            interfaceNumber: 0,
-            alternates: [
-              {
-                alternateSetting: 0,
-                interfaceClass: 0xff,
-                interfaceSubclass: 0x42,
-                interfaceProtocol: 0x03,
-                endpoints: [
-                  { direction: "in", type: "bulk", endpointNumber: 1 },
-                  { direction: "out", type: "bulk", endpointNumber: 2 },
-                ],
-              },
-            ],
-          },
-        ],
-      },
-    ],
-    open: async () => {
-      opened = true;
-    },
-    close: async () => {
-      opened = false;
-    },
-    selectConfiguration: async () => undefined,
-    claimInterface: async () => undefined,
-    releaseInterface: async () => undefined,
-    selectAlternateInterface: async () => undefined,
-    transferOut: async (_ep: number, data: BufferSource) => {
-      outCalls += 1;
-      const bytes =
-        data instanceof ArrayBuffer
-          ? new Uint8Array(data)
-          : new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
-      if (bytes.byteLength <= 64) {
-        sentCommands.push(new TextDecoder().decode(bytes));
-      }
-      if (cfg.shortWriteOnTransfer === outCalls) {
-        return { status: "ok", bytesWritten: Math.max(0, bytes.byteLength - 1) } as USBOutTransferResult;
-      }
-      return { status: "ok", bytesWritten: bytes.byteLength } as USBOutTransferResult;
-    },
-    transferIn: async () => {
-      inCalls += 1;
-      if (cfg.stallOnIn === inCalls) {
-        return { status: "stall", data: new DataView(new ArrayBuffer(0)) } as USBInTransferResult;
-      }
-      const next = cfg.responses[respIdx++] ?? "OKAY";
-      const encoded = new TextEncoder().encode(next);
-      return {
-        status: "ok",
-        data: new DataView(encoded.buffer, encoded.byteOffset, encoded.byteLength),
-      } as USBInTransferResult;
-    },
-  };
-
-  return { device: mock as unknown as USBDevice, sentCommands };
-}
-
 describe("WebUSB fastboot protocol client & uncertain-state handling", () => {
+  it("preserves an active session if connectDevice gets a non-fastboot device and resets state on reconnect failure", async () => {
+    const client = new WebUsbFastbootClient();
+    const { device: goodDev } = createMockUsbDevice({ responses: ["OKAYraven"] });
+    await client.connectDevice(goodDev);
+    const initialSessionId = client.sessionId;
+    expect(client.sessionState).toBe("connected");
+    expect(initialSessionId).toBeGreaterThan(0);
+
+    // Passing an invalid device without a Fastboot bulk interface must reject WITHOUT dropping the active session
+    const noFastbootIface = createBaseMockUsbDevice({ configurations: [] });
+    await expect(client.connectDevice(noFastbootIface)).rejects.toThrow(/does not expose a Fastboot bulk interface/);
+    expect(client.sessionState).toBe("connected");
+    expect(client.sessionId).toBe(initialSessionId);
+    expect(await client.getVar("product")).toBe("raven");
+
+    // Reconnecting the already-connected device when claimInterface fails must reset state to disconnected (not stale connected)
+    let failClaim = false;
+    const flakyDev = createBaseMockUsbDevice({
+      claimInterface: async () => {
+        if (failClaim) throw new Error("USB claimInterface busy");
+      },
+    });
+    await client.connectDevice(flakyDev);
+    expect(client.sessionState).toBe("connected");
+    failClaim = true;
+    await expect(client.connectDevice(flakyDev)).rejects.toThrow(/claimInterface busy/);
+    expect(client.sessionState).toBe("disconnected");
+    expect(client.sessionId).toBe(0);
+    expect(flakyDev.opened).toBe(false);
+  });
+
   it("executes slot-bound flash plan, verifies current-slot read-back, then reboots", async () => {
     const { device, sentCommands } = createMockUsbDevice({
       responses: [
@@ -1202,7 +1161,7 @@ describe("Preflight & anti-rollback evaluation", () => {
   });
 
   it("accepts Sony Xperia 1 IV product aliases (XQ-CT72 / xq-ct54) and Sony bootloader strings", () => {
-    const report = evaluatePreflight({
+    const pdxPreflightBase = {
       ...baseInput,
       device: pdx223,
       product: "XQ-CT72",
@@ -1215,26 +1174,17 @@ describe("Preflight & anti-rollback evaluation", () => {
         vbmeta_a: 65536,
         userdata: 200 * 1024 * 1024 * 1024,
       },
-    });
+    };
+    const report = evaluatePreflight(pdxPreflightBase);
     expect(report.blockingErrors).toEqual([]);
     expect(report.recommendedSlot).toBe("a");
 
     // Even when stock Android slot b (observed U_206) is active, pdx223 MUST still recommend slot a
     // AND flag active slot b's U_206 bootloader as mismatched (never matching Linux-only XBL IDs).
     const reportSlotBStockU206 = evaluatePreflight({
-      ...baseInput,
-      device: pdx223,
-      product: "XQ-CT72",
+      ...pdxPreflightBase,
       currentSlot: "b",
       versionBootloader: "8450-0001_X_Boot_SM8450_LA2.0_U_206",
-      serialno: "PDX223TEST01",
-      partitionSizes: {
-        boot_a: 100663296,
-        vendor_boot_a: 100663296,
-        dtbo_a: 25165824,
-        vbmeta_a: 65536,
-        userdata: 200 * 1024 * 1024 * 1024,
-      },
     });
     expect(reportSlotBStockU206.blockingErrors).toEqual([]);
     expect(reportSlotBStockU206.recommendedSlot).toBe("a");
@@ -1244,19 +1194,9 @@ describe("Preflight & anti-rollback evaluation", () => {
 
     // Exact-case bootloader allowlist match: wrong case fails closed to mismatched (parity with Linux headless_bootctrl.py).
     const wrongCaseSonyBl = evaluatePreflight({
-      ...baseInput,
-      device: pdx223,
-      product: "XQ-CT72",
+      ...pdxPreflightBase,
       currentSlot: "a",
       versionBootloader: "8450-0001_x_boot_sm8450_la2.0_u_205",
-      serialno: "PDX223TEST01",
-      partitionSizes: {
-        boot_a: 100663296,
-        vendor_boot_a: 100663296,
-        dtbo_a: 25165824,
-        vbmeta_a: 65536,
-        userdata: 200 * 1024 * 1024 * 1024,
-      },
     });
     expect(wrongCaseSonyBl.bootloaderAllowlistStatus).toBe("mismatched");
 
@@ -1290,18 +1230,8 @@ describe("Preflight & anti-rollback evaluation", () => {
 
     // Untested Sony ABL version warns cleanly as mismatched (not unverified_device)
     const untestedSony = evaluatePreflight({
-      ...baseInput,
-      device: pdx223,
-      product: "XQ-CT72",
+      ...pdxPreflightBase,
       versionBootloader: "8450-0001_X_Boot_SM8450_LA2.0_U_200",
-      serialno: "PDX223TEST01",
-      partitionSizes: {
-        boot_a: 100663296,
-        vendor_boot_a: 100663296,
-        dtbo_a: 25165824,
-        vbmeta_a: 65536,
-        userdata: 200 * 1024 * 1024 * 1024,
-      },
     });
     expect(untestedSony.blockingErrors).toEqual([]);
     expect(untestedSony.bootloaderAllowlistStatus).toBe("mismatched");
@@ -2113,7 +2043,7 @@ describe("Pre-flash boot image, AVB v1.0 hash footer, live partition presence, a
     ).toThrow(/vendor ramdisk table entry 0 out of bounds/i);
 
     // FDT with oversized 0xffffffff property length (signed-32-bit wrap hazard) MUST fail closed!
-    const buildCustomFdt = (structWords: number[], stringsBytes: number[]): Uint8Array => {
+    const buildCustomFdt = (structWords: number[], stringsBytes: Uint8Array | number[]): Uint8Array => {
       const offRsv = 40;
       const offStruct = 56;
       const szStruct = structWords.length * 4;
@@ -2161,20 +2091,7 @@ describe("Pre-flash boot image, AVB v1.0 hash footer, live partition presence, a
     const emptyPropNameFdt = buildCustomFdt([1, 0, 3, 0, 0, 2, 9], [0x00, 0x70, 0x00]);
     const untermPropNameFdt = buildCustomFdt([1, 0, 3, 0, 2, 2, 9], [0x70, 0x00, 0x71, 0x72]);
     for (const badFdt of [wrapPropFdt, propAfterChildFdt, emptyPropNameFdt, untermPropNameFdt]) {
-      const dtboBad = new Uint8Array(4096);
-      const dv = new DataView(dtboBad.buffer);
-      const dtboTot = 64 + badFdt.byteLength;
-      dv.setUint32(0, 0xd7b7ab1e, false);
-      dv.setUint32(4, dtboTot, false);
-      dv.setUint32(8, 32, false);
-      dv.setUint32(12, 32, false);
-      dv.setUint32(16, 1, false);
-      dv.setUint32(20, 32, false);
-      dv.setUint32(24, 4096, false);
-      dv.setUint32(32, badFdt.byteLength, false);
-      dv.setUint32(36, 64, false);
-      dtboBad.set(badFdt, 64);
-      const dtboAvb = appendAvbHashFooter(dtboBad, "dtbo", partSize);
+      const dtboAvb = appendAvbHashFooter(makeSyntheticDtboImg({ fdtBytes: badFdt }), "dtbo", partSize);
       expect(() =>
         assertValidBootImageSet(
           pdx223,
@@ -2197,43 +2114,12 @@ describe("Pre-flash boot image, AVB v1.0 hash footer, live partition presence, a
     }
     heavyWords[2 + propCount * 3] = 2;
     heavyWords[2 + propCount * 3 + 1] = 9;
-    const heavyOffRsv = 40;
-    const heavyOffStruct = 56;
-    const heavySzStruct = heavyWords.length * 4;
-    const heavyOffStrings = heavyOffStruct + heavySzStruct;
-    const heavySzStrings = longNameLen + 1;
-    const heavyTotal = heavyOffStrings + heavySzStrings;
-    const heavyFdt = new Uint8Array(heavyTotal);
-    const hv = new DataView(heavyFdt.buffer);
-    hv.setUint32(0, 0xd00dfeed, false);
-    hv.setUint32(4, heavyTotal, false);
-    hv.setUint32(8, heavyOffStruct, false);
-    hv.setUint32(12, heavyOffStrings, false);
-    hv.setUint32(16, heavyOffRsv, false);
-    hv.setUint32(20, 17, false);
-    hv.setUint32(24, 16, false);
-    hv.setUint32(32, heavySzStrings, false);
-    hv.setUint32(36, heavySzStruct, false);
-    for (let i = 0; i < heavyWords.length; i += 1) {
-      hv.setUint32(heavyOffStruct + i * 4, heavyWords[i]!, false);
-    }
-    heavyFdt.fill(0x61, heavyOffStrings, heavyOffStrings + longNameLen);
-    heavyFdt[heavyOffStrings + longNameLen] = 0;
+    const heavyStrings = new Uint8Array(longNameLen + 1);
+    heavyStrings.fill(0x61, 0, longNameLen);
+    const heavyFdt = buildCustomFdt(heavyWords, heavyStrings);
 
     const heavyPartSize = 1024 * 1024;
-    const heavyDtbo = new Uint8Array(Math.ceil((64 + heavyFdt.byteLength) / 4096) * 4096);
-    const hdv = new DataView(heavyDtbo.buffer);
-    hdv.setUint32(0, 0xd7b7ab1e, false);
-    hdv.setUint32(4, 64 + heavyFdt.byteLength, false);
-    hdv.setUint32(8, 32, false);
-    hdv.setUint32(12, 32, false);
-    hdv.setUint32(16, 1, false);
-    hdv.setUint32(20, 32, false);
-    hdv.setUint32(24, 4096, false);
-    hdv.setUint32(32, heavyFdt.byteLength, false);
-    hdv.setUint32(36, 64, false);
-    heavyDtbo.set(heavyFdt, 64);
-    const heavyDtboAvb = appendAvbHashFooter(heavyDtbo, "dtbo", heavyPartSize);
+    const heavyDtboAvb = appendAvbHashFooter(makeSyntheticDtboImg({ fdtBytes: heavyFdt }), "dtbo", heavyPartSize);
     const tStart = performance.now();
     expect(() =>
       assertValidBootImageSet(
@@ -2392,22 +2278,7 @@ describe("Pre-flash boot image, AVB v1.0 hash footer, live partition presence, a
     ).toThrow(/malformed \/__symbols__ entry/i);
 
     // FDT_NOP preceding root FDT_BEGIN_NODE violates libfdt and MUST fail closed.
-    const nopBeforeRoot = new Uint8Array(76);
-    const nv = new DataView(nopBeforeRoot.buffer);
-    nv.setUint32(0, 0xd00dfeed, false);
-    nv.setUint32(4, 76, false);
-    nv.setUint32(8, 56, false);
-    nv.setUint32(12, 76, false);
-    nv.setUint32(16, 40, false);
-    nv.setUint32(20, 17, false);
-    nv.setUint32(24, 16, false);
-    nv.setUint32(32, 0, false);
-    nv.setUint32(36, 20, false);
-    nv.setUint32(56, 4, false); // FDT_NOP before root!
-    nv.setUint32(60, 1, false);
-    nv.setUint32(64, 0, false);
-    nv.setUint32(68, 2, false);
-    nv.setUint32(72, 9, false);
+    const nopBeforeRoot = buildCustomFdt([4, 1, 0, 2, 9], []);
     const nopDtbo = appendAvbHashFooter(makeSyntheticDtboImg({ fdtBytes: nopBeforeRoot }), "dtbo", partSize);
     expect(() =>
       assertValidBootImageSet(
@@ -2451,132 +2322,10 @@ describe("Pre-flash boot image, AVB v1.0 hash footer, live partition presence, a
   });
 });
 
-function createFastbootVarMockDevice(vars: Record<string, string | null>): {
-  device: USBDevice;
-  queriedVars: string[];
-} {
-  const queriedVars: string[] = [];
-  let pendingResponse = "OKAY";
-  let opened = false;
-
-  const mock = {
-    get opened() {
-      return opened;
-    },
-    manufacturerName: "Google",
-    productName: "Android Bootloader",
-    configuration: { configurationValue: 1 },
-    configurations: [
-      {
-        configurationValue: 1,
-        interfaces: [
-          {
-            interfaceNumber: 0,
-            alternates: [
-              {
-                alternateSetting: 0,
-                interfaceClass: 0xff,
-                interfaceSubclass: 0x42,
-                interfaceProtocol: 0x03,
-                endpoints: [
-                  { direction: "in", type: "bulk", endpointNumber: 1 },
-                  { direction: "out", type: "bulk", endpointNumber: 2 },
-                ],
-              },
-            ],
-          },
-        ],
-      },
-    ],
-    open: async () => {
-      opened = true;
-    },
-    close: async () => {
-      opened = false;
-    },
-    selectConfiguration: async () => undefined,
-    claimInterface: async () => undefined,
-    releaseInterface: async () => undefined,
-    selectAlternateInterface: async () => undefined,
-    transferOut: async (_ep: number, data: BufferSource) => {
-      const bytes =
-        data instanceof ArrayBuffer
-          ? new Uint8Array(data)
-          : new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
-      const cmd = new TextDecoder().decode(bytes);
-      if (cmd.startsWith("getvar:")) {
-        const name = cmd.slice("getvar:".length);
-        queriedVars.push(name);
-        const val = vars[name];
-        pendingResponse = val === undefined || val === null ? `FAILunknown var ${name}` : `OKAY${val}`;
-      } else {
-        pendingResponse = "OKAY";
-      }
-      return { status: "ok", bytesWritten: bytes.byteLength } as USBOutTransferResult;
-    },
-    transferIn: async () => {
-      const encoded = new TextEncoder().encode(pendingResponse);
-      return {
-        status: "ok",
-        data: new DataView(encoded.buffer, encoded.byteOffset, encoded.byteLength),
-      } as USBInTransferResult;
-    },
-  };
-
-  return { device: mock as unknown as USBDevice, queriedVars };
-}
-
 describe("5-partition Header v4 (rango) & dynamic partition support", () => {
   const raven = getDeviceProfile("raven")!;
   const oriole = getDeviceProfile("oriole")!;
-  const rangoFixture: DeviceProfile = getDeviceProfile("rango") ?? {
-    codename: "rango",
-    name: "Google Pixel 10 Pro Fold",
-    arch: "arm64",
-    soc: "lga",
-    fastbootProducts: ["rango"],
-    kernelBackend: "grapheneos-6.18",
-    kleafTarget: "rango",
-    bootHeaderVersion: 4,
-    hasInitBoot: true,
-    hasVendorBoot: true,
-    hasVendorKernelBoot: true,
-    hasDtbo: true,
-    avbHashFooter: false,
-    rootfsPartition: "userdata",
-    rootfsLabel: "headless-root",
-    partitionLimits: {
-      boot: 67108864,
-      init_boot: 8388608,
-      vendor_boot: 67108864,
-      vendor_kernel_boot: 67108864,
-      dtbo: 16777216,
-    },
-    bootctrlBackend: "none",
-    allowedBootloaders: [],
-    verificationStatus: "experimental",
-    supportedDistros: ["debian"],
-    distroVerificationStatus: Object.fromEntries(KNOWN_DISTROS.map((d) => [d, "experimental"])) as DeviceProfile["distroVerificationStatus"],
-    panelVariants: {},
-    supportsKdeDesktop: false,
-    statusLabel: "Experimental (verified live boot)",
-    statusSummary: "Pixel 10 Pro Fold live-boot verified experimental profile.",
-    defaultSlot: "b",
-    preferDefaultSlot: false,
-    supportsChargeLimit: true,
-    supportsFrigate: false,
-    supportsKismet: true,
-    usbVendorId: "18d1",
-    usbProductId: "4ee0",
-    fastbootInterfaceLabel: "Android Bootloader Interface",
-    fastbootEntrySteps: [
-      "Power off the phone.",
-      "Hold Volume Down + Power until Fastboot Mode appears.",
-      "Connect it to this computer with a USB-C data cable.",
-    ],
-    fastbootReturnHint: "Hold Volume Down while it restarts to get back to Fastboot Mode.",
-    cameras: [],
-  };
+  const rangoFixture = getDeviceProfile("rango")!;
 
   it("keeps raven and oriole synced as 3-partition GS101 profiles with vendor_kernel_boot disabled", () => {
     for (const dev of [raven, oriole]) {
@@ -2887,618 +2636,277 @@ describe("5-partition Header v4 (rango) & dynamic partition support", () => {
   });
 
   it("sync-devices.mjs derives hasVendorBoot, hasVendorKernelBoot, hasDtbo, vendor_kernel_boot limits, and rango metadata", () => {
-    const syncScript = pathToFileURL(path.resolve(__dirname, "../scripts/sync-devices.mjs")).href;
-    const evalScript = `
-      import { DEVICE_METADATA, parseEnvFile, buildDeviceProfile, buildDeviceCatalog } from ${JSON.stringify(syncScript)};
-      const rangoEnv = parseEnvFile(\`
-        DEVICE_CODENAME="rango"
-        DEVICE_NAME="Google Pixel 10 Pro Fold"
-        DEVICE_SOC="lga"
-        BOOT_HEADER_VERSION="4"
-        HAS_INIT_BOOT="1"
-        HAS_VENDOR_BOOT="1"
-        HAS_VENDOR_KERNEL_BOOT="1"
-        HAS_DTBO="1"
-        BOOT_PARTITION_SIZE="67108864"
-        INIT_BOOT_PARTITION_SIZE="8388608"
-        VENDOR_BOOT_PARTITION_SIZE="67108864"
-        VENDOR_KERNEL_BOOT_PARTITION_SIZE="134217728"
-        DTBO_PARTITION_SIZE="16777216"
-        DEVICE_VERIFICATION_STATUS="verified"
-      \`);
-      const rango = buildDeviceProfile("rango", rangoEnv);
-      const catalog = buildDeviceCatalog();
-      const catalogRango = catalog.devices.find((d) => d.codename === "rango");
-      const fallbackLimits = buildDeviceProfile("rango-default", parseEnvFile(\`
+    const rangoEnv = parseEnvFile(`
+      DEVICE_CODENAME="rango"
+      DEVICE_NAME="Google Pixel 10 Pro Fold"
+      DEVICE_SOC="lga"
+      BOOT_HEADER_VERSION="4"
+      HAS_INIT_BOOT="1"
+      HAS_VENDOR_BOOT="1"
+      HAS_VENDOR_KERNEL_BOOT="1"
+      HAS_DTBO="1"
+      BOOT_PARTITION_SIZE="67108864"
+      INIT_BOOT_PARTITION_SIZE="8388608"
+      VENDOR_BOOT_PARTITION_SIZE="67108864"
+      VENDOR_KERNEL_BOOT_PARTITION_SIZE="134217728"
+      DTBO_PARTITION_SIZE="16777216"
+      DEVICE_VERIFICATION_STATUS="verified"
+    `);
+    const rango = buildDeviceProfile("rango", rangoEnv);
+    const catalogRango = buildDeviceCatalog().devices.find((d) => d.codename === "rango")!;
+    const fallbackLimits = buildDeviceProfile(
+      "rango-default",
+      parseEnvFile(`
         DEVICE_CODENAME="rango"
         BOOT_HEADER_VERSION="4"
         HAS_VENDOR_KERNEL_BOOT="1"
-      \`));
-      const v2 = buildDeviceProfile("legacy-v2", parseEnvFile(\`
+      `)
+    );
+    const v2 = buildDeviceProfile(
+      "legacy-v2",
+      parseEnvFile(`
         DEVICE_CODENAME="legacy-v2"
         BOOT_HEADER_VERSION="2"
         HAS_DTBO="0"
-      \`));
-      const noVb = buildDeviceProfile("no-vb", parseEnvFile(\`
+      `)
+    );
+    const noVb = buildDeviceProfile(
+      "no-vb",
+      parseEnvFile(`
         DEVICE_CODENAME="no-vb"
         BOOT_HEADER_VERSION="4"
         HAS_VENDOR_BOOT="0"
         HAS_VENDOR_KERNEL_BOOT="1"
         HAS_DTBO="0"
-      \`));
-      console.log(JSON.stringify({ rangoMeta: DEVICE_METADATA.rango, catalogRango, rango, fallbackLimits, v2, noVb }));
-    `;
-    const out = execFileSync(process.execPath, ["--input-type=module", "-e", evalScript], { encoding: "utf8" });
-    const parsed = JSON.parse(out) as {
-      rangoMeta: { verificationStatus?: string; statusLabel: string; cameras: unknown[] };
-      catalogRango: DeviceProfile;
-      rango: DeviceProfile;
-      fallbackLimits: DeviceProfile;
-      v2: DeviceProfile;
-      noVb: DeviceProfile;
-    };
+      `)
+    );
 
-    expect(parsed.rangoMeta.verificationStatus).toBeUndefined();
-    expect(parsed.catalogRango.verificationStatus).toBe("verified");
-    expect(parsed.rangoMeta.statusLabel).toBe("Verified live");
-    expect(parsed.rangoMeta.cameras.length).toBeGreaterThanOrEqual(8);
+    const rangoMeta = DEVICE_METADATA.rango as { verificationStatus?: string; statusLabel: string; cameras: unknown[] };
+    expect(rangoMeta.verificationStatus).toBeUndefined();
+    expect(catalogRango.verificationStatus).toBe("verified");
+    expect(rangoMeta.statusLabel).toBe("Verified live");
+    expect(rangoMeta.cameras.length).toBeGreaterThanOrEqual(8);
 
-    expect(parsed.rango.hasInitBoot).toBe(true);
-    expect(parsed.rango.hasVendorBoot).toBe(true);
-    expect(parsed.rango.hasVendorKernelBoot).toBe(true);
-    expect(parsed.rango.hasDtbo).toBe(true);
-    expect(parsed.rango.partitionLimits.vendor_kernel_boot).toBe(134217728);
-    expect(parsed.rango.cameras.length).toBeGreaterThanOrEqual(8);
+    expect(rango.hasInitBoot).toBe(true);
+    expect(rango.hasVendorBoot).toBe(true);
+    expect(rango.hasVendorKernelBoot).toBe(true);
+    expect(rango.hasDtbo).toBe(true);
+    expect(rango.partitionLimits.vendor_kernel_boot).toBe(134217728);
+    expect(rango.cameras.length).toBeGreaterThanOrEqual(8);
 
-    expect(parsed.fallbackLimits.hasVendorBoot).toBe(true);
-    expect(parsed.fallbackLimits.hasVendorKernelBoot).toBe(true);
-    expect(parsed.fallbackLimits.hasDtbo).toBe(true);
-    expect(parsed.fallbackLimits.partitionLimits.vendor_kernel_boot).toBe(67108864);
+    expect(fallbackLimits.hasVendorBoot).toBe(true);
+    expect(fallbackLimits.hasVendorKernelBoot).toBe(true);
+    expect(fallbackLimits.hasDtbo).toBe(true);
+    expect(fallbackLimits.partitionLimits.vendor_kernel_boot).toBe(67108864);
 
-    expect(parsed.v2.hasVendorBoot).toBe(false);
-    expect(parsed.v2.hasVendorKernelBoot).toBe(false);
-    expect(parsed.v2.hasDtbo).toBe(false);
+    expect(v2.hasVendorBoot).toBe(false);
+    expect(v2.hasVendorKernelBoot).toBe(false);
+    expect(v2.hasDtbo).toBe(false);
 
-    expect(parsed.noVb.hasVendorBoot).toBe(false);
-    expect(parsed.noVb.hasVendorKernelBoot).toBe(true);
-    expect(parsed.noVb.hasDtbo).toBe(false);
+    expect(noVb.hasVendorBoot).toBe(false);
+    expect(noVb.hasVendorKernelBoot).toBe(true);
+    expect(noVb.hasDtbo).toBe(false);
   });
 
   it("sync-devices.mjs enforces the hardware-verification gate and rejects unverified or non-A/B promotions", () => {
-    const syncScript = pathToFileURL(path.resolve(__dirname, "../scripts/sync-devices.mjs")).href;
-    const evalScript = `
-      import fs from "node:fs";
-      import os from "node:os";
-      import path from "node:path";
-      import { DEVICE_METADATA, parseEnvFile, buildDeviceProfile, validateHardwareVerificationRecord } from ${JSON.stringify(syncScript)};
+    // 1. DEVICE_METADATA never hardcodes verificationStatus
+    const hardcodedMetaKeys = Object.entries(DEVICE_METADATA)
+      .filter(([, meta]) => "verificationStatus" in meta)
+      .map(([k]) => k);
+    expect(hardcodedMetaKeys).toEqual([]);
 
-      const results = {};
-      // 1. DEVICE_METADATA never hardcodes verificationStatus
-      results.hardcodedMetaKeys = Object.entries(DEVICE_METADATA)
-        .filter(([, meta]) => "verificationStatus" in meta)
-        .map(([k]) => k);
+    // 2. Strict env parser rejects shell injection / export / whitespace after '=' / literal-only flag expansion
+    const badEnvCases = [
+      'export DEVICE_CODENAME="bad"\n',
+      "FOO=bar evil_cmd\n",
+      "FOO= evil_cmd\n",
+      'FOO= "bar"\n',
+      "FOO=bar>out\n",
+      "FOO=#notcomment\n",
+      "REQUIRED_DTB_SYMBOLS=firmware\u00a0\n",
+      "FOO=bar\u00a0#notcomment\n",
+      'FOO="bar"\u00a0\n',
+      'FOO="a\\"#evil"\n',
+      'AVB_HASH_FOOTER="${AVB_HASH_FOOTER:-1}"\n',
+      'FASTBOOT_PRODUCTS="${FASTBOOT_PRODUCTS:-fake}"\n',
+      'REQUIRED_DTB_SYMBOLS="${SYMS:-firmware}"\n',
+      'REQUIRED_DTB_SYMBOLS="firmware $$"\n',
+      'FOO="$?"\n',
+      'FOO="${0:-label}"\n',
+      "FOO=${1:-label}\n",
+      'KERNEL_BACKEND="${PORT_BACKEND:-grapheneos-6.1}"\n',
+      'DEVICE_CODENAME="${DEV:-raven}"\n',
+    ];
+    for (const snippet of badEnvCases) {
+      expect(() => parseEnvFile(snippet, {}, { strict: true })).toThrow();
+    }
 
-      // 2. Strict env parser rejects shell injection / export / whitespace after '=' / literal-only flag expansion
-      const badEnvCases = [
-        'export DEVICE_CODENAME="bad"\\n',
-        'FOO=bar evil_cmd\\n',
-        'FOO= evil_cmd\\n',
-        'FOO= "bar"\\n',
-        'FOO=bar>out\\n',
-        'FOO=#notcomment\\n',
-        'REQUIRED_DTB_SYMBOLS=firmware\\u00a0\\n',
-        'FOO=bar\\u00a0#notcomment\\n',
-        'FOO="bar"\\u00a0\\n',
-        'FOO="a\\\\"#evil"\\n',
-        'AVB_HASH_FOOTER="\${AVB_HASH_FOOTER:-1}"\\n',
-        'FASTBOOT_PRODUCTS="\${FASTBOOT_PRODUCTS:-fake}"\\n',
-        'REQUIRED_DTB_SYMBOLS="\${SYMS:-firmware}"\\n',
-        'REQUIRED_DTB_SYMBOLS="firmware $$"\\n',
-        'FOO="$?"\\n',
-        'FOO="\${0:-label}"\\n',
-        'FOO=\${1:-label}\\n',
-        'KERNEL_BACKEND="\${PORT_BACKEND:-grapheneos-6.1}"\\n',
-        'DEVICE_CODENAME="\${DEV:-raven}"\\n',
-      ];
-      results.strictBadCasesRejected = badEnvCases.every((snippet) => {
-        try {
-          parseEnvFile(snippet, {}, { strict: true });
-          return false;
-        } catch {
-          return true;
-        }
-      });
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "hp-sync-gate-"));
+    try {
+      const devDir = path.join(tmp, "devices", "fake");
+      fs.mkdirSync(devDir, { recursive: true });
 
       // 3. Verified device without hardware-verification.json is blocked
-      const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "hp-sync-gate-"));
-      try {
-        const devDir = path.join(tmp, "devices", "fake");
-        fs.mkdirSync(devDir, { recursive: true });
-        const envParsed = parseEnvFile(
-          'DEVICE_CODENAME="fake"\\nDEVICE_NAME="Fake"\\nKERNEL_BACKEND="mainline"\\nMAINLINE_KERNEL_COMMIT="v7.3.8"\\nBOOT_HEADER_VERSION="4"\\nDEVICE_VERIFICATION_STATUS="verified"\\nBOOTCTRL_BACKEND="none"\\n',
+      const envParsed = parseEnvFile(
+        'DEVICE_CODENAME="fake"\nDEVICE_NAME="Fake"\nKERNEL_BACKEND="mainline"\nMAINLINE_KERNEL_COMMIT="v7.3.8"\nBOOT_HEADER_VERSION="4"\nDEVICE_VERIFICATION_STATUS="verified"\nBOOTCTRL_BACKEND="none"\n',
+        {},
+        { strict: true }
+      );
+      expect(() => buildDeviceProfile("fake", envParsed, { devDir, enforceGate: true, repoRoot: tmp })).toThrow(
+        /hardware-verification\.json/i
+      );
+
+      // 4. Experimental device with BOOTCTRL_BACKEND=devinfo is blocked
+      const expEnv = parseEnvFile(
+        'DEVICE_CODENAME="fake"\nDEVICE_NAME="Fake"\nKERNEL_BACKEND="mainline"\nBOOT_HEADER_VERSION="4"\nDEVICE_VERIFICATION_STATUS="experimental"\nBOOTCTRL_BACKEND="devinfo"\n',
+        {},
+        { strict: true }
+      );
+      expect(() => buildDeviceProfile("fake", expEnv, { devDir, enforceGate: true, repoRoot: tmp })).toThrow(
+        /BOOTCTRL_BACKEND="none"/i
+      );
+
+      // 4b. Invalid, comma-separated, or NBSP REQUIRED_DTB_SYMBOLS tokens are blocked
+      for (const badVal of ["firmware bad/sym", "firmware,arch_timer", "firmware\u00a0arch_timer", "\u00a0firmware"]) {
+        const badSymEnv = parseEnvFile(
+          `DEVICE_CODENAME="fake"\nDEVICE_NAME="Fake"\nKERNEL_BACKEND="mainline"\nBOOT_HEADER_VERSION="4"\nDEVICE_VERIFICATION_STATUS="experimental"\nREQUIRED_DTB_SYMBOLS="${badVal}"\n`,
           {},
-          { strict: true },
+          { strict: true }
         );
-        try {
-          buildDeviceProfile("fake", envParsed, { devDir, enforceGate: true, repoRoot: tmp });
-          results.missingRecordBlocked = false;
-        } catch (e) {
-          results.missingRecordBlocked = /hardware-verification\\.json/i.test(e.message);
-        }
-
-        // 4. Experimental device with BOOTCTRL_BACKEND=devinfo is blocked
-        const expEnv = parseEnvFile(
-          'DEVICE_CODENAME="fake"\\nDEVICE_NAME="Fake"\\nKERNEL_BACKEND="mainline"\\nBOOT_HEADER_VERSION="4"\\nDEVICE_VERIFICATION_STATUS="experimental"\\nBOOTCTRL_BACKEND="devinfo"\\n',
-          {},
-          { strict: true },
+        expect(() => buildDeviceProfile("fake", badSymEnv, { devDir, enforceGate: true, repoRoot: tmp })).toThrow(
+          /REQUIRED_DTB_SYMBOLS/i
         );
-        try {
-          buildDeviceProfile("fake", expEnv, { devDir, enforceGate: true, repoRoot: tmp });
-          results.experimentalBootctrlBlocked = false;
-        } catch (e) {
-          results.experimentalBootctrlBlocked = /BOOTCTRL_BACKEND="none"/i.test(e.message);
-        }
-
-        // 4b. Invalid, comma-separated, or NBSP REQUIRED_DTB_SYMBOLS tokens are blocked
-        results.badDtbSymbolBlocked = [
-          "firmware bad/sym",
-          "firmware,arch_timer",
-          "firmware\\u00a0arch_timer",
-          "\\u00a0firmware",
-        ].every((badVal) => {
-          const badSymEnv = parseEnvFile(
-            'DEVICE_CODENAME="fake"\\nDEVICE_NAME="Fake"\\nKERNEL_BACKEND="mainline"\\nBOOT_HEADER_VERSION="4"\\nDEVICE_VERIFICATION_STATUS="experimental"\\nREQUIRED_DTB_SYMBOLS="' +
-              badVal +
-              '"\\n',
-            {},
-            { strict: true },
-          );
-          try {
-            buildDeviceProfile("fake", badSymEnv, { devDir, enforceGate: true, repoRoot: tmp });
-            return false;
-          } catch (e) {
-            return /REQUIRED_DTB_SYMBOLS/i.test(e.message);
-          }
-        });
-
-        // 5. Stage 7 OTA/WebUSB, cross-slot default, and avb_hash_footer mismatches are rejected
-        const stage7Errors = validateHardwareVerificationRecord(
-          {
-            schema_version: 1,
-            device: "fake",
-            verified_on_real_hardware: true,
-            verified_date: "2026-12-01",
-            verified_by: "test",
-            hardware_units: "Fake unit",
-            kernel_backend: "mainline",
-            kernel_commit: "v7.3.8",
-            kernel_release: "7.3.8",
-            is_ab_device: true,
-            boot_header_version: 4,
-            has_init_boot: false,
-            has_vendor_boot: true,
-            has_vendor_kernel_boot: false,
-            has_dtbo: true,
-            avb_hash_footer: true,
-            bootctrl_backend: "devinfo",
-            bootctrl_allow_slot_switch: false,
-            fastboot_product: "fake",
-            bootloader_versions: ["bl-1"],
-            required_checks: {
-              bootloader_unlocked: true,
-              stage1_initramfs_boot: true,
-              debian_cold_boot_ssh: true,
-              networking_verified: true,
-              usb_recovery_console: true,
-              docker_verified: true,
-              ab_bootctrl_verified: true,
-              same_slot_ota_verified: false,
-              webusb_install_verified: false,
-              cross_slot_ota_verified: false,
-            },
-            notes: "Synthetic Stage 7 check test",
-          },
-          {
-            codename: "fake",
-            fastbootProducts: ["fake"],
-            kernelBackend: "mainline",
-            expectedKernelCommit: "v7.3.8",
-            bootHeaderVersion: 4,
-            hasInitBoot: false,
-            hasVendorBoot: true,
-            hasVendorKernelBoot: false,
-            hasDtbo: true,
-            avbHashFooter: false,
-            bootctrlBackend: "devinfo",
-            bootctrlAllowSlotSwitch: true,
-            allowedBootloaders: ["bl-1"],
-            isAb: true,
-          },
-        );
-        results.stage7Blocked =
-          stage7Errors.some((e) => /avb_hash_footer/.test(e)) &&
-          stage7Errors.some((e) => /bootctrl_allow_slot_switch/.test(e)) &&
-          stage7Errors.some((e) => /same_slot_ota_verified/.test(e)) &&
-          stage7Errors.some((e) => /webusb_install_verified/.test(e)) &&
-          stage7Errors.some((e) => /cross_slot_ota_verified/.test(e));
-
-        // 6. Non-A/B device cannot be promoted to verified on WebUSB
-        const nonAbErrors = validateHardwareVerificationRecord(
-          {
-            schema_version: 1,
-            device: "fake",
-            verified_on_real_hardware: true,
-            verified_date: "2026-12-01",
-            verified_by: "test",
-            hardware_units: "Fake unit",
-            kernel_backend: "mainline",
-            kernel_commit: "v7.3.8",
-            kernel_release: "7.3.8",
-            is_ab_device: false,
-            boot_header_version: 2,
-            has_init_boot: false,
-            has_vendor_boot: false,
-            has_vendor_kernel_boot: false,
-            has_dtbo: false,
-            avb_hash_footer: false,
-            bootctrl_backend: "none",
-            bootctrl_allow_slot_switch: false,
-            fastboot_product: "fake",
-            bootloader_versions: ["bl-1"],
-            required_checks: {
-              bootloader_unlocked: true,
-              stage1_initramfs_boot: true,
-              debian_cold_boot_ssh: true,
-              networking_verified: true,
-              usb_recovery_console: true,
-              docker_verified: true,
-              ab_bootctrl_verified: false,
-              same_slot_ota_verified: true,
-              webusb_install_verified: false,
-              cross_slot_ota_verified: false,
-            },
-            notes: "Synthetic non-A/B test",
-          },
-          {
-            codename: "fake",
-            fastbootProducts: ["fake"],
-            kernelBackend: "mainline",
-            expectedKernelCommit: "v7.3.8",
-            bootHeaderVersion: 2,
-            hasInitBoot: false,
-            hasVendorBoot: false,
-            hasVendorKernelBoot: false,
-            hasDtbo: false,
-            avbHashFooter: false,
-            bootctrlBackend: "none",
-            bootctrlAllowSlotSwitch: false,
-            allowedBootloaders: [],
-            isAb: false,
-          },
-        );
-        results.nonAbBlocked = nonAbErrors.some((e) => /non-A\\/B/i.test(e));
-
-        // 7. raven is no longer grandfathered: all Stage 7 checks are enforced
-        const ravenStage7Errors = validateHardwareVerificationRecord(
-          {
-            schema_version: 1,
-            device: "raven",
-            verified_on_real_hardware: true,
-            verified_date: "2026-12-10",
-            verified_by: "test",
-            hardware_units: "Test unit",
-            kernel_backend: "grapheneos-6.1",
-            kernel_commit: "0f4cb276261d7a272c2e96b5c3b2cd98241ea76d",
-            kernel_release: "6.1.193+ LTS",
-            is_ab_device: true,
-            boot_header_version: 4,
-            has_init_boot: false,
-            has_vendor_boot: true,
-            has_vendor_kernel_boot: false,
-            has_dtbo: true,
-            avb_hash_footer: false,
-            bootctrl_backend: "devinfo",
-            bootctrl_allow_slot_switch: true,
-            fastboot_product: "raven",
-            bootloader_versions: ["slider-17.0-15681480"],
-            required_checks: {
-              bootloader_unlocked: true,
-              stage1_initramfs_boot: true,
-              debian_cold_boot_ssh: true,
-              networking_verified: true,
-              usb_recovery_console: true,
-              docker_verified: true,
-              ab_bootctrl_verified: true,
-              same_slot_ota_verified: false,
-              webusb_install_verified: false,
-              cross_slot_ota_verified: false,
-            },
-            notes: "Synthetic raven ungrandfathered check",
-          },
-          {
-            codename: "raven",
-            fastbootProducts: ["raven"],
-            kernelBackend: "grapheneos-6.1",
-            expectedKernelCommit: "0f4cb276261d7a272c2e96b5c3b2cd98241ea76d",
-            bootHeaderVersion: 4,
-            hasInitBoot: false,
-            hasVendorBoot: true,
-            hasVendorKernelBoot: false,
-            hasDtbo: true,
-            avbHashFooter: false,
-            bootctrlBackend: "devinfo",
-            bootctrlAllowSlotSwitch: true,
-            allowedBootloaders: ["slider-17.0-15681480"],
-            isAb: true,
-          },
-        );
-        results.ravenStage7Blocked =
-          ravenStage7Errors.some((e) => /same_slot_ota_verified/.test(e)) &&
-          ravenStage7Errors.some((e) => /webusb_install_verified/.test(e)) &&
-          ravenStage7Errors.some((e) => /cross_slot_ota_verified/.test(e));
-
-        // 8. Exact-case bootloader matching & abl_sha256 validation
-        const caseDriftErrors = validateHardwareVerificationRecord(
-          {
-            schema_version: 1,
-            device: "pdx223",
-            verified_on_real_hardware: true,
-            verified_date: "2026-12-18",
-            verified_by: "test",
-            hardware_units: "Test unit",
-            kernel_backend: "mainline",
-            kernel_commit: "v7.3.8",
-            kernel_release: "7.3.8",
-            is_ab_device: true,
-            boot_header_version: 4,
-            has_init_boot: false,
-            has_vendor_boot: true,
-            has_vendor_kernel_boot: false,
-            has_dtbo: true,
-            avb_hash_footer: true,
-            bootctrl_backend: "gpt-ab",
-            bootctrl_allow_slot_switch: false,
-            fastboot_product: "XQ-CT72",
-            bootloader_versions: ["8450-0001_x_boot_sm8450_la2.0_u_205"],
-            abl_sha256: ["a".repeat(64)],
-            xbl_sha256: ["c".repeat(64)],
-            required_checks: {
-              bootloader_unlocked: true,
-              stage1_initramfs_boot: true,
-              debian_cold_boot_ssh: true,
-              networking_verified: true,
-              usb_recovery_console: true,
-              docker_verified: true,
-              ab_bootctrl_verified: true,
-              same_slot_ota_verified: true,
-              webusb_install_verified: true,
-              cross_slot_ota_verified: false,
-            },
-            notes: "Synthetic case-drift + abl_sha256/xbl_sha256 mismatch check",
-          },
-          {
-            codename: "pdx223",
-            fastbootProducts: ["pdx223", "XQ-CT72"],
-            kernelBackend: "mainline",
-            expectedKernelCommit: "v7.3.8",
-            bootHeaderVersion: 4,
-            hasInitBoot: false,
-            hasVendorBoot: true,
-            hasVendorKernelBoot: false,
-            hasDtbo: true,
-            avbHashFooter: true,
-            bootctrlBackend: "gpt-ab",
-            bootctrlAllowSlotSwitch: false,
-            allowedBootloaders: ["8450-0001_X_Boot_SM8450_LA2.0_U_205"],
-            allowedAblSha256: ["b".repeat(64)],
-            allowedXblSha256: ["d".repeat(64)],
-            isAb: true,
-          },
-        );
-        const nullAblErrors = validateHardwareVerificationRecord(
-          {
-            schema_version: 1,
-            device: "pdx223",
-            verified_on_real_hardware: true,
-            verified_date: "2026-12-18",
-            verified_by: "test",
-            hardware_units: "Test unit",
-            kernel_backend: "mainline",
-            kernel_commit: "v7.3.8",
-            kernel_release: "7.3.8",
-            is_ab_device: true,
-            boot_header_version: 4,
-            has_init_boot: false,
-            has_vendor_boot: true,
-            has_vendor_kernel_boot: false,
-            has_dtbo: true,
-            avb_hash_footer: true,
-            bootctrl_backend: "gpt-ab",
-            bootctrl_allow_slot_switch: false,
-            fastboot_product: "XQ-CT72",
-            bootloader_versions: ["8450-0001_X_Boot_SM8450_LA2.0_U_205"],
-            abl_sha256: null,
-            xbl_sha256: null,
-            required_checks: {
-              bootloader_unlocked: true,
-              stage1_initramfs_boot: true,
-              debian_cold_boot_ssh: true,
-              networking_verified: true,
-              usb_recovery_console: true,
-              docker_verified: true,
-              ab_bootctrl_verified: true,
-              same_slot_ota_verified: true,
-              webusb_install_verified: true,
-              cross_slot_ota_verified: false,
-            },
-            notes: "Synthetic abl_sha256/xbl_sha256 null rejection check",
-          },
-          {
-            codename: "pdx223",
-            fastbootProducts: ["pdx223", "XQ-CT72"],
-            kernelBackend: "mainline",
-            expectedKernelCommit: "v7.3.8",
-            bootHeaderVersion: 4,
-            hasInitBoot: false,
-            hasVendorBoot: true,
-            hasVendorKernelBoot: false,
-            hasDtbo: true,
-            avbHashFooter: true,
-            bootctrlBackend: "gpt-ab",
-            bootctrlAllowSlotSwitch: false,
-            allowedBootloaders: ["8450-0001_X_Boot_SM8450_LA2.0_U_205"],
-            allowedAblSha256: [],
-            allowedXblSha256: [],
-            isAb: true,
-          },
-        );
-        const unpairedErrors = validateHardwareVerificationRecord(
-          {
-            schema_version: 1,
-            device: "pdx223",
-            verified_on_real_hardware: true,
-            verified_date: "2026-12-18",
-            verified_by: "test",
-            hardware_units: "Test unit",
-            kernel_backend: "mainline",
-            kernel_commit: "v7.3.8",
-            kernel_release: "7.3.8",
-            is_ab_device: true,
-            boot_header_version: 4,
-            has_init_boot: false,
-            has_vendor_boot: true,
-            has_vendor_kernel_boot: false,
-            has_dtbo: true,
-            avb_hash_footer: true,
-            bootctrl_backend: "gpt-ab",
-            bootctrl_allow_slot_switch: false,
-            fastboot_product: "XQ-CT72",
-            bootloader_versions: ["8450-0001_X_Boot_SM8450_LA2.0_U_205"],
-            abl_sha256: ["a".repeat(64)],
-            required_checks: {
-              bootloader_unlocked: true,
-              stage1_initramfs_boot: true,
-              debian_cold_boot_ssh: true,
-              networking_verified: true,
-              usb_recovery_console: true,
-              docker_verified: true,
-              ab_bootctrl_verified: true,
-              same_slot_ota_verified: true,
-              webusb_install_verified: true,
-              cross_slot_ota_verified: false,
-            },
-            notes: "Synthetic unpaired abl_sha256 without xbl_sha256 rejection check",
-          },
-          {
-            codename: "pdx223",
-            fastbootProducts: ["pdx223", "XQ-CT72"],
-            kernelBackend: "mainline",
-            expectedKernelCommit: "v7.3.8",
-            bootHeaderVersion: 4,
-            hasInitBoot: false,
-            hasVendorBoot: true,
-            hasVendorKernelBoot: false,
-            hasDtbo: true,
-            avbHashFooter: true,
-            bootctrlBackend: "gpt-ab",
-            bootctrlAllowSlotSwitch: false,
-            allowedBootloaders: ["8450-0001_X_Boot_SM8450_LA2.0_U_205"],
-            allowedAblSha256: ["a".repeat(64)],
-            allowedXblSha256: [],
-            isAb: true,
-          },
-        );
-        const pdxWebUsbBlocked = validateHardwareVerificationRecord(
-          {
-            schema_version: 1,
-            device: "pdx223",
-            verified_on_real_hardware: true,
-            verified_date: "2026-12-18",
-            verified_by: "test",
-            hardware_units: "Test unit",
-            kernel_backend: "mainline",
-            kernel_commit: "v7.3.8",
-            kernel_release: "7.3.8",
-            is_ab_device: true,
-            boot_header_version: 4,
-            has_init_boot: false,
-            has_vendor_boot: true,
-            has_vendor_kernel_boot: false,
-            has_dtbo: true,
-            avb_hash_footer: true,
-            bootctrl_backend: "gpt-ab",
-            bootctrl_allow_slot_switch: false,
-            fastboot_product: "XQ-CT72",
-            bootloader_versions: ["8450-0001_X_Boot_SM8450_LA2.0_U_205"],
-            abl_sha256: ["a".repeat(64)],
-            xbl_sha256: ["b".repeat(64)],
-            required_checks: {
-              bootloader_unlocked: true,
-              stage1_initramfs_boot: true,
-              debian_cold_boot_ssh: true,
-              networking_verified: true,
-              usb_recovery_console: true,
-              docker_verified: true,
-              ab_bootctrl_verified: true,
-              same_slot_ota_verified: true,
-              webusb_install_verified: false,
-              cross_slot_ota_verified: false,
-            },
-            notes: "Synthetic pdx223 ungrandfathered webusb check",
-          },
-          {
-            codename: "pdx223",
-            fastbootProducts: ["pdx223", "XQ-CT72"],
-            kernelBackend: "mainline",
-            expectedKernelCommit: "v7.3.8",
-            bootHeaderVersion: 4,
-            hasInitBoot: false,
-            hasVendorBoot: true,
-            hasVendorKernelBoot: false,
-            hasDtbo: true,
-            avbHashFooter: true,
-            bootctrlBackend: "gpt-ab",
-            bootctrlAllowSlotSwitch: false,
-            allowedBootloaders: ["8450-0001_X_Boot_SM8450_LA2.0_U_205"],
-            allowedAblSha256: ["a".repeat(64)],
-            allowedXblSha256: ["b".repeat(64)],
-            isAb: true,
-          },
-        );
-        results.caseAndAblDriftBlocked =
-          caseDriftErrors.some((e) => /BOOTCTRL_ALLOW_BOOTLOADERS must exactly match/.test(e)) &&
-          caseDriftErrors.some((e) => /BOOTCTRL_ALLOW_ABL_SHA256 must exactly match/.test(e)) &&
-          caseDriftErrors.some((e) => /BOOTCTRL_ALLOW_XBL_SHA256 must exactly match/.test(e)) &&
-          nullAblErrors.some((e) => /abl_sha256 must be an array/.test(e)) &&
-          nullAblErrors.some((e) => /xbl_sha256 must be an array/.test(e)) &&
-          unpairedErrors.some((e) => /same number of paired entries/.test(e)) &&
-          pdxWebUsbBlocked.some((e) => /webusb_install_verified/.test(e));
-      } finally {
-        fs.rmSync(tmp, { recursive: true, force: true });
       }
-      console.log(JSON.stringify(results));
-    `;
-    const out = execFileSync(process.execPath, ["--input-type=module", "-e", evalScript], { encoding: "utf8" });
-    const parsed = JSON.parse(out) as {
-      hardcodedMetaKeys: string[];
-      strictBadCasesRejected: boolean;
-      missingRecordBlocked: boolean;
-      experimentalBootctrlBlocked: boolean;
-      badDtbSymbolBlocked: boolean;
-      stage7Blocked: boolean;
-      nonAbBlocked: boolean;
-      ravenStage7Blocked: boolean;
-      caseAndAblDriftBlocked: boolean;
-    };
-    expect(parsed.hardcodedMetaKeys).toEqual([]);
-    expect(parsed.strictBadCasesRejected).toBe(true);
-    expect(parsed.missingRecordBlocked).toBe(true);
-    expect(parsed.experimentalBootctrlBlocked).toBe(true);
-    expect(parsed.badDtbSymbolBlocked).toBe(true);
-    expect(parsed.stage7Blocked).toBe(true);
-    expect(parsed.nonAbBlocked).toBe(true);
-    expect(parsed.ravenStage7Blocked).toBe(true);
-    expect(parsed.caseAndAblDriftBlocked).toBe(true);
+
+      // 5. Stage 7 OTA/WebUSB, cross-slot default, and avb_hash_footer mismatches are rejected
+      const stage7Errors = validateHardwareVerificationRecord(
+        makeHardwareVerificationRecord({
+          avb_hash_footer: true,
+          required_checks: {
+            same_slot_ota_verified: false,
+            webusb_install_verified: false,
+            cross_slot_ota_verified: false,
+          },
+        }),
+        makeHardwareVerificationContext({ bootctrlAllowSlotSwitch: true })
+      );
+      expect(stage7Errors.some((e) => /avb_hash_footer/.test(e))).toBe(true);
+      expect(stage7Errors.some((e) => /bootctrl_allow_slot_switch/.test(e))).toBe(true);
+      expect(stage7Errors.some((e) => /same_slot_ota_verified/.test(e))).toBe(true);
+      expect(stage7Errors.some((e) => /webusb_install_verified/.test(e))).toBe(true);
+      expect(stage7Errors.some((e) => /cross_slot_ota_verified/.test(e))).toBe(true);
+
+      // 6. Non-A/B device cannot be promoted to verified on WebUSB
+      const nonAbErrors = validateHardwareVerificationRecord(
+        makeHardwareVerificationRecord({
+          is_ab_device: false,
+          boot_header_version: 2,
+          has_vendor_boot: false,
+          has_dtbo: false,
+          bootctrl_backend: "none",
+          required_checks: { ab_bootctrl_verified: false, webusb_install_verified: false },
+        }),
+        makeHardwareVerificationContext({
+          bootHeaderVersion: 2,
+          hasVendorBoot: false,
+          hasDtbo: false,
+          bootctrlBackend: "none",
+          allowedBootloaders: [],
+          isAb: false,
+        })
+      );
+      expect(nonAbErrors.some((e) => /non-A\/B/i.test(e))).toBe(true);
+
+      // 7. raven is no longer grandfathered: all Stage 7 checks are enforced
+      const ravenStage7Errors = validateHardwareVerificationRecord(
+        makeHardwareVerificationRecord({
+          device: "raven",
+          kernel_backend: "grapheneos-6.1",
+          kernel_commit: "0f4cb276261d7a272c2e96b5c3b2cd98241ea76d",
+          kernel_release: "6.1.193+ LTS",
+          bootctrl_allow_slot_switch: true,
+          fastboot_product: "raven",
+          bootloader_versions: ["slider-17.0-15681480"],
+          required_checks: {
+            same_slot_ota_verified: false,
+            webusb_install_verified: false,
+            cross_slot_ota_verified: false,
+          },
+        }),
+        makeHardwareVerificationContext({
+          codename: "raven",
+          fastbootProducts: ["raven"],
+          kernelBackend: "grapheneos-6.1",
+          expectedKernelCommit: "0f4cb276261d7a272c2e96b5c3b2cd98241ea76d",
+          bootctrlAllowSlotSwitch: true,
+          allowedBootloaders: ["slider-17.0-15681480"],
+        })
+      );
+      expect(ravenStage7Errors.some((e) => /same_slot_ota_verified/.test(e))).toBe(true);
+      expect(ravenStage7Errors.some((e) => /webusb_install_verified/.test(e))).toBe(true);
+      expect(ravenStage7Errors.some((e) => /cross_slot_ota_verified/.test(e))).toBe(true);
+
+      // 8. Exact-case bootloader matching & abl_sha256/xbl_sha256 validation on pdx223
+      const pdxRecordBase = {
+        device: "pdx223",
+        avb_hash_footer: true,
+        bootctrl_backend: "gpt-ab",
+        fastboot_product: "XQ-CT72",
+        bootloader_versions: ["8450-0001_X_Boot_SM8450_LA2.0_U_205"],
+      };
+      const pdxCtxBase = {
+        codename: "pdx223",
+        fastbootProducts: ["pdx223", "XQ-CT72"],
+        avbHashFooter: true,
+        bootctrlBackend: "gpt-ab",
+        allowedBootloaders: ["8450-0001_X_Boot_SM8450_LA2.0_U_205"],
+      };
+
+      const caseDriftErrors = validateHardwareVerificationRecord(
+        makeHardwareVerificationRecord({
+          ...pdxRecordBase,
+          bootloader_versions: ["8450-0001_x_boot_sm8450_la2.0_u_205"],
+          abl_sha256: ["a".repeat(64)],
+          xbl_sha256: ["c".repeat(64)],
+        }),
+        makeHardwareVerificationContext({
+          ...pdxCtxBase,
+          allowedAblSha256: ["b".repeat(64)],
+          allowedXblSha256: ["d".repeat(64)],
+        })
+      );
+      const nullAblErrors = validateHardwareVerificationRecord(
+        makeHardwareVerificationRecord({ ...pdxRecordBase, abl_sha256: null, xbl_sha256: null }),
+        makeHardwareVerificationContext({ ...pdxCtxBase, allowedAblSha256: [], allowedXblSha256: [] })
+      );
+      const unpairedErrors = validateHardwareVerificationRecord(
+        makeHardwareVerificationRecord({ ...pdxRecordBase, abl_sha256: ["a".repeat(64)] }),
+        makeHardwareVerificationContext({ ...pdxCtxBase, allowedAblSha256: ["a".repeat(64)], allowedXblSha256: [] })
+      );
+      const pdxWebUsbErrors = validateHardwareVerificationRecord(
+        makeHardwareVerificationRecord({
+          ...pdxRecordBase,
+          abl_sha256: ["a".repeat(64)],
+          xbl_sha256: ["b".repeat(64)],
+          required_checks: { webusb_install_verified: false },
+        }),
+        makeHardwareVerificationContext({
+          ...pdxCtxBase,
+          allowedAblSha256: ["a".repeat(64)],
+          allowedXblSha256: ["b".repeat(64)],
+        })
+      );
+
+      expect(caseDriftErrors.some((e) => /BOOTCTRL_ALLOW_BOOTLOADERS must exactly match/.test(e))).toBe(true);
+      expect(caseDriftErrors.some((e) => /BOOTCTRL_ALLOW_ABL_SHA256 must exactly match/.test(e))).toBe(true);
+      expect(caseDriftErrors.some((e) => /BOOTCTRL_ALLOW_XBL_SHA256 must exactly match/.test(e))).toBe(true);
+      expect(nullAblErrors.some((e) => /abl_sha256 must be an array/.test(e))).toBe(true);
+      expect(nullAblErrors.some((e) => /xbl_sha256 must be an array/.test(e))).toBe(true);
+      expect(unpairedErrors.some((e) => /same number of paired entries/.test(e))).toBe(true);
+      expect(pdxWebUsbErrors.some((e) => /webusb_install_verified/.test(e))).toBe(true);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
   });
 
   it("validates 5-partition rango boot set through buildValidatedSlotBoundFlashPlan (dtb in vendor_kernel_boot, none in vendor_boot)", () => {

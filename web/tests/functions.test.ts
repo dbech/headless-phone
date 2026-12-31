@@ -4,6 +4,7 @@ import type { ReleasesResponse } from "../src/api/releases";
 import { buildDeviceProfile } from "../scripts/sync-devices.mjs";
 import { createInitialImageSelection, imageSelectionProblem } from "../src/types/image-selection";
 import { sha256Hex } from "../src/crypto/sha256";
+import { createMemoryCache } from "./helpers/test-fixtures";
 
 describe("Cloudflare Pages Functions: /api/releases & /api/releases/:tag/:asset", () => {
   it("normalizes GitHub releases, uses GITHUB_TOKEN only for metadata, and sets security headers", async () => {
@@ -319,18 +320,7 @@ describe("Cloudflare Pages Functions: /api/releases & /api/releases/:tag/:asset"
       apiCalls += 1;
       return new Response("[]", { status: 200, headers: { "Content-Type": "application/json" } });
     };
-    const relCacheMap = new Map<string, { status: number; headers: [string, string][]; body: string }>();
-    const relCache = {
-      match: async (req: RequestInfo | URL) => {
-        const key = typeof req === "string" ? req : req instanceof URL ? req.toString() : req.url;
-        const hit = relCacheMap.get(key);
-        return hit ? new Response(hit.body, { status: hit.status, headers: hit.headers }) : undefined;
-      },
-      put: async (req: RequestInfo | URL, r: Response) => {
-        const key = typeof req === "string" ? req : req instanceof URL ? req.toString() : req.url;
-        relCacheMap.set(key, { status: r.status, headers: Array.from(r.headers.entries()), body: await r.text() });
-      },
-    } as unknown as Cache;
+    const relCache = createMemoryCache();
 
     const head1 = await handleReleasesIndex(
       new Request("https://installer.example/api/releases", { method: "HEAD" }),
@@ -415,22 +405,7 @@ describe("Cloudflare Pages Functions: /api/releases & /api/releases/:tag/:asset"
       fetchCount += 1;
       return commitFetch(input, init);
     };
-    const cacheMap = new Map<string, { status: number; headers: [string, string][]; body: string }>();
-    const fakeCache = {
-      match: async (req: RequestInfo | URL) => {
-        const key = typeof req === "string" ? req : req instanceof URL ? req.toString() : req.url;
-        const hit = cacheMap.get(key);
-        return hit ? new Response(hit.body, { status: hit.status, headers: hit.headers }) : undefined;
-      },
-      put: async (req: RequestInfo | URL, resp: Response) => {
-        const key = typeof req === "string" ? req : req instanceof URL ? req.toString() : req.url;
-        cacheMap.set(key, {
-          status: resp.status,
-          headers: Array.from(resp.headers.entries()),
-          body: await resp.text(),
-        });
-      },
-    } as unknown as Cache;
+    const fakeCache = createMemoryCache();
 
     const headMiss = await handleArchiveSha256(
       new Request(`https://installer.example/api/archive-sha256/${commitSha}`, { method: "HEAD" }),

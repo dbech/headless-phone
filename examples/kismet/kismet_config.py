@@ -38,6 +38,7 @@ import os
 import pathlib
 import re
 import secrets
+import select
 import shutil
 import socket
 import stat
@@ -56,7 +57,6 @@ DEFAULT_NET_SYSFS = pathlib.Path("/sys/class/net")
 DEFAULT_BT_SYSFS = pathlib.Path("/sys/class/bluetooth")
 DEFAULT_USB_SYSFS = pathlib.Path("/sys/bus/usb/devices")
 DEFAULT_STATE_DIR = pathlib.Path("/var/lib/headless-kismet")
-DEFAULT_SITE_CONF = pathlib.Path("/etc/kismet/kismet_site.conf")
 DEFAULT_GNSS_TTY = pathlib.Path("/dev/ttyBCM")
 DEFAULT_SYSFS_ROOT = pathlib.Path("/sys")
 DEFAULT_ROOT = pathlib.Path("/")
@@ -137,14 +137,7 @@ def _read_text(path: pathlib.Path) -> str | None:
 def _which_tool(name: str, override: str | None = None) -> str | None:
     if override is not None:
         return override if override else None
-    found = shutil.which(name)
-    if found:
-        return found
-    for prefix in ("/usr/sbin", "/sbin", "/usr/bin", "/usr/local/bin"):
-        cand = pathlib.Path(prefix) / name
-        if cand.is_file() and os.access(cand, os.X_OK):
-            return str(cand)
-    return None
+    return shutil.which(name) or shutil.which(name, path="/usr/sbin:/sbin:/usr/bin:/usr/local/bin")
 
 
 def sanitize_conf_value(value: str, field_name: str) -> str:
@@ -159,11 +152,102 @@ def sanitize_conf_value(value: str, field_name: str) -> str:
     return cleaned
 
 
-def validate_iface_name(name: str, *, kind: str = "interface") -> str:
+def validate_iface_name(name: str, *, kind: str = "interface", max_len: int = 32) -> str:
     cleaned = sanitize_conf_value(name, kind)
-    if not VALID_IFACE_RE.match(cleaned) or "," in cleaned or "=" in cleaned or "/" in cleaned:
+    if (
+        len(cleaned) > max_len
+        or cleaned in (".", "..")
+        or cleaned.startswith("-")
+        or not VALID_IFACE_RE.match(cleaned)
+    ):
         raise ValueError(f"invalid {kind} name: {name!r}")
     return cleaned
+
+
+_NMEA_HEX2_RE = re.compile(r"^[0-9A-Fa-f]{2}$")
+
+
+def verify_nmea_checksum(line: str) -> str | None:
+    """Validate strict ASCII NMEA 0183 `$...*HH` checksum and return sentence body or None."""
+    s = line.strip()
+    if not s.startswith("$") or "*" not in s:
+        return None
+    body, csum = s[1:].rsplit("*", 1)
+    if not body or not _NMEA_HEX2_RE.match(csum):
+        return None
+    try:
+        body_bytes = body.encode("ascii")
+    except UnicodeEncodeError:
+        return None
+    calc = 0
+    for b in body_bytes:
+        calc ^= b
+    return body if calc == int(csum, 16) else None
+
+
+class SignalSafeWake:
+    """Self-pipe wake primitive safe to trigger from both signal handlers and worker threads."""
+
+    def __init__(self) -> None:
+        self._r, self._w = os.pipe()
+        try:
+            os.set_blocking(self._r, False)
+            os.set_blocking(self._w, False)
+        except BaseException:
+            self.close()
+            raise
+
+    @property
+    def read_fd(self) -> int:
+        return self._r
+
+    def set(self) -> None:
+        try:
+            os.write(self._w, b"\x01")
+        except OSError:
+            pass
+
+    def wait(self, timeout: float) -> bool:
+        try:
+            ready, _, _ = select.select([self._r], [], [], max(0.0, timeout))
+        except (InterruptedError, OSError, ValueError):
+            return True
+        return bool(ready)
+
+    def clear(self) -> None:
+        while True:
+            try:
+                if not os.read(self._r, 256):
+                    break
+            except BlockingIOError:
+                break
+            except OSError:
+                break
+
+    def close(self) -> None:
+        for attr in ("_r", "_w"):
+            fd = getattr(self, attr, -1)
+            if fd >= 0:
+                setattr(self, attr, -1)
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+
+
+def wait_interruptible(seconds: float, wake_fd: int, is_stopped: Callable[[], bool]) -> None:
+    """Sleep up to `seconds` while waking immediately on wake_fd or is_stopped()."""
+    deadline = time.monotonic() + max(0.0, seconds)
+    while not is_stopped():
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            break
+        try:
+            rlist, _, _ = select.select([wake_fd], [], [], min(0.25, rem))
+        except (OSError, ValueError):
+            break
+        if rlist:
+            break
 
 
 def validate_bind_address(addr: str) -> str:
@@ -374,17 +458,12 @@ def _find_qcom_mpss_remoteproc(sysfs_root: pathlib.Path = DEFAULT_SYSFS_ROOT) ->
     rproc_dir = sysfs_root / "class" / "remoteproc"
     if not rproc_dir.is_dir():
         return None
-    for rp in sorted(rproc_dir.glob("remoteproc*")):
+    for rp in sorted(rproc_dir.glob("remoteproc*"), key=lambda p: _natural_sort_key(p.name)):
         name = (_read_text(rp / "name") or "").lower()
         fw = (_read_text(rp / "firmware") or "").lower()
-        compat = ""
-        cpath = rp / "device" / "of_node" / "compatible"
-        try:
-            if cpath.is_file():
-                compat = cpath.read_bytes().decode("ascii", errors="ignore").lower()
-        except OSError:
-            pass
-        if any(tok in field for tok in ("mpss", "modem") for field in (name, fw, compat)):
+        compat = (_read_text(rp / "device" / "of_node" / "compatible") or "").lower()
+        label = (_read_text(rp / "device" / "of_node" / "label") or "").lower()
+        if any(tok in field for tok in ("mpss", "modem") for field in (name, fw, compat, label)):
             return rp
     return None
 
@@ -438,6 +517,22 @@ def _qcom_mpss_gnss_ready(
     return bool(_which_tool("rmtfs", rmtfs_bin)) and bool(_which_tool("tqftpserv", tqftpserv_bin))
 
 
+def _slsi_gnss_ready(
+    *,
+    sysfs_root: pathlib.Path = DEFAULT_SYSFS_ROOT,
+    root: pathlib.Path = DEFAULT_ROOT,
+) -> bool:
+    if not (root / "dev" / "gnss_ipc").exists():
+        return False
+    if not (
+        (root / "vendor" / "bin" / "hw" / "gnssd").is_file()
+        and (root / "vendor" / "etc" / "gnss" / "gps.cfg").is_file()
+    ):
+        return False
+    modem_state = (_read_text(sysfs_root / "devices" / "platform" / "cpif" / "modem_state") or "").upper()
+    return modem_state == "ONLINE"
+
+
 def detect_onboard_gnss(
     *,
     gnss_tty: pathlib.Path = DEFAULT_GNSS_TTY,
@@ -447,12 +542,14 @@ def detect_onboard_gnss(
     rmtfs_bin: str | None = None,
     tqftpserv_bin: str | None = None,
 ) -> tuple[bool, str | None]:
-    """Detect onboard GNSS support across Pixel GS101 (BCM47765) and Qualcomm (QMI LOC)."""
+    """Detect onboard GNSS support across Pixel GS101 (BCM47765), Tensor G5 (SLSI), and Qualcomm (QMI LOC)."""
     ctl = _which_tool("gnss-ctl", gnss_ctl_bin)
     if not ctl:
         return False, None
     if gnss_tty.exists():
         return True, "bcm47765"
+    if _slsi_gnss_ready(sysfs_root=sysfs_root, root=root):
+        return True, "slsi-gnssif"
     mpss_rp = _find_qcom_mpss_remoteproc(sysfs_root)
     if mpss_rp is not None and _qcom_mpss_gnss_ready(
         mpss_rp,
@@ -463,17 +560,6 @@ def detect_onboard_gnss(
     ):
         return True, "qmi-loc"
     return False, None
-
-
-def detect_pixel_gnss(
-    gnss_tty: pathlib.Path = DEFAULT_GNSS_TTY,
-    gnss_ctl_bin: str | None = None,
-) -> bool:
-    """Return True when Pixel GS101 Broadcom BCM47765 GNSS hardware + CLI are available."""
-    ctl = _which_tool("gnss-ctl", gnss_ctl_bin)
-    if not ctl:
-        return False
-    return gnss_tty.exists()
 
 
 def detect_hardware_summary(
@@ -542,10 +628,8 @@ def render_kismet_site_conf(
     sdr_count: int = 0,
     gps_mode: str = "off",
     gnss_port: int = DEFAULT_GNSS_PORT,
-    admin_user: str | None = None,
-    admin_password: str | None = None,
 ) -> str:
-    """Render a metadata/WIDS-only /etc/kismet/kismet_site.conf."""
+    """Render a metadata/WIDS-only /etc/kismet/kismet_site.conf (credentials live in 0600 kismet_httpd.conf)."""
     codename = re.sub(r"[^A-Za-z0-9._-]+", "-", sanitize_conf_value(device_codename, "device_codename"))
     dev_desc = sanitize_conf_value(device_name, "device_name")
     bind = validate_bind_address(bind_address)
@@ -557,8 +641,6 @@ def render_kismet_site_conf(
         raise ValueError(f"unsupported sdr_mode: {sdr_mode!r}")
     if gps_mode not in VALID_GPS_MODES:
         raise ValueError(f"unsupported gps_mode: {gps_mode!r}")
-    if (admin_user is None) != (admin_password is None):
-        raise ValueError("admin_user and admin_password must either both be set or both omitted")
 
     bt_list: list[str] = []
     for hci in bluetooth_ifaces:
@@ -588,14 +670,6 @@ def render_kismet_site_conf(
         f"httpd_bind_address={bind}",
         f"httpd_port={httpd_port}",
     ]
-
-    if admin_user is not None and admin_password is not None:
-        lines.extend(
-            [
-                f"httpd_username={sanitize_conf_value(admin_user, 'admin_user')}",
-                f"httpd_password={sanitize_conf_value(admin_password, 'admin_password')}",
-            ]
-        )
 
     lines.extend(
         [
@@ -693,16 +767,8 @@ def _parse_source_target(spec: str) -> tuple[str, dict[str, str]]:
 
 def _parse_gps_entry(spec: str) -> tuple[str, int | None]:
     """Parse Kismet `gps=type:k=v,...` into (gps_mode, tcp_port_or_None)."""
-    if ":" in spec:
-        gtype, rest = spec.split(":", 1)
-    else:
-        gtype, rest = spec, ""
-    gtype = gtype.strip().lower()
-    opts: dict[str, str] = {}
-    for item in rest.split(","):
-        if "=" in item:
-            k, v = item.split("=", 1)
-            opts[k.strip().lower()] = v.strip()
+    gtype, opts = _parse_source_target(spec)
+    gtype = gtype.lower()
     if gtype == "tcp":
         port_val: int | None = None
         if "port" in opts:
@@ -735,7 +801,9 @@ def _read_trusted_conf_file(path: pathlib.Path, *, require_root_owner: bool = Tr
     try:
         fd = os.open(str(path), flags)
     except OSError as exc:
-        raise OSError(f"cannot safely open config {path}: {exc}") from exc
+        raise OSError(
+            exc.errno, f"cannot safely open config {path}: {exc.strerror or exc}", str(path)
+        ) from exc
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
@@ -753,6 +821,63 @@ def _read_trusted_conf_file(path: pathlib.Path, *, require_root_owner: bool = Tr
                 pass
 
 
+def read_trusted_token(
+    path: pathlib.Path,
+    *,
+    require_root_owner: bool = True,
+    max_bytes: int = 4096,
+) -> str | None:
+    """Read a short Kismet API token safely with O_NOFOLLOW|O_NONBLOCK (returns None on error)."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(str(path), flags)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > max_bytes:
+            return None
+        if require_root_owner and hasattr(os, "geteuid") and os.geteuid() == 0 and st.st_uid != 0:
+            return None
+        with os.fdopen(fd, "r", encoding="utf-8", errors="replace") as fh:
+            fd = -1
+            tok = fh.read(max_bytes).strip()
+            return tok if tok else None
+    except OSError:
+        return None
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+def _iter_conf_assignments(
+    text: str, *, label: str = "", errors: list[str] | None = None
+) -> Any:
+    """Yield (lineno, directive, is_append, val) matching Kismet configfile.cc line parsing."""
+    for lineno, raw in enumerate(text.splitlines(keepends=True), start=1):
+        # Match Kismet 2026-10-R1 configfile.cc (fgets(...) == NULL || feof(configf)):
+        # an unterminated final line lacking '\n' is ignored by Kismet.
+        if not raw.endswith("\n"):
+            continue
+        stripped = raw.strip()
+        if not stripped or stripped.startswith("#") or "=" not in stripped:
+            continue
+        raw_key, val = stripped.split("=", 1)
+        is_append = raw_key.endswith("+")
+        directive = raw_key[:-1].strip() if is_append else raw_key.strip()
+        val = val.strip()
+        if not directive:
+            if errors is not None:
+                errors.append(f"{label}:{lineno}: empty key")
+            continue
+        if not val:
+            continue
+        yield lineno, directive, is_append, val
+
+
 def parse_httpd_auth_credentials(text: str) -> tuple[str, str] | None:
     """Parse non-empty `httpd_username` and `httpd_password` from a Kismet httpd conf.
 
@@ -763,18 +888,7 @@ def parse_httpd_auth_credentials(text: str) -> tuple[str, str] | None:
     """
     user: str | None = None
     pw: str | None = None
-    for raw in text.splitlines(keepends=True):
-        if not raw.endswith("\n"):
-            continue
-        s = raw.strip()
-        if not s or s.startswith("#") or "=" not in s:
-            continue
-        raw_key, val = s.split("=", 1)
-        is_append = raw_key.endswith("+")
-        directive = raw_key[:-1].strip() if is_append else raw_key.strip()
-        val = val.strip()
-        if not directive or not val:
-            continue
+    for _lineno, directive, _is_append, val in _iter_conf_assignments(text):
         k = directive.lower()
         if k == "httpd_username" and user is None:
             user = val
@@ -858,6 +972,7 @@ def _collect_override_files(
     main_path: pathlib.Path,
     *,
     site_d_dir: pathlib.Path | None = None,
+    include_site_d: bool = True,
     extra_overrides: Sequence[pathlib.Path] = (),
     errors: list[str] | None = None,
 ) -> list[tuple[str, str]]:
@@ -868,10 +983,10 @@ def _collect_override_files(
     """
     collected: list[tuple[str, str]] = []
     seen: set[pathlib.Path] = {main_path.resolve()} if main_path.exists() else set()
-    conf_dir = main_path.parent
-    dropin_dir = site_d_dir if site_d_dir is not None else (conf_dir / "kismet_site.d")
-
-    candidates = _list_override_dir_files(dropin_dir, errors=errors)
+    candidates: list[pathlib.Path] = []
+    if include_site_d:
+        dropin_dir = site_d_dir if site_d_dir is not None else (main_path.parent / "kismet_site.d")
+        candidates.extend(_list_override_dir_files(dropin_dir, errors=errors))
     candidates.extend(extra_overrides)
 
     for cand in candidates:
@@ -954,29 +1069,7 @@ def _parse_single_conf_layer(
         return []
     entries: list[tuple[str, int, str, bool, str]] = []
 
-    for lineno, raw in enumerate(text.splitlines(keepends=True), start=1):
-        # Match Kismet 2026-10-R1 configfile.cc (fgets(...) == NULL || feof(configf)):
-        # an unterminated final line lacking '\n' is ignored by Kismet.
-        if not raw.endswith("\n"):
-            continue
-        stripped = raw.strip()
-        if not stripped or stripped.startswith("#"):
-            continue
-        if "=" not in stripped:
-            # Match Kismet 2026-10-R1 configfile.cc (eq == string::npos -> skip),
-            # which also allows stock /etc/kismet/kismet_uav.conf line 1.
-            continue
-        raw_key, val = stripped.split("=", 1)
-        is_append = raw_key.endswith("+")
-        directive = raw_key[:-1].strip() if is_append else raw_key.strip()
-        val = val.strip()
-        if not directive:
-            errors.append(f"{label}:{lineno}: empty key")
-            continue
-        # Match Kismet 2026-10-R1 configfile.cc (L148-L154): empty assignments are skipped.
-        if not val:
-            continue
-
+    for lineno, directive, is_append, val in _iter_conf_assignments(text, label=label, errors=errors):
         # Match Kismet 2026-10-R1 configfile.cc (L156-L179): include/override directives are
         # matched case-sensitively BEFORE lowercasing regular setting keys.
         # Do NOT skip an opt_override target merely because an earlier include= parsed it:
@@ -1069,28 +1162,23 @@ def validate_site_conf_text(
     # Kismet's kismet.conf loads kismet_site.conf followed by kismet_site.d via
     # opt_override_dir (each drop-in file is its own override layer); explicit
     # wildcard opt_override=*.conf directives append one grouped layer to the FIFO queue.
-    override_queue: list[list[tuple[str, str, pathlib.Path | None]]] = [
+    # When validating root `kismet.conf`, `extra_texts` (--extra-override) apply AFTER
+    # kismet.conf's own opt_override/opt_override_dir layers; when validating standalone
+    # `kismet_site.conf`, `extra_texts` represents pre-queued kismet_site.d drop-ins.
+    is_root_kismet_conf = pathlib.Path(main_label).name == "kismet.conf"
+    extra_layers: list[list[tuple[str, str, pathlib.Path | None]]] = [
         [(lbl, body, None)] for lbl, body in extra_texts
     ]
-    layers: list[tuple[list[tuple[str, str, pathlib.Path | None]], bool]] = [
-        ([(main_label, text, next(iter(initial_seen), None))], False)
-    ]
+    override_queue: list[list[tuple[str, str, pathlib.Path | None]]] = (
+        [] if is_root_kismet_conf else extra_layers
+    )
+    pending_extras: list[list[tuple[str, str, pathlib.Path | None]]] = (
+        extra_layers if is_root_kismet_conf else []
+    )
 
-    idx = 0
-    override_steps = 0
-    max_override_steps = 512
-    while idx < len(layers) or override_queue:
-        if idx < len(layers):
-            group, is_override = layers[idx]
-            idx += 1
-        else:
-            override_steps += 1
-            if override_steps > max_override_steps:
-                errors.append("Kismet opt_override recursion/layer limit exceeded")
-                break
-            group = override_queue.pop(0)
-            is_override = True
-
+    def _apply_layer(
+        group: list[tuple[str, str, pathlib.Path | None]], *, is_override: bool
+    ) -> None:
         layer_vals: dict[str, list[str]] = {}
         layer_replace: dict[str, bool] = {}
 
@@ -1118,6 +1206,23 @@ def validate_site_conf_text(
                 config_map[key] = vals
             else:
                 config_map.setdefault(key, []).extend(vals)
+
+    _apply_layer([(main_label, text, next(iter(initial_seen), None))], is_override=False)
+
+    override_steps = 0
+    max_override_steps = 512
+    for phase in (override_queue, pending_extras):
+        while phase:
+            if phase is pending_extras:
+                override_queue.append(phase.pop(0))
+            while override_queue:
+                override_steps += 1
+                if override_steps > max_override_steps:
+                    errors.append("Kismet opt_override recursion/layer limit exceeded")
+                    override_queue.clear()
+                    pending_extras.clear()
+                    break
+                _apply_layer(override_queue.pop(0), is_override=True)
 
     def fetch_opt(key: str, default: str = "") -> str:
         vals = config_map.get(key.lower())
@@ -1298,14 +1403,15 @@ def render_hostapd_conf(
     country_code: str = "US",
 ) -> str:
     """Render an isolated WPA2-PSK CCMP hostapd.conf for local Web UI access."""
-    iface = validate_iface_name(ap_iface, kind="AP interface")
-    if len(iface) > 15:
-        raise ValueError(f"AP interface name exceeds Linux IFNAMSIZ limit (15): {ap_iface!r}")
+    iface = validate_iface_name(ap_iface, kind="AP interface", max_len=15)
     clean_ssid = sanitize_conf_value(ssid, "ap_ssid")
     if len(clean_ssid.encode("utf-8")) > 32:
         raise ValueError("ap_ssid must be 1..32 bytes")
-    clean_pass = sanitize_conf_value(passphrase, "ap_passphrase")
-    if not (8 <= len(clean_pass) <= 63):
+    if (
+        not isinstance(passphrase, str)
+        or not (8 <= len(passphrase) <= 63)
+        or any(not (0x20 <= ord(ch) <= 0x7E) for ch in passphrase)
+    ):
         raise ValueError("ap_passphrase must be 8..63 printable ASCII characters")
     if not isinstance(channel, int) or isinstance(channel, bool) or not (1 <= channel <= 11):
         raise ValueError(f"ap_channel must be in 1..11 (2.4 GHz), got {channel!r}")
@@ -1328,7 +1434,7 @@ def render_hostapd_conf(
             "auth_algs=1",
             "ignore_broadcast_ssid=0",
             "wpa=2",
-            f"wpa_passphrase={clean_pass}",
+            f"wpa_passphrase={passphrase}",
             "wpa_key_mgmt=WPA-PSK",
             "rsn_pairwise=CCMP",
             "",
@@ -1340,14 +1446,9 @@ def render_dnsmasq_conf(
     *,
     ap_iface: str = "ap0",
     ap_ip: str = "10.42.0.1",
-    dhcp_start: str | None = None,
-    dhcp_end: str | None = None,
-    hostname_alias: str = "kismet.local",
 ) -> str:
     """Render an isolated dnsmasq.conf bound strictly to ap_iface (never conflicts with systemd-resolved)."""
-    iface = validate_iface_name(ap_iface, kind="AP interface")
-    if len(iface) > 15:
-        raise ValueError(f"AP interface name exceeds Linux IFNAMSIZ limit (15): {ap_iface!r}")
+    iface = validate_iface_name(ap_iface, kind="AP interface", max_len=15)
     try:
         packed = socket.inet_pton(socket.AF_INET, ap_ip)
     except OSError as exc:
@@ -1356,18 +1457,8 @@ def render_dnsmasq_conf(
     if octets[3] in (0, 255):
         raise ValueError(f"ap_ip cannot be a /24 network or broadcast address: {ap_ip!r}")
     prefix = f"{octets[0]}.{octets[1]}.{octets[2]}"
-    if dhcp_start is None:
-        dhcp_start = f"{prefix}.10" if octets[3] < 10 or octets[3] > 100 else f"{prefix}.110"
-    if dhcp_end is None:
-        dhcp_end = f"{prefix}.100" if octets[3] < 10 or octets[3] > 100 else f"{prefix}.200"
-    for label, ip in (("dhcp_start", dhcp_start), ("dhcp_end", dhcp_end)):
-        try:
-            socket.inet_pton(socket.AF_INET, ip)
-        except OSError as exc:
-            raise ValueError(f"invalid IPv4 address for {label}: {ip!r}") from exc
-    alias = sanitize_conf_value(hostname_alias, "hostname_alias")
-    if not re.fullmatch(r"[A-Za-z0-9.-]{1,63}", alias):
-        raise ValueError(f"invalid hostname alias: {hostname_alias!r}")
+    dhcp_start = f"{prefix}.10" if octets[3] < 10 or octets[3] > 100 else f"{prefix}.110"
+    dhcp_end = f"{prefix}.100" if octets[3] < 10 or octets[3] > 100 else f"{prefix}.200"
 
     return "\n".join(
         [
@@ -1379,7 +1470,7 @@ def render_dnsmasq_conf(
             f"dhcp-range={dhcp_start},{dhcp_end},255.255.255.0,12h",
             f"dhcp-option=option:router,{ap_ip}",
             f"dhcp-option=option:dns-server,{ap_ip}",
-            f"address=/{alias}/{ap_ip}",
+            f"address=/kismet.local/{ap_ip}",
             "dhcp-leasefile=/run/headless-kismet/dnsmasq.leases",
             "",
         ]
@@ -1387,13 +1478,13 @@ def render_dnsmasq_conf(
 
 
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Refuse HTTP redirects so API credentials are never forwarded cross-origin."""
+
     def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> Any:
         raise urllib.error.HTTPError(req.full_url, code, f"redirect refused ({msg})", headers, fp)
 
 
-def _local_opener() -> urllib.request.OpenerDirector:
-    """Build a direct local HTTP opener with proxies and redirects disabled."""
-    return urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirectHandler())
+NO_REDIRECT_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirectHandler())
 
 
 def _encode_proc_ipv4(ip: str) -> str:
@@ -1597,19 +1688,16 @@ def verify_connected_peer_pid(
         return None
 
     deadline = time.monotonic() + max(0.05, wait_s)
-    while time.monotonic() < deadline:
+    while True:
         inode = find_peer_inode()
         if inode and inode != "0":
             if inode in _pid_socket_inodes(expected_pid, proc_root=proc_root):
                 return True
-            # Re-check once after refreshing fds in case accept() just completed; else another PID accepted it.
-            if inode in _pid_socket_inodes(expected_pid, proc_root=proc_root):
-                return True
-            return False
         if not (proc_root / str(expected_pid)).exists():
             return False
+        if time.monotonic() >= deadline:
+            return False
         time.sleep(0.01)
-    return False
 
 
 def _local_http_request(
@@ -1663,26 +1751,45 @@ def check_kismet_api_token(
 
     Returns `(valid, reachable)`.
     """
-    if role == "scanreport":
-        body = json.dumps({"source_uuid": "invalid", "source_name": "role-check", "reports": []}).encode("utf-8")
+    def _probe(
+        method: str,
+        path: str,
+        *,
+        headers: dict[str, str],
+        body: bytes | None = None,
+    ) -> tuple[int | None, bytes, bool]:
         try:
-            status, raw = _local_http_request(
+            st, raw = _local_http_request(
                 kismet_url,
-                "POST",
-                "/phy/phy80211/scan/scan_report.cmd",
-                headers={
-                    "Content-Type": "application/json",
-                    "Cookie": f"KISMET={api_token}",
-                },
+                method,
+                path,
+                headers=headers,
                 body=body,
                 timeout_s=timeout_s,
                 expected_pid=expected_pid,
                 proc_root=proc_root,
             )
-        except (PermissionError, urllib.error.HTTPError):
-            return False, True
+            return st, raw, True
+        except PermissionError:
+            raise
+        except urllib.error.HTTPError:
+            return None, b"", True
         except (http.client.HTTPException, TimeoutError, OSError):
-            return False, False
+            return None, b"", False
+
+    if role == "scanreport":
+        body = json.dumps({"source_uuid": "invalid", "source_name": "role-check", "reports": []}).encode("utf-8")
+        status, raw, reachable = _probe(
+            "POST",
+            "/phy/phy80211/scan/scan_report.cmd",
+            headers={
+                "Content-Type": "application/json",
+                "Cookie": f"KISMET={api_token}",
+            },
+            body=body,
+        )
+        if status is None:
+            return False, reachable
 
         err_text = raw.decode("utf-8", errors="replace").lower()
         scan_ok = (200 <= status < 300) or (status == 500 and "invalid source uuid" in err_text)
@@ -1690,37 +1797,23 @@ def check_kismet_api_token(
             return False, True
 
         # Reject over-privileged admin tokens: /session/check_login accepts ONLY LOGON_ROLE (admin).
-        try:
-            login_status, _ = _local_http_request(
-                kismet_url,
-                "GET",
-                "/session/check_login",
-                headers={"Cookie": f"KISMET={api_token}"},
-                timeout_s=timeout_s,
-                expected_pid=expected_pid,
-                proc_root=proc_root,
-            )
-        except (PermissionError, urllib.error.HTTPError):
-            return False, True
-        except (http.client.HTTPException, TimeoutError, OSError):
-            return False, False
+        login_status, _, reachable = _probe(
+            "GET",
+            "/session/check_login",
+            headers={"Cookie": f"KISMET={api_token}"},
+        )
+        if login_status is None:
+            return False, reachable
         return (login_status in (401, 403)), True
 
-    try:
-        status, _ = _local_http_request(
-            kismet_url,
-            "GET",
-            "/session/check_session",
-            headers={"Cookie": f"KISMET={api_token}"},
-            timeout_s=timeout_s,
-            expected_pid=expected_pid,
-            proc_root=proc_root,
-        )
-        return (200 <= status < 300), True
-    except (PermissionError, urllib.error.HTTPError):
-        return False, True
-    except (http.client.HTTPException, TimeoutError, OSError):
-        return False, False
+    status, _, reachable = _probe(
+        "GET",
+        "/session/check_session",
+        headers={"Cookie": f"KISMET={api_token}"},
+    )
+    if status is None:
+        return False, reachable
+    return (200 <= status < 300), True
 
 
 def _revoke_kismet_api_token(
@@ -1882,22 +1975,17 @@ def _resolve_plan(args: argparse.Namespace) -> tuple[dict[str, Any], dict[str, A
         else:
             sdr_mode = "off"
     elif sdr_mode == "rtl433":
-        if not args.skip_helper_check and (not summary["has_rtl_433"] or not summary["has_cap_rtl433"]):
+        if not summary["has_rtl_433"] or not summary["has_cap_rtl433"]:
             raise ValueError(
                 "sdr_mode=rtl433 requires both 'rtl_433' and 'kismet_cap_sdr_rtl433' installed"
             )
     elif sdr_mode == "rtladsb":
-        if not args.skip_helper_check and not summary["has_cap_rtladsb"]:
+        if not summary["has_cap_rtladsb"]:
             raise ValueError("sdr_mode=rtladsb requires 'kismet_cap_sdr_rtladsb' installed")
 
     gps_mode = args.gps_mode
     if gps_mode == "auto":
-        if summary.get("gnss_available"):
-            gps_mode = "gnss"
-        elif summary.get("pixel_gnss_available"):
-            gps_mode = "pixel-gnss"
-        else:
-            gps_mode = "off"
+        gps_mode = "gnss" if summary.get("gnss_available") else "off"
 
     plan = {
         "device_codename": dev["codename"],
@@ -1937,12 +2025,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_ren.add_argument("--bt-iface", action="append", default=[], help="Explicit Bluetooth HCI iface (opt-in active scan)")
     p_ren.add_argument("--no-bluetooth", action="store_true", help="Explicitly disable Bluetooth capture sources")
     p_ren.add_argument("--sdr-mode", choices=VALID_SDR_MODES, default="auto")
-    p_ren.add_argument("--skip-helper-check", action="store_true", help="Skip checking SDR helper binaries on disk")
     p_ren.add_argument("--gps-mode", choices=VALID_GPS_MODES, default="auto")
     p_ren.add_argument("--gnss-port", type=int, default=DEFAULT_GNSS_PORT)
-    p_ren.add_argument("--admin-user", default=None)
-    p_ren.add_argument("--admin-password", default=None)
-    p_ren.add_argument("--print-plan-json", action="store_true", help="Print resolved JSON plan to stdout")
 
     p_val = sub.add_parser("validate", help="Validate and inspect an existing kismet_site.conf file")
     p_val.add_argument("path", help="Path to kismet_site.conf")
@@ -1954,10 +2038,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_ap = sub.add_parser("render-ap", help="Render hostapd.conf and dnsmasq.conf for local WPA2 hotspot mode")
     p_ap.add_argument("--ap-iface", default="ap0")
     p_ap.add_argument("--ssid", required=True)
-    p_ap.add_argument("--passphrase", default=None)
     p_ap.add_argument(
         "--passphrase-file",
-        default=None,
+        required=True,
         help="Read WPA2 passphrase from a trusted file (raw line or passphrase=...)",
     )
     p_ap.add_argument("--channel", type=int, default=6)
@@ -2036,46 +2119,23 @@ def main(argv: list[str] | None = None) -> int:
                 sdr_count=plan["sdr_count"],
                 gps_mode=plan["gps_mode"],
                 gnss_port=plan["gnss_port"],
-                admin_user=args.admin_user,
-                admin_password=args.admin_password,
             )
             if args.output == "-":
-                if args.print_plan_json:
-                    print(json.dumps(plan, indent=2))
-                else:
-                    sys.stdout.write(rendered)
+                sys.stdout.write(rendered)
             else:
-                mode = 0o640 if args.admin_password else 0o644
-                atomic_write_text(pathlib.Path(args.output), rendered, mode=mode)
-                if args.print_plan_json:
-                    print(json.dumps(plan, indent=2))
+                atomic_write_text(pathlib.Path(args.output), rendered, mode=0o644)
             return 0
 
         if args.command == "validate":
             main_path = pathlib.Path(args.path)
             resolved_main, content = _read_trusted_conf_file(main_path)
             dropin_errors: list[str] = []
-            if main_path.name == "kismet.conf":
-                # Root kismet.conf drives its own include / opt_override / opt_override_dir order;
-                # only load explicit CLI --extra-override files here so kismet_site.d is not applied
-                # before kismet_site.conf.
-                extras: list[tuple[str, str]] = []
-                seen_extra: set[pathlib.Path] = {resolved_main}
-                for extra_p in (pathlib.Path(e) for e in args.extra_override):
-                    try:
-                        res_e, txt_e = _read_trusted_conf_file(extra_p)
-                    except (OSError, ValueError, PermissionError) as exc:
-                        dropin_errors.append(f"untrusted or unreadable Kismet override {extra_p}: {exc}")
-                        continue
-                    if res_e not in seen_extra:
-                        seen_extra.add(res_e)
-                        extras.append((str(extra_p), txt_e))
-            else:
-                extras = _collect_override_files(
-                    main_path,
-                    extra_overrides=[pathlib.Path(e) for e in args.extra_override],
-                    errors=dropin_errors,
-                )
+            extras = _collect_override_files(
+                main_path,
+                include_site_d=(main_path.name != "kismet.conf"),
+                extra_overrides=[pathlib.Path(e) for e in args.extra_override],
+                errors=dropin_errors,
+            )
             mgmt_ifaces = ["wlan0"]
             for w in discover_wifi_interfaces(iw_phy_runner=None):
                 if w.is_onboard_mgmt and w.name not in mgmt_ifaces:
@@ -2106,23 +2166,21 @@ def main(argv: list[str] | None = None) -> int:
             return 0 if result["valid"] else 1
 
         if args.command == "render-ap":
-            passphrase = args.passphrase
-            if args.passphrase_file:
-                _resolved_pf, pf_text = _read_trusted_conf_file(pathlib.Path(args.passphrase_file))
-                passphrase = ""
-                nonempty_lines = [
-                    ln.rstrip("\r\n")
-                    for ln in pf_text.splitlines()
-                    if ln.strip() and not ln.strip().startswith("#")
-                ]
-                for ln in nonempty_lines:
-                    if ln.startswith("passphrase="):
-                        passphrase = ln.split("=", 1)[1]
-                        break
-                if not passphrase and len(nonempty_lines) == 1 and not nonempty_lines[0].startswith(("ssid=", "ap_ip=", "ap_iface=")):
-                    passphrase = nonempty_lines[0]
+            _resolved_pf, pf_text = _read_trusted_conf_file(pathlib.Path(args.passphrase_file))
+            passphrase = ""
+            nonempty_lines = [
+                ln.rstrip("\r\n")
+                for ln in pf_text.splitlines()
+                if ln.strip() and not ln.strip().startswith("#")
+            ]
+            for ln in nonempty_lines:
+                if ln.startswith("passphrase="):
+                    passphrase = ln.split("=", 1)[1]
+                    break
+            if not passphrase and len(nonempty_lines) == 1 and not nonempty_lines[0].startswith(("ssid=", "ap_ip=", "ap_iface=")):
+                passphrase = nonempty_lines[0]
             if not passphrase:
-                raise ValueError("render-ap requires --passphrase or --passphrase-file")
+                raise ValueError(f"empty passphrase in {args.passphrase_file}")
             hostapd_text = render_hostapd_conf(
                 ap_iface=args.ap_iface,
                 ssid=args.ssid,
@@ -2143,20 +2201,23 @@ def main(argv: list[str] | None = None) -> int:
             _resolved_a, auth_text = _read_trusted_conf_file(pathlib.Path(args.path), require_root_owner=False)
             return 0 if parse_httpd_auth_credentials(auth_text) is not None else 1
 
-        if args.command == "check-token":
-            if args.expect_pid is not None:
-                if not wait_for_listener_pid(args.kismet_url, args.expect_pid, timeout_s=args.timeout):
-                    return 1
-            _rt, tok_text = _read_trusted_conf_file(pathlib.Path(args.token_file))
+        def _poll_trusted_token_file(
+            token_path: pathlib.Path, *, timeout_s: float, raise_on_pid_loss: bool
+        ) -> bool:
+            _rt, tok_text = _read_trusted_conf_file(token_path)
             tok = tok_text.strip()
             if not tok:
-                return 1
-            deadline = time.monotonic() + max(1.0, args.timeout)
+                return False
+            deadline = time.monotonic() + timeout_s
             while time.monotonic() < deadline:
                 if args.expect_pid is not None:
                     host, port = _parse_local_url_host_port(args.kismet_url)
                     if not verify_local_listener_pid(host, port, args.expect_pid):
-                        return 1
+                        if raise_on_pid_loss:
+                            raise RuntimeError(
+                                f"Kismet PID {args.expect_pid} no longer owns {args.kismet_url}"
+                            )
+                        return False
                 ok, reachable = check_kismet_api_token(
                     kismet_url=args.kismet_url,
                     api_token=tok,
@@ -2164,40 +2225,40 @@ def main(argv: list[str] | None = None) -> int:
                     expected_pid=args.expect_pid,
                 )
                 if ok:
-                    return 0
+                    return True
                 if reachable:
-                    return 1
+                    return False
                 time.sleep(0.5)
-            return 1
+            return False
+
+        if args.command == "check-token":
+            if args.expect_pid is not None:
+                if not wait_for_listener_pid(args.kismet_url, args.expect_pid, timeout_s=args.timeout):
+                    return 1
+            return (
+                0
+                if _poll_trusted_token_file(
+                    pathlib.Path(args.token_file),
+                    timeout_s=max(1.0, args.timeout),
+                    raise_on_pid_loss=False,
+                )
+                else 1
+            )
 
         if args.command == "mint-token":
             token_out = pathlib.Path(args.token_out)
             if args.expect_pid is not None:
                 if not wait_for_listener_pid(args.kismet_url, args.expect_pid, timeout_s=args.timeout):
                     raise RuntimeError(f"Kismet PID {args.expect_pid} is not exclusively listening on {args.kismet_url}")
-            if args.reuse_valid and token_out.exists():
+            if args.reuse_valid:
                 try:
-                    _rt, existing_tok = _read_trusted_conf_file(token_out)
-                    existing_tok = existing_tok.strip()
-                    if existing_tok:
-                        deadline = time.monotonic() + min(10.0, max(2.0, args.timeout))
-                        while time.monotonic() < deadline:
-                            if args.expect_pid is not None:
-                                host, port = _parse_local_url_host_port(args.kismet_url)
-                                if not verify_local_listener_pid(host, port, args.expect_pid):
-                                    raise RuntimeError(f"Kismet PID {args.expect_pid} no longer owns {args.kismet_url}")
-                            ok, reachable = check_kismet_api_token(
-                                kismet_url=args.kismet_url,
-                                api_token=existing_tok,
-                                role=args.role,
-                                expected_pid=args.expect_pid,
-                            )
-                            if ok:
-                                return 0
-                            if reachable:
-                                break
-                            time.sleep(0.5)
-                except OSError:
+                    if _poll_trusted_token_file(
+                        token_out,
+                        timeout_s=min(10.0, max(2.0, args.timeout)),
+                        raise_on_pid_loss=True,
+                    ):
+                        return 0
+                except FileNotFoundError:
                     pass
             _resolved, httpd_text = _read_trusted_conf_file(pathlib.Path(args.httpd_conf))
             creds = parse_httpd_auth_credentials(httpd_text)

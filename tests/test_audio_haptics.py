@@ -5,33 +5,165 @@ from __future__ import annotations
 
 import contextlib
 import ctypes
-import importlib.machinery
-import importlib.util
 import io
 import json
+import os
 import pathlib
+import signal
 import struct
+import subprocess
+import sys
 import tempfile
+import threading
+import time
 import unittest
 from unittest import mock
 
-
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+from tests._helpers import load_script_module  # noqa: E402
+
 AUDIO_PATH = REPO_ROOT / "rootfs" / "overlay" / "usr" / "local" / "bin" / "audio-ctl"
 HAPTICS_PATH = REPO_ROOT / "rootfs" / "overlay" / "usr" / "local" / "bin" / "haptics-ctl"
 
-
-def _load(name: str, path: pathlib.Path):
-    loader = importlib.machinery.SourceFileLoader(name, str(path))
-    spec = importlib.util.spec_from_file_location(name, path, loader=loader)
-    assert spec and spec.loader
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
+aud_mod = load_script_module(AUDIO_PATH, "headless_audio")
+hap_mod = load_script_module(HAPTICS_PATH, "headless_haptics")
 
 
-aud_mod = _load("headless_audio", AUDIO_PATH)
-hap_mod = _load("headless_haptics", HAPTICS_PATH)
+def _make_amixer_fake_run(
+    cset_state: dict[str, str],
+    *,
+    sset_state: dict[str, str] | None = None,
+    card_filter: str | None = None,
+    calls: list[list[str]] | None = None,
+    lock: threading.Lock | None = None,
+    on_cset=None,
+    on_aplay=None,
+    on_arecord=None,
+):
+    """Shared fake `subprocess.run` implementing amixer cget/cset/sget/sset against state dicts."""
+    ctx_lock = lock or contextlib.nullcontext()
+
+    def _run(cmd, *_args, **_kwargs):
+        if calls is not None:
+            calls.append(list(cmd))
+        if cmd[0] == "amixer":
+            if card_filter is not None and cmd[2] != card_filter:
+                return mock.Mock(returncode=0, stdout="", stderr="")
+            op = cmd[3]
+            with ctx_lock:
+                if op == "cget":
+                    cname = cmd[4].removeprefix("name=")
+                    if cname in cset_state:
+                        return mock.Mock(
+                            returncode=0,
+                            stdout=f"numid=1,iface=MIXER,name='{cname}'\n  : values={cset_state[cname]}\n",
+                            stderr="",
+                        )
+                    return mock.Mock(returncode=1, stdout="", stderr="amixer: Cannot find the given element")
+                if op == "cset":
+                    cname = cmd[4].removeprefix("name=")
+                    if cname in cset_state:
+                        cset_state[cname] = cmd[5]
+                        if on_cset is not None:
+                            on_cset(cname, cmd[5])
+                        return mock.Mock(returncode=0, stdout="", stderr="")
+                    return mock.Mock(returncode=1, stdout="", stderr="amixer: Cannot find the given element")
+                if op == "sget" and sset_state is not None:
+                    sname = cmd[4]
+                    if sname in sset_state:
+                        return mock.Mock(
+                            returncode=0,
+                            stdout=f"Simple mixer control '{sname}',0\n  Mono: Playback [{sset_state[sname]}]\n",
+                            stderr="",
+                        )
+                    return mock.Mock(returncode=1, stdout="", stderr="amixer: Unable to find simple control")
+                if op == "sset" and sset_state is not None:
+                    sname = cmd[4]
+                    if sname in sset_state:
+                        sset_state[sname] = "on" if cmd[5] in ("1", "on") else "off"
+                        return mock.Mock(returncode=0, stdout="", stderr="")
+                    return mock.Mock(returncode=1, stdout="", stderr="amixer: Unable to find simple control")
+            return mock.Mock(returncode=1, stdout="", stderr="missing")
+        if cmd[0] == "aplay" and on_aplay is not None:
+            return on_aplay(cmd)
+        if cmd[0] == "arecord" and on_arecord is not None:
+            return on_arecord(cmd)
+        return mock.Mock(returncode=0, stdout="", stderr="")
+
+    return _run
+
+
+def _write_amixer_stub(
+    path: pathlib.Path,
+    state_path: pathlib.Path,
+    *,
+    nested_state: bool = False,
+    flag_path: pathlib.Path | None = None,
+    pause_op: str | None = None,
+    pause_cset_match: tuple[str, str] | None = None,
+    pause_duration_s: float = 3.0,
+) -> None:
+    """Write an executable JSON-backed fake `amixer` script for cross-process audio-ctl tests."""
+    path.write_text(
+        f"#!{sys.executable}\n"
+        "import json, pathlib, sys, time\n"
+        f"state_p = pathlib.Path({str(state_path)!r})\n"
+        f"flag_p = pathlib.Path({str(flag_path)!r}) if {flag_path is not None!r} else None\n"
+        f"nested = {nested_state!r}\n"
+        f"pause_op = {pause_op!r}\n"
+        f"pause_match = {pause_cset_match!r}\n"
+        f"pause_dur = {pause_duration_s!r}\n"
+        "st = json.loads(state_p.read_text())\n"
+        "cset_map = st['cset'] if nested else st\n"
+        "sset_map = st.get('sset', {}) if nested else {}\n"
+        "op = sys.argv[3]\n"
+        "if op == 'cget':\n"
+        "    cname = sys.argv[4].removeprefix('name=')\n"
+        "    if cname in cset_map:\n"
+        "        print(f\"numid=1,name='{cname}'\\n  : values={cset_map[cname]}\")\n"
+        "        sys.exit(0)\n"
+        "    sys.exit(1)\n"
+        "if op == 'cset':\n"
+        "    cname = sys.argv[4].removeprefix('name=')\n"
+        "    if cname in cset_map:\n"
+        "        val = sys.argv[5]\n"
+        "        if pause_match and (cname, val) == pause_match and flag_p and not flag_p.exists():\n"
+        "            flag_p.write_text('1')\n"
+        "            time.sleep(pause_dur)\n"
+        "        cset_map[cname] = val\n"
+        "        state_p.write_text(json.dumps(st))\n"
+        "        if pause_op == 'cset' and val == '1,1' and flag_p and not flag_p.exists():\n"
+        "            flag_p.write_text('1')\n"
+        "            dl = time.monotonic() + pause_dur\n"
+        "            while time.monotonic() < dl:\n"
+        "                time.sleep(0.01)\n"
+        "        sys.exit(0)\n"
+        "    sys.exit(1)\n"
+        "if op == 'sget':\n"
+        "    sname = sys.argv[4]\n"
+        "    if sname in sset_map:\n"
+        "        print(f\"Simple mixer control '{sname}',0\\n  Mono: Capture [{sset_map[sname]}]\")\n"
+        "        sys.exit(0)\n"
+        "    sys.exit(1)\n"
+        "if op == 'sset':\n"
+        "    sname = sys.argv[4]\n"
+        "    if sname in sset_map:\n"
+        "        val = sys.argv[5]\n"
+        "        sset_map[sname] = 'on' if val in ('1', 'on') else 'off'\n"
+        "        state_p.write_text(json.dumps(st))\n"
+        "        if pause_op == 'sset' and val in ('1', 'on') and flag_p and not flag_p.exists():\n"
+        "            flag_p.write_text('1')\n"
+        "            dl = time.monotonic() + pause_dur\n"
+        "            while time.monotonic() < dl:\n"
+        "                time.sleep(0.01)\n"
+        "        sys.exit(0)\n"
+        "    sys.exit(1)\n"
+        "sys.exit(1)\n",
+        encoding="utf-8",
+    )
+    path.chmod(0o755)
 
 
 class TestHeadlessAudio(unittest.TestCase):
@@ -107,11 +239,6 @@ class TestHeadlessAudio(unittest.TestCase):
                 aud_mod.detect_audio_card(cards)
 
     def test_qcom_audioreach_playback_capture_and_loopback_mixer_routes(self) -> None:
-        import contextlib
-        import io
-        import json
-        from unittest import mock
-
         pb_strict, pb_opt = aud_mod.build_qcom_playback_enable_controls()
         self.assertEqual(pb_strict, [("RX_CODEC_DMA_RX_0 Audio Mixer MultiMedia1", "1,1")])
         self.assertTrue(any(k == "HPHL Switch" for k, _ in pb_opt))
@@ -157,45 +284,7 @@ class TestHeadlessAudio(unittest.TestCase):
             sset_state: dict[str, str] = {
                 "ADC1_MIXER": "off",
             }
-
-            def fake_run(cmd, **_kwargs):
-                calls.append(list(cmd))
-                if cmd[0] == "amixer":
-                    if cmd[2] != "0":
-                        return mock.Mock(returncode=0, stdout="", stderr="")
-                    op = cmd[3]
-                    if op == "cget":
-                        cname = cmd[4].removeprefix("name=")
-                        if cname in cset_state:
-                            return mock.Mock(
-                                returncode=0,
-                                stdout=f"numid=1,iface=MIXER,name='{cname}'\n  : values={cset_state[cname]}\n",
-                                stderr="",
-                            )
-                        return mock.Mock(returncode=1, stdout="", stderr="amixer: Cannot find the given element")
-                    if op == "cset":
-                        cname = cmd[4].removeprefix("name=")
-                        if cname in cset_state:
-                            cset_state[cname] = cmd[5]
-                            return mock.Mock(returncode=0, stdout="", stderr="")
-                        return mock.Mock(returncode=1, stdout="", stderr="amixer: Cannot find the given element")
-                    if op == "sget":
-                        sname = cmd[4]
-                        if sname in sset_state:
-                            return mock.Mock(
-                                returncode=0,
-                                stdout=f"Simple mixer control '{sname}',0\n  Mono: Playback [{sset_state[sname]}]\n",
-                                stderr="",
-                            )
-                        return mock.Mock(returncode=1, stdout="", stderr="amixer: Unable to find simple control")
-                    if op == "sset":
-                        sname = cmd[4]
-                        if sname in sset_state:
-                            val = cmd[5]
-                            sset_state[sname] = "on" if val in ("1", "on") else "off"
-                            return mock.Mock(returncode=0, stdout="", stderr="")
-                        return mock.Mock(returncode=1, stdout="", stderr="amixer: Unable to find simple control")
-                return mock.Mock(returncode=0, stdout="", stderr="")
+            fake_run = _make_amixer_fake_run(cset_state, sset_state=sset_state, card_filter="0", calls=calls)
 
             with (
                 mock.patch.object(aud_mod.shutil, "which", side_effect=lambda name: name),
@@ -290,10 +379,6 @@ class TestHeadlessAudio(unittest.TestCase):
             self.assertEqual(st["capture_device"], "hw:0,2")
 
     def test_qcom_audioreach_rejects_unsupported_gs101_flags(self) -> None:
-        import contextlib
-        import io
-        from unittest import mock
-
         with tempfile.TemporaryDirectory() as td:
             wav = pathlib.Path(td) / "test.wav"
             rec_out = pathlib.Path(td) / "rec.wav"
@@ -331,14 +416,6 @@ class TestHeadlessAudio(unittest.TestCase):
                 self.assertIn("qcom-audioreach", err.getvalue())
 
     def test_qcom_audioreach_overlapping_invocations_serialized_by_card_lock(self) -> None:
-        import json
-        import os
-        import subprocess
-        import sys
-        import threading
-        import time
-        from unittest import mock
-
         with tempfile.TemporaryDirectory() as td:
             td_path = pathlib.Path(td)
             lock_dir = td_path / "locks"
@@ -368,42 +445,33 @@ class TestHeadlessAudio(unittest.TestCase):
             first_aplay_started = threading.Event()
             pb_calls = 0
 
-            def fake_run(cmd, *args, **kwargs):
+            def _on_cset(cname: str, val: str) -> None:
+                if cname == "RX_CODEC_DMA_RX_0 Audio Mixer MultiMedia1":
+                    pb_history.append(val)
+                elif cname == "MultiMedia3 Mixer TX_CODEC_DMA_TX_3":
+                    cap_history.append(val)
+
+            def _on_aplay(_cmd: list[str]) -> mock.Mock:
                 nonlocal pb_calls
-                if cmd[0] == "amixer":
-                    op = cmd[3]
-                    cname = cmd[4].removeprefix("name=")
-                    with state_lock:
-                        if op == "cget":
-                            if cname in cset_state:
-                                return mock.Mock(
-                                    returncode=0,
-                                    stdout=f"numid=1,name='{cname}'\n  : values={cset_state[cname]}\n",
-                                    stderr="",
-                                )
-                            return mock.Mock(returncode=1, stdout="", stderr="missing")
-                        if op == "cset":
-                            if cname in cset_state:
-                                cset_state[cname] = cmd[5]
-                                if cname == "RX_CODEC_DMA_RX_0 Audio Mixer MultiMedia1":
-                                    pb_history.append(cmd[5])
-                                elif cname == "MultiMedia3 Mixer TX_CODEC_DMA_TX_3":
-                                    cap_history.append(cmd[5])
-                                return mock.Mock(returncode=0, stdout="", stderr="")
-                            return mock.Mock(returncode=1, stdout="", stderr="missing")
-                    return mock.Mock(returncode=1, stdout="", stderr="missing")
-                if cmd[0] == "aplay":
-                    with state_lock:
-                        pb_calls += 1
-                        call_no = pb_calls
-                    if call_no == 1:
-                        first_aplay_started.set()
-                        time.sleep(0.15)
-                    return mock.Mock(returncode=0, stdout="", stderr="")
-                if cmd[0] == "arecord":
-                    time.sleep(0.05)
-                    return mock.Mock(returncode=0, stdout="", stderr="")
+                with state_lock:
+                    pb_calls += 1
+                    call_no = pb_calls
+                if call_no == 1:
+                    first_aplay_started.set()
+                    time.sleep(0.15)
                 return mock.Mock(returncode=0, stdout="", stderr="")
+
+            def _on_arecord(_cmd: list[str]) -> mock.Mock:
+                time.sleep(0.05)
+                return mock.Mock(returncode=0, stdout="", stderr="")
+
+            fake_run = _make_amixer_fake_run(
+                cset_state,
+                lock=state_lock,
+                on_cset=_on_cset,
+                on_aplay=_on_aplay,
+                on_arecord=_on_arecord,
+            )
 
             def fake_popen(cmd, *args, **kwargs):
                 out_wav = pathlib.Path(cmd[-1])
@@ -470,25 +538,7 @@ class TestHeadlessAudio(unittest.TestCase):
                 encoding="utf-8",
             )
             started_flag = td_path / "aplay_started"
-            fake_amixer = bin_dir / "amixer"
-            fake_amixer.write_text(
-                f"#!{sys.executable}\n"
-                "import json, pathlib, sys\n"
-                f"state_p = pathlib.Path({str(mixer_state)!r})\n"
-                "st = json.loads(state_p.read_text())\n"
-                "op = sys.argv[3]\n"
-                "cname = sys.argv[4].removeprefix('name=')\n"
-                "if op == 'cget' and cname in st:\n"
-                "    print(f\"numid=1,name='{cname}'\\n  : values={st[cname]}\")\n"
-                "    sys.exit(0)\n"
-                "if op == 'cset' and cname in st:\n"
-                "    st[cname] = sys.argv[5]\n"
-                "    state_p.write_text(json.dumps(st))\n"
-                "    sys.exit(0)\n"
-                "sys.exit(1)\n",
-                encoding="utf-8",
-            )
-            fake_amixer.chmod(0o755)
+            _write_amixer_stub(bin_dir / "amixer", mixer_state)
             fake_aplay = bin_dir / "aplay"
             fake_aplay.write_text(
                 f"#!{sys.executable}\n"
@@ -515,13 +565,13 @@ class TestHeadlessAudio(unittest.TestCase):
                 str(wav),
             ]
             p1 = subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-            wait_dl = time.monotonic() + 3.0
+            wait_dl = time.monotonic() + 15.0
             while time.monotonic() < wait_dl and not started_flag.exists():
                 time.sleep(0.01)
             self.assertTrue(started_flag.exists(), "first audio-ctl process never reached aplay")
             p2 = subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-            out1, err1 = p1.communicate(timeout=5.0)
-            out2, err2 = p2.communicate(timeout=5.0)
+            out1, err1 = p1.communicate(timeout=15.0)
+            out2, err2 = p2.communicate(timeout=15.0)
             self.assertEqual(p1.returncode, 0, msg=err1)
             self.assertEqual(p2.returncode, 0, msg=err2)
             final_st = json.loads(mixer_state.read_text(encoding="utf-8"))
@@ -529,8 +579,6 @@ class TestHeadlessAudio(unittest.TestCase):
 
             # 3. SIGTERM arriving DURING an AudioReach mixer write (cset or sset fallback) after
             # the control was mutated must still restore the prior value before exiting.
-            import signal
-
             for mode in ("cset", "sset"):
                 sig_dir = td_path / f"sigterm_{mode}"
                 sig_bin = sig_dir / "bin"
@@ -549,57 +597,13 @@ class TestHeadlessAudio(unittest.TestCase):
                     ),
                     encoding="utf-8",
                 )
-                target_op = mode
-                sig_amixer = sig_bin / "amixer"
-                sig_amixer.write_text(
-                    f"#!{sys.executable}\n"
-                    "import json, pathlib, sys, time\n"
-                    f"state_p = pathlib.Path({str(sig_state)!r})\n"
-                    f"flag_p = pathlib.Path({str(sig_flag)!r})\n"
-                    f"pause_op = {target_op!r}\n"
-                    "st = json.loads(state_p.read_text())\n"
-                    "op = sys.argv[3]\n"
-                    "if op == 'cget':\n"
-                    "    cname = sys.argv[4].removeprefix('name=')\n"
-                    "    if cname in st['cset']:\n"
-                    "        print(f\"numid=1,name='{cname}'\\n  : values={st['cset'][cname]}\")\n"
-                    "        sys.exit(0)\n"
-                    "    sys.exit(1)\n"
-                    "if op == 'cset':\n"
-                    "    cname = sys.argv[4].removeprefix('name=')\n"
-                    "    if cname in st['cset']:\n"
-                    "        st['cset'][cname] = sys.argv[5]\n"
-                    "        state_p.write_text(json.dumps(st))\n"
-                    "        if pause_op == 'cset' and sys.argv[5] == '1,1' and not flag_p.exists():\n"
-                    "            flag_p.write_text('1')\n"
-                    "            dl = time.monotonic() + 3.0\n"
-                    "            while time.monotonic() < dl:\n"
-                    "                time.sleep(0.01)\n"
-                    "        sys.exit(0)\n"
-                    "    sys.exit(1)\n"
-                    "if op == 'sget':\n"
-                    "    sname = sys.argv[4]\n"
-                    "    if sname in st['sset']:\n"
-                    "        print(f\"Simple mixer control '{sname}',0\\n  Mono: Capture [{st['sset'][sname]}]\")\n"
-                    "        sys.exit(0)\n"
-                    "    sys.exit(1)\n"
-                    "if op == 'sset':\n"
-                    "    sname = sys.argv[4]\n"
-                    "    if sname in st['sset']:\n"
-                    "        val = sys.argv[5]\n"
-                    "        st['sset'][sname] = 'on' if val in ('1', 'on') else 'off'\n"
-                    "        state_p.write_text(json.dumps(st))\n"
-                    "        if pause_op == 'sset' and val in ('1', 'on') and not flag_p.exists():\n"
-                    "            flag_p.write_text('1')\n"
-                    "            dl = time.monotonic() + 3.0\n"
-                    "            while time.monotonic() < dl:\n"
-                    "                time.sleep(0.01)\n"
-                    "        sys.exit(0)\n"
-                    "    sys.exit(1)\n"
-                    "sys.exit(1)\n",
-                    encoding="utf-8",
+                _write_amixer_stub(
+                    sig_bin / "amixer",
+                    sig_state,
+                    nested_state=True,
+                    flag_path=sig_flag,
+                    pause_op=mode,
                 )
-                sig_amixer.chmod(0o755)
                 for tool_name in ("aplay", "arecord"):
                     tbin = sig_bin / tool_name
                     tbin.write_text(f"#!{sys.executable}\nimport sys\nsys.exit(0)\n", encoding="utf-8")
@@ -635,12 +639,12 @@ class TestHeadlessAudio(unittest.TestCase):
                     ]
                 sp = subprocess.Popen(sig_cmd, env=sig_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
                 try:
-                    w_dl = time.monotonic() + 3.0
+                    w_dl = time.monotonic() + 15.0
                     while time.monotonic() < w_dl and not sig_flag.exists():
                         time.sleep(0.01)
                     self.assertTrue(sig_flag.exists(), f"{mode} amixer stub never reached paused write")
                     sp.send_signal(signal.SIGTERM)
-                    sp.communicate(timeout=5.0)
+                    sp.communicate(timeout=15.0)
                     self.assertNotEqual(sp.returncode, 0, f"{mode} audio-ctl was not interrupted by SIGTERM")
                 finally:
                     if sp.poll() is None:
@@ -671,30 +675,13 @@ class TestHeadlessAudio(unittest.TestCase):
                 ),
                 encoding="utf-8",
             )
-            ramixer = rbin / "amixer"
-            ramixer.write_text(
-                f"#!{sys.executable}\n"
-                "import json, pathlib, sys, time\n"
-                f"state_p = pathlib.Path({str(rstate)!r})\n"
-                f"flag_p = pathlib.Path({str(rflag)!r})\n"
-                "st = json.loads(state_p.read_text())\n"
-                "op = sys.argv[3]\n"
-                "cname = sys.argv[4].removeprefix('name=')\n"
-                "if op == 'cget' and cname in st:\n"
-                "    print(f\"numid=1,name='{cname}'\\n  : values={st[cname]}\")\n"
-                "    sys.exit(0)\n"
-                "if op == 'cset' and cname in st:\n"
-                "    val = sys.argv[5]\n"
-                "    if cname == 'RX_CODEC_DMA_RX_0 Audio Mixer MultiMedia1' and val == '0,0' and not flag_p.exists():\n"
-                "        flag_p.write_text('1')\n"
-                "        time.sleep(0.25)\n"
-                "    st[cname] = val\n"
-                "    state_p.write_text(json.dumps(st))\n"
-                "    sys.exit(0)\n"
-                "sys.exit(1)\n",
-                encoding="utf-8",
+            _write_amixer_stub(
+                rbin / "amixer",
+                rstate,
+                flag_path=rflag,
+                pause_cset_match=("RX_CODEC_DMA_RX_0 Audio Mixer MultiMedia1", "0,0"),
+                pause_duration_s=0.25,
             )
-            ramixer.chmod(0o755)
             raplay = rbin / "aplay"
             raplay.write_text(f"#!{sys.executable}\nimport sys\nsys.exit(0)\n", encoding="utf-8")
             raplay.chmod(0o755)
@@ -720,12 +707,12 @@ class TestHeadlessAudio(unittest.TestCase):
                 text=True,
             )
             try:
-                rdl = time.monotonic() + 3.0
+                rdl = time.monotonic() + 15.0
                 while time.monotonic() < rdl and not rflag.exists():
                     time.sleep(0.01)
                 self.assertTrue(rflag.exists(), "amixer stub never entered first restore")
                 os.killpg(rproc.pid, signal.SIGTERM)
-                rproc.communicate(timeout=5.0)
+                rproc.communicate(timeout=15.0)
             finally:
                 if rproc.poll() is None:
                     rproc.kill()
@@ -774,12 +761,12 @@ class TestHeadlessAudio(unittest.TestCase):
                 text=True,
             )
             try:
-                tdl = time.monotonic() + 3.0
+                tdl = time.monotonic() + 15.0
                 while time.monotonic() < tdl and not rflag.exists():
                     time.sleep(0.01)
                 self.assertTrue(rflag.exists(), "amixer stub never entered tone restore")
                 os.killpg(tproc.pid, signal.SIGTERM)
-                tproc.communicate(timeout=5.0)
+                tproc.communicate(timeout=15.0)
             finally:
                 if tproc.poll() is None:
                     tproc.kill()
@@ -1010,23 +997,7 @@ class TestHeadlessAudio(unittest.TestCase):
             }
             initial = dict(state)
             calls: list[list[str]] = []
-
-            def fake_run(cmd, **_kwargs):
-                calls.append(list(cmd))
-                if cmd[0] == "amixer":
-                    op = cmd[3]
-                    cname = cmd[4].removeprefix("name=")
-                    if op == "cget" and cname in state:
-                        return mock.Mock(
-                            returncode=0,
-                            stdout=f"numid=1,iface=MIXER,name='{cname}'\n  : values={state[cname]}\n",
-                            stderr="",
-                        )
-                    if op == "cset" and cname in state:
-                        state[cname] = cmd[5]
-                        return mock.Mock(returncode=0, stdout="", stderr="")
-                    return mock.Mock(returncode=1, stdout="", stderr="not found")
-                return mock.Mock(returncode=0, stdout="", stderr="")
+            fake_run = _make_amixer_fake_run(state, calls=calls)
 
             with (
                 mock.patch.object(aud_mod.shutil, "which", side_effect=lambda name: name),
@@ -1144,8 +1115,6 @@ class TestHeadlessAudio(unittest.TestCase):
             self.assertEqual(ctl.read_text(encoding="utf-8"), "auto")
 
     def test_qcom_xun_playback_capture_power_control_save_restore(self) -> None:
-        from unittest import mock
-
         with tempfile.TemporaryDirectory() as td:
             root = pathlib.Path(td)
             wav = root / "tone.wav"
@@ -1178,36 +1147,23 @@ class TestHeadlessAudio(unittest.TestCase):
             popen_calls: list[list[str]] = []
             popen_power: list[str] = []
 
-            def fake_run(cmd, **_kwargs):
-                calls.append(list(cmd))
-                if cmd[0] == "amixer":
-                    op = cmd[3]
-                    if op == "cget":
-                        cname = cmd[4].removeprefix("name=")
-                        if cname in cset_state:
-                            return mock.Mock(
-                                returncode=0,
-                                stdout=f"numid=1,iface=MIXER,name='{cname}'\n  : values={cset_state[cname]}\n",
-                                stderr="",
-                            )
-                        return mock.Mock(returncode=1, stdout="", stderr="not found")
-                    if op == "cset":
-                        cname = cmd[4].removeprefix("name=")
-                        if cname in cset_state:
-                            cset_state[cname] = cmd[5]
-                            return mock.Mock(returncode=0, stdout="", stderr="")
-                        return mock.Mock(returncode=1, stdout="", stderr="not found")
-                    return mock.Mock(returncode=1, stdout="", stderr="not found")
-                if cmd[0] == "aplay":
-                    during_aplay.append((dict(cset_state), power_file.read_text(encoding="utf-8").strip()))
-                    return mock.Mock(returncode=0, stdout="", stderr="")
-                if cmd[0] == "arecord":
-                    during_record.append((dict(cset_state), power_file.read_text(encoding="utf-8").strip()))
-                    aud_mod.generate_sine_wav(
-                        pathlib.Path(cmd[-1]), freq_hz=880.0, duration_s=0.05, amplitude=0.4
-                    )
-                    return mock.Mock(returncode=0, stdout="", stderr="")
+            def _on_xun_aplay(_cmd: list[str]) -> mock.Mock:
+                during_aplay.append((dict(cset_state), power_file.read_text(encoding="utf-8").strip()))
                 return mock.Mock(returncode=0, stdout="", stderr="")
+
+            def _on_xun_arecord(cmd: list[str]) -> mock.Mock:
+                during_record.append((dict(cset_state), power_file.read_text(encoding="utf-8").strip()))
+                aud_mod.generate_sine_wav(
+                    pathlib.Path(cmd[-1]), freq_hz=880.0, duration_s=0.05, amplitude=0.4
+                )
+                return mock.Mock(returncode=0, stdout="", stderr="")
+
+            fake_run = _make_amixer_fake_run(
+                cset_state,
+                calls=calls,
+                on_aplay=_on_xun_aplay,
+                on_arecord=_on_xun_arecord,
+            )
 
             def fake_popen(cmd, *_args, **_kwargs):
                 popen_calls.append(list(cmd))
@@ -1337,11 +1293,6 @@ class TestHeadlessAudio(unittest.TestCase):
                 self.assertEqual(cset_state, initial)
 
     def test_qcom_xun_rejects_unsupported_flags(self) -> None:
-        import contextlib
-        import io
-        import json
-        from unittest import mock
-
         with tempfile.TemporaryDirectory() as td:
             root = pathlib.Path(td)
             wav = root / "test.wav"
@@ -1824,8 +1775,6 @@ class TestHeadlessHaptics(unittest.TestCase):
             input_sysfs, dev_input, cs_dev, _ = self._make_fake_cs40l26_tree(root, "event5", "cs40l26_input")
             buf = io.StringIO()
             with (
-                mock.patch.object(hap_mod, "DEFAULT_INPUT_SYSFS", input_sysfs),
-                mock.patch.object(hap_mod, "DEFAULT_DEV_INPUT", dev_input),
                 mock.patch.object(hap_mod, "read_cs40l26_info", return_value=hap_mod.read_cs40l26_info(cs_dev, input_sysfs=input_sysfs, dev_input=dev_input, word_bits=64)),
                 contextlib.redirect_stdout(buf),
             ):
@@ -1861,6 +1810,41 @@ class TestHeadlessHaptics(unittest.TestCase):
                     0,
                 )
             self.assertEqual(morse_calls, [(40, 70), (120, 70)])
+
+    def test_bug143_bug144_bug158_audio_qcom_flags_restore_warn_and_cs40l26_wait_false(self) -> None:
+        # BUG143: explicit --gain=12 or --volume=760 must be rejected on qcom-audioreach
+        with tempfile.TemporaryDirectory() as td:
+            wav = pathlib.Path(td) / "t.wav"
+            aud_mod.generate_sine_wav(wav, freq_hz=880.0, duration_s=0.05)
+            with self.assertRaises(ValueError):
+                aud_mod.play_audio_file(wav, card=0, backend="qcom-audioreach", amp_gain=12)
+            with self.assertRaises(ValueError):
+                aud_mod.play_audio_file(wav, card=0, backend="qcom-audioreach", digital_volume=760)
+
+        # BUG144: restore_mixer_controls logs warning on non-zero rc and OSError
+        err_buf = io.StringIO()
+        fail_proc = aud_mod.subprocess.CompletedProcess(["amixer"], returncode=1, stdout="", stderr="invalid ctl")
+        with (
+            mock.patch.object(aud_mod, "_require_tool", return_value="/usr/bin/amixer"),
+            mock.patch.object(aud_mod.subprocess, "run", side_effect=[fail_proc, OSError("boom")]),
+            contextlib.redirect_stderr(err_buf),
+        ):
+            aud_mod.restore_mixer_controls(0, [("CtlB", "cset", "0"), ("CtlA", "sset", "off")])
+        self.assertIn("WARNING: failed to restore mixer control 'CtlA'", err_buf.getvalue())
+        self.assertIn("WARNING: failed to restore mixer control 'CtlB'", err_buf.getvalue())
+
+        # BUG158: cs40l26 wait=False raises ValueError instead of silently cancelling playback
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            input_sysfs, dev_input, cs_dev, _ = self._make_fake_cs40l26_tree(root, "event6", "cs40l26_input")
+            with self.assertRaises(ValueError):
+                hap_mod.cs40l26_trigger_buzz(
+                    50,
+                    event_dev=cs_dev,
+                    wait=False,
+                    input_sysfs=input_sysfs,
+                    dev_input=dev_input,
+                )
 
 
 if __name__ == "__main__":

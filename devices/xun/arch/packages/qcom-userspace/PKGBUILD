@@ -1,7 +1,7 @@
 # Userspace that the Qualcomm DSPs need: rmtfs and tqftpserv (Wi-Fi firmware)
 # and hexagonrpcd (motion and light sensors). None of it is in the Arch Linux
 # ARM repositories, so it is one local package.
-pkgname=headless-qcom-userspace
+pkgname=headless-qcom-userspace-xun
 pkgver=1
 pkgrel=1
 pkgdesc='rmtfs, tqftpserv, qrtr and hexagonrpcd for Qualcomm tablets and phones'
@@ -11,7 +11,7 @@ license=(BSD-3-Clause GPL-3.0-or-later)
 depends=(glibc systemd-libs xz zstd)
 makedepends=(git meson systemd)
 provides=(qrtr rmtfs tqftpserv hexagonrpcd)
-conflicts=(qrtr rmtfs tqftpserv hexagonrpcd)
+conflicts=(qrtr rmtfs tqftpserv hexagonrpcd headless-qcom-userspace)
 options=(!debug)
 source=(
   'git+https://github.com/linux-msm/qrtr.git#commit=29e36ae164389580a0f8ea7a7fdb728140ae978d'
@@ -60,4 +60,7 @@ package() {
     install -Dm644 /dev/stdin "$pkgdir/usr/lib/sysusers.d/fastrpc.conf"
   echo 'SUBSYSTEM=="misc", KERNEL=="fastrpc-*", OWNER="fastrpc", GROUP="fastrpc", MODE="0600", TAG+="systemd"' |
     install -Dm644 /dev/stdin "$pkgdir/usr/lib/udev/rules.d/60-fastrpc.rules"
+  for name in qrtr rmtfs tqftpserv; do
+    install -Dm644 "$name/LICENSE" "$pkgdir/usr/share/licenses/$pkgname/$name"
+  done
 }

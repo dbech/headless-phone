@@ -52,6 +52,12 @@ def _prepare_tracked_call(
     """Bind call arguments, wrap any callable error callbacks, and extract on_enoent."""
     on_enoent: Any = None
 
+    def _wrap(param_name: str, val: Any) -> Any:
+        nonlocal on_enoent
+        if param_name == "on_enoent":
+            on_enoent = val
+        return make_tracker(val) if callable(val) else val
+
     if orig_sig is not None:
         try:
             bound = orig_sig.bind(*args, **kwargs)
@@ -75,25 +81,13 @@ def _prepare_tracked_call(
 
         for param_name, fallback_pos in _TRACKED_CALLBACKS:
             if param_name in orig_sig.parameters:
-                val = bound.arguments.get(param_name)
-                if param_name == "on_enoent":
-                    on_enoent = val
-                if callable(val):
-                    bound.arguments[param_name] = make_tracker(val)
+                bound.arguments[param_name] = _wrap(param_name, bound.arguments.get(param_name))
             elif var_kw_dict is not None and param_name in var_kw_dict:
-                val = var_kw_dict[param_name]
-                if param_name == "on_enoent":
-                    on_enoent = val
-                if callable(val):
-                    var_kw_dict[param_name] = make_tracker(val)
+                var_kw_dict[param_name] = _wrap(param_name, var_kw_dict[param_name])
             elif var_pos_list is not None and var_pos_idx is not None and fallback_pos >= var_pos_idx:
                 rel_idx = fallback_pos - var_pos_idx
                 if rel_idx < len(var_pos_list):
-                    val = var_pos_list[rel_idx]
-                    if param_name == "on_enoent":
-                        on_enoent = val
-                    if callable(val):
-                        var_pos_list[rel_idx] = make_tracker(val)
+                    var_pos_list[rel_idx] = _wrap(param_name, var_pos_list[rel_idx])
 
         if var_pos_name is not None and var_pos_list is not None:
             bound.arguments[var_pos_name] = tuple(var_pos_list)
@@ -106,17 +100,9 @@ def _prepare_tracked_call(
     call_kwargs = dict(kwargs)
     for param_name, fallback_pos in _TRACKED_CALLBACKS:
         if param_name in call_kwargs:
-            val = call_kwargs[param_name]
-            if param_name == "on_enoent":
-                on_enoent = val
-            if callable(val):
-                call_kwargs[param_name] = make_tracker(val)
+            call_kwargs[param_name] = _wrap(param_name, call_kwargs[param_name])
         elif fallback_pos < len(call_args_list):
-            val = call_args_list[fallback_pos]
-            if param_name == "on_enoent":
-                on_enoent = val
-            if callable(val):
-                call_args_list[fallback_pos] = make_tracker(val)
+            call_args_list[fallback_pos] = _wrap(param_name, call_args_list[fallback_pos])
     return tuple(call_args_list), call_kwargs, on_enoent
 
 
@@ -247,9 +233,5 @@ def run_cloud_init(
         sys.path[:] = saved_sys_path
 
 
-def main(argv: list[str] | None = None) -> int:
-    return run_cloud_init(argv=argv)
-
-
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(run_cloud_init())

@@ -26,6 +26,19 @@ import sys
 import time
 from typing import Any
 
+for _lib_dir in (
+    pathlib.Path(__file__).resolve().parent.parent / "lib" / "headless-phone",
+    pathlib.Path(__file__).resolve().parent.parent / "lib",
+    pathlib.Path("/usr/lib/headless-phone"),
+    pathlib.Path("/usr/local/lib"),
+):
+    if (_lib_dir / "headless_sysfs.py").is_file():
+        if str(_lib_dir) not in sys.path:
+            sys.path.insert(0, str(_lib_dir))
+        break
+
+import headless_sysfs as _hsys
+
 DEFAULT_PSY_SYSFS = pathlib.Path("/sys/class/power_supply")
 DEFAULT_WIRELESS_PSY = pathlib.Path("/sys/class/power_supply/wireless")
 DEFAULT_BATTERY_PSY = pathlib.Path("/sys/class/power_supply/battery")
@@ -34,64 +47,33 @@ _ORIG_BATTERY_PSY = DEFAULT_BATTERY_PSY
 DEFAULT_P9221_FALLBACK = pathlib.Path("/sys/bus/i2c/devices/8-003c")
 CONTROLLER_PROBE_ATTRS: tuple[str, ...] = ("rtx", "qispec", "wpc_ready", "version")
 
-
-def _read_text(path: pathlib.Path) -> str | None:
-    # Read raw bytes rather than read_text(): on Python 3.13, sysfs attributes
-    # that return -ENODATA mid-read (e.g. qcom-battmgr before ADSP is ready)
-    # can surface as TypeError inside incremental codecs or return None.
-    try:
-        raw_bytes = path.read_bytes()
-        if not raw_bytes:
-            return None
-        val = raw_bytes.decode("utf-8", errors="replace").strip()
-        return val if val != "" else None
-    except (OSError, TypeError, AttributeError):
-        return None
+_read_text = _hsys.read_sysfs_text
+_read_int = _hsys.read_sysfs_int
 
 
-def _read_int(path: pathlib.Path, *, reject_negative: bool = False) -> int | None:
-    raw = _read_text(path)
-    if raw is None:
+def _discover_psy(kind: str, psy_sysfs: pathlib.Path = DEFAULT_PSY_SYSFS) -> pathlib.Path | None:
+    if not psy_sysfs.is_dir():
         return None
-    try:
-        val = int(raw, 0)
-    except ValueError:
-        return None
-    if reject_negative and val < 0:
-        return None
-    return val
+    preferred = psy_sysfs / kind
+    if preferred.is_dir():
+        return preferred
+    for entry in sorted(psy_sysfs.iterdir()):
+        if not entry.is_dir():
+            continue
+        ptype = _read_text(entry / "type")
+        if (ptype and ptype.lower() == kind) or entry.name.lower() == kind:
+            return entry
+    return None
 
 
 def discover_wireless_psy(psy_sysfs: pathlib.Path = DEFAULT_PSY_SYSFS) -> pathlib.Path | None:
     """Locate a Linux wireless charging power_supply (`wireless` or `type == 'Wireless'`)."""
-    if not psy_sysfs.is_dir():
-        return None
-    preferred = psy_sysfs / "wireless"
-    if preferred.is_dir():
-        return preferred
-    for entry in sorted(psy_sysfs.iterdir()):
-        if not entry.is_dir():
-            continue
-        ptype = _read_text(entry / "type")
-        if (ptype and ptype.lower() == "wireless") or entry.name.lower() == "wireless":
-            return entry
-    return None
+    return _discover_psy("wireless", psy_sysfs)
 
 
 def discover_battery_psy(psy_sysfs: pathlib.Path = DEFAULT_PSY_SYSFS) -> pathlib.Path | None:
     """Locate a Linux battery power_supply (`battery` or `type == 'Battery'`)."""
-    if not psy_sysfs.is_dir():
-        return None
-    preferred = psy_sysfs / "battery"
-    if preferred.is_dir():
-        return preferred
-    for entry in sorted(psy_sysfs.iterdir()):
-        if not entry.is_dir():
-            continue
-        ptype = _read_text(entry / "type")
-        if (ptype and ptype.lower() == "battery") or entry.name.lower() == "battery":
-            return entry
-    return None
+    return _discover_psy("battery", psy_sysfs)
 
 
 def _has_controller_attrs(path: pathlib.Path) -> bool:
@@ -100,21 +82,7 @@ def _has_controller_attrs(path: pathlib.Path) -> bool:
 
 def _read_controller_driver(controller_dir: pathlib.Path | None) -> str | None:
     """Return kernel driver basename from `<controller_dir>/driver` symlink, if present."""
-    if controller_dir is None:
-        return None
-    drv_link = controller_dir / "driver"
-    try:
-        if not drv_link.is_symlink():
-            return None
-        if drv_link.exists():
-            name = drv_link.resolve().name
-            if name:
-                return name
-        target = os.readlink(drv_link)
-        name = pathlib.PurePosixPath(target.replace("\\", "/")).name
-        return name or None
-    except OSError:
-        return None
+    return _hsys.read_driver_name(controller_dir, check_uevent=False)
 
 
 def _read_fw_rev(controller_dir: pathlib.Path | None) -> str | None:
@@ -145,7 +113,20 @@ def discover_p9221_dir(
     return None
 
 
-discover_controller_dir = discover_p9221_dir
+def _resolve_one_psy(
+    explicit: pathlib.Path | None,
+    default_val: pathlib.Path,
+    orig_default: pathlib.Path,
+    kind: str,
+    psy_sysfs: pathlib.Path,
+) -> pathlib.Path:
+    if explicit is not None:
+        return explicit
+    if psy_sysfs != DEFAULT_PSY_SYSFS:
+        return _discover_psy(kind, psy_sysfs) or (psy_sysfs / kind)
+    if default_val != orig_default:
+        return default_val
+    return _discover_psy(kind, psy_sysfs) or default_val
 
 
 def _resolve_psy_paths(
@@ -153,24 +134,10 @@ def _resolve_psy_paths(
     battery_psy: pathlib.Path | None,
     psy_sysfs: pathlib.Path,
 ) -> tuple[pathlib.Path, pathlib.Path]:
-    if wireless_psy is not None:
-        wpsy = wireless_psy
-    elif psy_sysfs != DEFAULT_PSY_SYSFS:
-        wpsy = discover_wireless_psy(psy_sysfs) or (psy_sysfs / "wireless")
-    elif DEFAULT_WIRELESS_PSY != _ORIG_WIRELESS_PSY:
-        wpsy = DEFAULT_WIRELESS_PSY
-    else:
-        wpsy = discover_wireless_psy(psy_sysfs) or DEFAULT_WIRELESS_PSY
-
-    if battery_psy is not None:
-        bpsy = battery_psy
-    elif psy_sysfs != DEFAULT_PSY_SYSFS:
-        bpsy = discover_battery_psy(psy_sysfs) or (psy_sysfs / "battery")
-    elif DEFAULT_BATTERY_PSY != _ORIG_BATTERY_PSY:
-        bpsy = DEFAULT_BATTERY_PSY
-    else:
-        bpsy = discover_battery_psy(psy_sysfs) or DEFAULT_BATTERY_PSY
-    return wpsy, bpsy
+    return (
+        _resolve_one_psy(wireless_psy, DEFAULT_WIRELESS_PSY, _ORIG_WIRELESS_PSY, "wireless", psy_sysfs),
+        _resolve_one_psy(battery_psy, DEFAULT_BATTERY_PSY, _ORIG_BATTERY_PSY, "battery", psy_sysfs),
+    )
 
 
 def collect_status(
@@ -337,9 +304,7 @@ def cmd_status(args: argparse.Namespace) -> int:
 
 def cmd_rtx(args: argparse.Namespace) -> int:
     if args.action == "status":
-        data = collect_status()
-        _print_status(data, args.json)
-        return 0 if data["driver_present"] else 1
+        return cmd_status(args)
     data = set_rtx(args.action == "on", min_soc=args.min_soc, force=args.force)
     _print_status(data, args.json)
     return 0

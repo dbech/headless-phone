@@ -86,7 +86,6 @@ jobs:
       run_rootfs_build: ${{ steps.plan.outputs.run_rootfs_build }}
       run_debian_build: ${{ steps.plan.outputs.run_debian_build }}
       run_arch_build: ${{ steps.plan.outputs.run_arch_build }}
-      devices: ${{ steps.plan.outputs.devices }}
       kernel_matrix: ${{ steps.plan.outputs.kernel_matrix }}
       rootfs_matrix: ${{ steps.plan.outputs.rootfs_matrix }}
       distro_devices: ${{ steps.plan.outputs.distro_devices }}
@@ -382,58 +381,7 @@ jobs:
 
       - name: Reclaim runner disk space for Kleaf
         if: matrix.runner != 'ubuntu-24.04-arm'
-        run: |
-          set -euo pipefail
-
-          # shellcheck source=/dev/null
-          source "kernel/VERSIONS.env"
-          # shellcheck source=/dev/null
-          source "devices/${DEVICE}/device.env"
-
-          echo "=== Disk usage before cleanup ==="
-          df -h
-
-          FREE_BYTES="$(df -B1 --output=avail / | awk 'NR==2{print $1}')"
-          if [[ "${KERNEL_BACKEND:-}" == "mainline" && "${FREE_BYTES}" =~ ^[0-9]+$ ]] && (( FREE_BYTES >= 12884901888 )); then
-            echo "Skipping bulk SDK deletion for mainline backend ($(( FREE_BYTES / 1073741824 )) GiB free on /; mainline peak scratch is ~5 GiB)."
-            exit 0
-          fi
-
-          # Standard ubuntu-24.04 runners start with ~14 GiB free on /; Kleaf requires
-          # ~25-35 GiB peak scratch. Remove unused preinstalled SDKs/toolchains (~30+ GiB)
-          # in parallel across independent directory trees.
-          CLEANUP_DIRS=(
-            /usr/share/dotnet
-            /usr/local/lib/android
-            /opt/ghc
-            /usr/local/.ghcup
-            /opt/hostedtoolcache/CodeQL
-            /usr/share/swift
-            /usr/local/share/boost
-            /usr/local/share/powershell
-            /usr/local/share/chromium
-            /opt/az
-            /usr/lib/jvm
-          )
-          rm_pids=()
-          for dir in "${CLEANUP_DIRS[@]}"; do
-            if [[ -e "${dir}" ]]; then
-              sudo rm -rf "${dir}" &
-              rm_pids+=("$!")
-            fi
-          done
-          rm_failed=0
-          for pid in "${rm_pids[@]}"; do
-            wait "${pid}" || rm_failed=1
-          done
-          (( rm_failed == 0 ))
-          if command -v docker >/dev/null 2>&1; then
-            sudo docker system prune -af --volumes >/dev/null 2>&1 || true
-          fi
-          sudo apt-get clean
-
-          echo "=== Disk usage after cleanup ==="
-          df -h
+        uses: ./.github/actions/reclaim-runner-disk
 
       - name: Install kernel/initramfs deps, arm64 BusyBox/e2fsck, and check-config.sh
         run: |
@@ -494,18 +442,11 @@ jobs:
 
           rm -rf "${BB_SRC_STAGE}" "${E2FSCK_SRC_STAGE}"
           mkdir -p \
-            "${BB_APT}/etc/apt/apt.conf.d" \
-            "${BB_APT}/etc/apt/preferences.d" \
-            "${BB_APT}/etc/apt/sources.list.d" \
-            "${BB_APT}/state/lists/partial" \
-            "${BB_APT}/cache/archives/partial" \
-            "${BB_APT}/log" \
             "${BB_SRC_STAGE}/sources" \
             "${BB_SRC_STAGE}/licenses" \
             "${E2FSCK_SRC_STAGE}/sources" \
             "${E2FSCK_SRC_STAGE}/licenses"
-          : > "${BB_APT}/etc/apt/apt.conf"
-          : > "${BB_APT}/status"
+          bash .github/actions/scripts/isolated-apt.sh init "${BB_APT}" --arch arm64
 
           cat > "${BB_APT}/etc/apt/sources.list.d/ubuntu-ports-arm64.sources" <<'EOF'
           Types: deb deb-src
@@ -514,22 +455,6 @@ jobs:
           Components: main universe
           Architectures: arm64
           Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
-          EOF
-
-          cat > "${BB_APT}/apt.conf" <<EOF
-          APT::Architecture "arm64";
-          APT::Architectures { "arm64"; };
-          Acquire::Retries "3";
-          Acquire::Languages "none";
-          Dir::Etc "${BB_APT}/etc/apt";
-          Dir::Etc::main "${BB_APT}/etc/apt/apt.conf";
-          Dir::Etc::parts "${BB_APT}/etc/apt/apt.conf.d";
-          Dir::Etc::sourcelist "/dev/null";
-          Dir::Etc::sourceparts "${BB_APT}/etc/apt/sources.list.d";
-          Dir::State "${BB_APT}/state";
-          Dir::State::status "${BB_APT}/status";
-          Dir::Cache "${BB_APT}/cache";
-          Dir::Log "${BB_APT}/log";
           EOF
 
           APT_CONFIG="${BB_APT}/apt.conf" apt-get update -qq
@@ -762,6 +687,56 @@ jobs:
             exit 1
           fi
 
+          # Stage kernel source config/DTBO/boot-shim/patch inputs once for both
+          # kernel-source-<device>.tar.zst and headless-phone-boot-<device>.tar.zst.
+          KERNEL_META_STAGE="${PWD}/out/ci/kernel-meta-stage-${DEVICE}"
+          rm -rf "${KERNEL_META_STAGE}"
+          mkdir -p "${KERNEL_META_STAGE}/patches"
+          cp -a "kernel/VERSIONS.env" "kernel/headless.fragment" "devices/${DEVICE}/device.env" "${KERNEL_META_STAGE}/"
+          if [[ "${KERNEL_BACKEND:-}" == "mainline" && "${MAINLINE_TRIM_CONFIG:-1}" == "1" ]]; then
+            test -f "kernel/mainline-trim.fragment"
+            cp -a "kernel/mainline-trim.fragment" "${KERNEL_META_STAGE}/"
+          fi
+          if [[ -f "devices/${DEVICE}/kernel.fragment" ]]; then
+            cp -a "devices/${DEVICE}/kernel.fragment" "${KERNEL_META_STAGE}/device-kernel.fragment"
+          fi
+          if [[ -n "${DTBO_DTS_FILES:-}" ]]; then
+            mkdir -p "${KERNEL_META_STAGE}/dtbo"
+            for dts_rel in ${DTBO_DTS_FILES}; do
+              if [[ -f "${dts_rel}" ]]; then
+                cp -a "${dts_rel}" "${KERNEL_META_STAGE}/dtbo/"
+              fi
+            done
+          fi
+          if [[ -n "${BOOT_SHIM:-}" ]]; then
+            cp -a "${BOOT_SHIM}" "${KERNEL_META_STAGE}/boot-shim"
+          fi
+          shopt -s nullglob
+          kpatch_rels=()
+          if [[ "${KERNEL_BACKEND:-grapheneos-6.1}" == "grapheneos-6.1" ]]; then
+            for pf in kernel/patches/*.patch; do
+              kpatch_rels+=("${pf#kernel/patches/}")
+            done
+          fi
+          if [[ -n "${KERNEL_BACKEND:-}" && -d "kernel/patches/${KERNEL_BACKEND}" ]]; then
+            for pf in "kernel/patches/${KERNEL_BACKEND}"/*.patch; do
+              kpatch_rels+=("${pf#kernel/patches/}")
+            done
+          fi
+          dev_patches=()
+          if [[ "${KERNEL_BACKEND:-}" == "mainline" && -d "devices/${DEVICE}/patches" ]]; then
+            for pf in "devices/${DEVICE}/patches"/*.patch; do
+              dev_patches+=("${pf}")
+            done
+          fi
+          shopt -u nullglob
+          if [[ "${#kpatch_rels[@]}" -gt 0 ]]; then
+            (cd kernel/patches && cp -a --parents "${kpatch_rels[@]}" "${KERNEL_META_STAGE}/patches/")
+          fi
+          if [[ "${#dev_patches[@]}" -gt 0 ]]; then
+            cp -a "${dev_patches[@]}" "${KERNEL_META_STAGE}/patches/"
+          fi
+
           if [[ "${PACKAGE_SOURCES:-false}" == "true" ]]; then
             echo "=== Archiving complete patched kernel corresponding source (GPL-2.0-only) ==="
             case "${KERNEL_BACKEND:-grapheneos-6.1}" in
@@ -798,56 +773,11 @@ jobs:
             test -d "${BUILD_WORKDIR}/${KERNEL_SRC_DIRNAME}"
             KERNEL_CFG_META="${BUILD_WORKDIR}/${KERNEL_SRC_DIRNAME}/headless-phone-config"
             rm -rf "${KERNEL_CFG_META}" "${KERNEL_SRC_STAGE}"
-            mkdir -p "${KERNEL_CFG_META}/patches" "${KERNEL_SRC_STAGE}"
-            cp -a "kernel/VERSIONS.env" "kernel/headless.fragment" "${KERNEL_CFG_META}/"
-            if [[ "${KERNEL_BACKEND:-}" == "mainline" && "${MAINLINE_TRIM_CONFIG:-1}" == "1" ]]; then
-              test -f "kernel/mainline-trim.fragment"
-              cp -a "kernel/mainline-trim.fragment" "${KERNEL_CFG_META}/"
-            fi
-            cp -a "devices/${DEVICE}/device.env" "${KERNEL_CFG_META}/"
-            if [[ -f "devices/${DEVICE}/kernel.fragment" ]]; then
-              cp -a "devices/${DEVICE}/kernel.fragment" "${KERNEL_CFG_META}/device-kernel.fragment"
-            fi
-            if [[ -n "${DTBO_DTS_FILES:-}" ]]; then
-              mkdir -p "${KERNEL_CFG_META}/dtbo"
-              for dts_rel in ${DTBO_DTS_FILES}; do
-                if [[ -f "${dts_rel}" ]]; then
-                  cp -a "${dts_rel}" "${KERNEL_CFG_META}/dtbo/"
-                fi
-              done
-            fi
-            if [[ -n "${BOOT_SHIM:-}" ]]; then
-              cp -a "${BOOT_SHIM}" "${KERNEL_CFG_META}/boot-shim"
-            fi
-            cp -a "${DEV_OUT}/kernel/build-info.txt" "${KERNEL_CFG_META}/"
-            cp -a "${DEV_OUT}/kernel/kernel.config" "${KERNEL_CFG_META}/"
+            mkdir -p "${KERNEL_CFG_META}" "${KERNEL_SRC_STAGE}"
+            cp -a "${KERNEL_META_STAGE}/." "${KERNEL_CFG_META}/"
+            cp -a "${DEV_OUT}/kernel/build-info.txt" "${DEV_OUT}/kernel/kernel.config" "${KERNEL_CFG_META}/"
             if [[ -f "${DEV_OUT}/kernel/patches-manifest.tsv" ]]; then
               cp -a "${DEV_OUT}/kernel/patches-manifest.tsv" "${KERNEL_CFG_META}/"
-            fi
-            shopt -s nullglob
-            kpatch_rels=()
-            if [[ "${KERNEL_BACKEND:-grapheneos-6.1}" == "grapheneos-6.1" ]]; then
-              for pf in kernel/patches/*.patch; do
-                kpatch_rels+=("${pf#kernel/patches/}")
-              done
-            fi
-            if [[ -n "${KERNEL_BACKEND:-}" && -d "kernel/patches/${KERNEL_BACKEND}" ]]; then
-              for pf in "kernel/patches/${KERNEL_BACKEND}"/*.patch; do
-                kpatch_rels+=("${pf#kernel/patches/}")
-              done
-            fi
-            dev_patches=()
-            if [[ "${KERNEL_BACKEND:-}" == "mainline" && -d "devices/${DEVICE}/patches" ]]; then
-              for pf in "devices/${DEVICE}/patches"/*.patch; do
-                dev_patches+=("${pf}")
-              done
-            fi
-            shopt -u nullglob
-            if [[ "${#kpatch_rels[@]}" -gt 0 ]]; then
-              (cd kernel/patches && cp -a --parents "${kpatch_rels[@]}" "${KERNEL_CFG_META}/patches/")
-            fi
-            if [[ "${#dev_patches[@]}" -gt 0 ]]; then
-              cp -a "${dev_patches[@]}" "${KERNEL_CFG_META}/patches/"
             fi
 
             tar --exclude='.git' --exclude='.repo' -cf - -C "${BUILD_WORKDIR}" "${KERNEL_SRC_DIRNAME}" \
@@ -977,14 +907,15 @@ jobs:
           BB_SRC_STAGE="${PWD}/out/ci/busybox-source-stage-${DEVICE}"
           E2FSCK_SRC_STAGE="${PWD}/out/ci/e2fsprogs-source-stage-${DEVICE}"
           KERNEL_SRC_STAGE="${PWD}/out/ci/kernel-source-stage-${DEVICE}"
+          KERNEL_META_STAGE="${PWD}/out/ci/kernel-meta-stage-${DEVICE}"
           BUNDLE_STAGE="/tmp/headless-bundle-${DEVICE}"
 
           echo "=== Disk usage after build ==="
           df -h /tmp "${PWD}"
 
           rm -rf "${BUNDLE_STAGE}" "${ARTIFACT_DIR}"
-          mkdir -p "${BUNDLE_STAGE}/sources/patches" "${ARTIFACT_DIR}" "${LOG_DIR}"
-          trap 'rm -rf "${BUNDLE_STAGE}" "${BB_SRC_STAGE}" "${E2FSCK_SRC_STAGE}" "${KERNEL_SRC_STAGE}"' EXIT
+          mkdir -p "${BUNDLE_STAGE}/sources" "${ARTIFACT_DIR}" "${LOG_DIR}"
+          trap 'rm -rf "${BUNDLE_STAGE}" "${BB_SRC_STAGE}" "${E2FSCK_SRC_STAGE}" "${KERNEL_SRC_STAGE}" "${KERNEL_META_STAGE}"' EXIT
 
           # shellcheck source=/dev/null
           source "kernel/VERSIONS.env"
@@ -1000,63 +931,23 @@ jobs:
           LTO_MODE="${LTO_MODE:-auto}"
           KERNEL_COMMON_SHA_DISPLAY="${KERNEL_COMMON_SHA:-unknown}"
 
-          # Stage boot images, modules-*.tar.zst, build metadata, and kernel source inputs inside the bundle.
+          # Stage boot images, modules-*.tar.zst, build metadata, and pre-staged kernel source inputs.
           cp -a "${DEV_OUT}/boot/." "${BUNDLE_STAGE}/"
           cp -a "${DEV_OUT}/kernel/build-info.txt" "${BUNDLE_STAGE}/"
           cp -a "${DEV_OUT}/kernel/build-info.txt" "${LOG_DIR}/"
-          cp -a "kernel/VERSIONS.env" "${BUNDLE_STAGE}/sources/"
-          cp -a "kernel/headless.fragment" "${BUNDLE_STAGE}/sources/"
-          cp -a "devices/${DEVICE}/device.env" "${BUNDLE_STAGE}/sources/"
-          EXTRA_BUNDLE_CFG_LINES=""
-          if [[ "${KERNEL_BACKEND:-}" == "mainline" && "${MAINLINE_TRIM_CONFIG:-1}" == "1" ]]; then
-            test -f "kernel/mainline-trim.fragment"
-            cp -a "kernel/mainline-trim.fragment" "${BUNDLE_STAGE}/sources/"
-            EXTRA_BUNDLE_CFG_LINES+=$'  - sources/mainline-trim.fragment (mainline Kconfig trim fragment; applied when BUILD_MODE=custom)\n'
-          fi
-          if [[ -f "devices/${DEVICE}/kernel.fragment" ]]; then
-            cp -a "devices/${DEVICE}/kernel.fragment" "${BUNDLE_STAGE}/sources/device-kernel.fragment"
-            EXTRA_BUNDLE_CFG_LINES+=$'  - sources/device-kernel.fragment (device Kconfig fragment; applied when BUILD_MODE=custom)\n'
-          fi
-          if [[ -n "${DTBO_DTS_FILES:-}" ]]; then
-            mkdir -p "${BUNDLE_STAGE}/sources/dtbo"
-            for dts_rel in ${DTBO_DTS_FILES}; do
-              if [[ -f "${dts_rel}" ]]; then
-                cp -a "${dts_rel}" "${BUNDLE_STAGE}/sources/dtbo/"
-              fi
-            done
-            EXTRA_BUNDLE_CFG_LINES+=$'  - sources/dtbo/ (DTBO overlay .dts sources compiled into dtbo.img)\n'
-          fi
-          if [[ -n "${BOOT_SHIM:-}" ]]; then
-            cp -a "${BOOT_SHIM}" "${BUNDLE_STAGE}/sources/boot-shim"
-            EXTRA_BUNDLE_CFG_LINES+=$'  - sources/boot-shim/ (boot shim that starts the kernel in boot.img)\n'
-          fi
+          cp -a "${KERNEL_META_STAGE}/." "${BUNDLE_STAGE}/sources/"
 
-          shopt -s nullglob
-          patch_rels=()
-          if [[ "${KERNEL_BACKEND:-grapheneos-6.1}" == "grapheneos-6.1" ]]; then
-            for pf in kernel/patches/*.patch; do
-              patch_rels+=("${pf#kernel/patches/}")
-            done
-          fi
-          if [[ -n "${KERNEL_BACKEND:-}" && -d "kernel/patches/${KERNEL_BACKEND}" ]]; then
-            for pf in "kernel/patches/${KERNEL_BACKEND}"/*.patch; do
-              patch_rels+=("${pf#kernel/patches/}")
-            done
-          fi
-          dev_patches=()
-          if [[ "${KERNEL_BACKEND:-}" == "mainline" && -d "devices/${DEVICE}/patches" ]]; then
-            for pf in "devices/${DEVICE}/patches"/*.patch; do
-              dev_patches+=("${pf}")
-            done
-          fi
-          shopt -u nullglob
+          EXTRA_BUNDLE_CFG_LINES=""
+          [[ -f "${BUNDLE_STAGE}/sources/mainline-trim.fragment" ]] && \
+            EXTRA_BUNDLE_CFG_LINES+=$'  - sources/mainline-trim.fragment (mainline Kconfig trim fragment; applied when BUILD_MODE=custom)\n'
+          [[ -f "${BUNDLE_STAGE}/sources/device-kernel.fragment" ]] && \
+            EXTRA_BUNDLE_CFG_LINES+=$'  - sources/device-kernel.fragment (device Kconfig fragment; applied when BUILD_MODE=custom)\n'
+          [[ -d "${BUNDLE_STAGE}/sources/dtbo" ]] && \
+            EXTRA_BUNDLE_CFG_LINES+=$'  - sources/dtbo/ (DTBO overlay .dts sources compiled into dtbo.img)\n'
+          [[ -e "${BUNDLE_STAGE}/sources/boot-shim" ]] && \
+            EXTRA_BUNDLE_CFG_LINES+=$'  - sources/boot-shim/ (boot shim that starts the kernel in boot.img)\n'
+
           PATCH_LIST_TEXT=""
-          if [[ "${#patch_rels[@]}" -gt 0 ]]; then
-            (cd kernel/patches && cp -a --parents "${patch_rels[@]}" "${BUNDLE_STAGE}/sources/patches/")
-          fi
-          if [[ "${#dev_patches[@]}" -gt 0 ]]; then
-            cp -a "${dev_patches[@]}" "${BUNDLE_STAGE}/sources/patches/"
-          fi
           if [[ -s "${DEV_OUT}/kernel/patches-manifest.tsv" ]]; then
             while IFS=$'\t' read -r p_name p_target p_status; do
               [[ -z "${p_name}" ]] && continue
@@ -1066,24 +957,19 @@ jobs:
                 PATCH_LIST_TEXT+="  - sources/patches/${p_name} (not applied; target ${p_target}, BUILD_MODE=${BUILD_MODE})"$'\n'
               fi
             done < "${DEV_OUT}/kernel/patches-manifest.tsv"
-          elif [[ "${#patch_rels[@]}" -gt 0 || "${#dev_patches[@]}" -gt 0 ]]; then
-            for p_rel in "${patch_rels[@]}"; do
-              if [[ "${BUILD_MODE}" == "custom" ]]; then
-                PATCH_LIST_TEXT+="  - sources/patches/${p_rel} (applied)"$'\n'
-              else
-                PATCH_LIST_TEXT+="  - sources/patches/${p_rel} (not applied; BUILD_MODE=${BUILD_MODE})"$'\n'
-              fi
-            done
-            for p_dev in "${dev_patches[@]}"; do
-              p_base="$(basename "${p_dev}")"
-              if [[ "${BUILD_MODE}" == "custom" ]]; then
-                PATCH_LIST_TEXT+="  - sources/patches/${p_base} (applied)"$'\n'
-              else
-                PATCH_LIST_TEXT+="  - sources/patches/${p_base} (not applied; BUILD_MODE=${BUILD_MODE})"$'\n'
-              fi
-            done
           else
-            PATCH_LIST_TEXT="  - (none)"$'\n'
+            mapfile -t staged_patches < <(find "${BUNDLE_STAGE}/sources/patches" -type f -printf '%P\n' | LC_ALL=C sort)
+            if [[ "${#staged_patches[@]}" -gt 0 ]]; then
+              for p_rel in "${staged_patches[@]}"; do
+                if [[ "${BUILD_MODE}" == "custom" ]]; then
+                  PATCH_LIST_TEXT+="  - sources/patches/${p_rel} (applied)"$'\n'
+                else
+                  PATCH_LIST_TEXT+="  - sources/patches/${p_rel} (not applied; BUILD_MODE=${BUILD_MODE})"$'\n'
+                fi
+              done
+            else
+              PATCH_LIST_TEXT="  - (none)"$'\n'
+            fi
           fi
 
           if [[ ! -s "${DEV_OUT}/kernel/kernel.config" ]]; then
@@ -1176,45 +1062,36 @@ jobs:
               SUMMARY_MODULES_ROW="| Kernel modules | \`${MODULE_COUNT}\` (stripped via kbuild \`INSTALL_MOD_STRIP=1\`) |"
               SUMMARY_SCRATCH_ROW="| Peak kbuild scratch | \`${SCRATCH_MIB:-0} MiB\` |"
               ;;
-            grapheneos-6.18)
-              KERNEL_SRC_DIRNAME="kernel_pixel_6.18"
+            *)
+              if [[ "${KERNEL_BACKEND:-grapheneos-6.1}" == "grapheneos-6.18" ]]; then
+                KLEAF_VER="6.18"
+                KLEAF_REPO="${GRAPHENEOS_KERNEL_6_18_REPO:-upstream}"
+                KLEAF_BRANCH="${GRAPHENEOS_KERNEL_6_18_BRANCH:-HEAD}"
+                KLEAF_COMMON_SUBDIR="common           "
+                KLEAF_BOOT_IMGS="vendor_boot.img / vendor_kernel_boot.img"
+              else
+                KLEAF_VER="6.1"
+                KLEAF_REPO="${GRAPHENEOS_KERNEL_6_1_REPO:-upstream}"
+                KLEAF_BRANCH="${GRAPHENEOS_KERNEL_6_1_BRANCH:-HEAD}"
+                KLEAF_COMMON_SUBDIR="common/ack       "
+                KLEAF_BOOT_IMGS="vendor_boot.img"
+              fi
+              KERNEL_SRC_DIRNAME="kernel_pixel_${KLEAF_VER}"
               TARGET_LINE="Device / Kleaf target : ${DEVICE} / ${KLEAF_TARGET}"
               MODE_LINE="Build mode / LTO      : ${BUILD_MODE} / ${LTO_MODE} (initramfs shell=${SHELL_MODE})"
               KERNEL_LICENSE_BULLET="- Linux kernel image (${KERNEL_IMAGE:-Image.lz4} inside boot.img), device trees (dtbo.img and
-            DTBs in vendor_boot.img / vendor_kernel_boot.img), and kernel modules
-            (modules-*.tar.zst and first-stage .ko modules in vendor_boot.img /
-            vendor_kernel_boot.img) are distributed under the GNU General Public
+            DTBs in ${KLEAF_BOOT_IMGS}), and kernel modules (modules-*.tar.zst and first-stage
+            .ko modules in ${KLEAF_BOOT_IMGS}) are distributed under the GNU General Public
             License, version 2 only (GPL-2.0-only)."
               PATCHES_LICENSE_BULLET="- Kernel patches under kernel/patches/ are licensed under GPL-2.0-only to match
             the Linux kernel."
               KERNEL_SRC_DESC="Complete patched kernel + out-of-tree module + Kleaf build source archive
           (excluding VCS metadata, build outputs, and prebuilt host compiler toolchains):"
               EMBEDDED_CFG_DESC="${KERNEL_SRC_DIRNAME}/headless-phone-config/ (kernel.config, build-info.txt, VERSIONS.env, device.env, headless.fragment, device-kernel.fragment, patches/)"
-              UPSTREAM_REPOS_TEXT="  kernel_pixel_6.18: ${GRAPHENEOS_KERNEL_6_18_REPO:-upstream} (branch ${GRAPHENEOS_KERNEL_6_18_BRANCH:-HEAD}, SHA ${KERNEL_PIXEL_SHA:-unknown})
-            common           : https://github.com/GrapheneOS/kernel_common-6.18 (SHA ${KERNEL_COMMON_SHA_DISPLAY})"
+              UPSTREAM_REPOS_TEXT="  ${KERNEL_SRC_DIRNAME} : ${KLEAF_REPO} (branch ${KLEAF_BRANCH}, SHA ${KERNEL_PIXEL_SHA:-unknown})
+            ${KLEAF_COMMON_SUBDIR}: https://github.com/GrapheneOS/kernel_common-${KLEAF_VER} (SHA ${KERNEL_COMMON_SHA_DISPLAY})"
               SUMMARY_MODE_ROW="| Mode / LTO / Shell | \`${BUILD_MODE}\` / \`${LTO_MODE}\` / \`shell=${SHELL_MODE}\` |"
-              SUMMARY_SOURCE_ROW="| Kernel source | \`kernel_pixel_6.18@${KERNEL_PIXEL_SHA:0:12}\` + \`kernel_common-6.18@${KERNEL_COMMON_SHA_DISPLAY:0:12}\` |"
-              SUMMARY_TARGET_ROW="| Kleaf target | \`${KLEAF_TARGET}\` |"
-              SUMMARY_MODULES_ROW="| Signed modules | \`${MODULE_COUNT}\` (signature verified on every \`.ko\`) |"
-              SUMMARY_SCRATCH_ROW="| Peak Kleaf scratch | \`${SCRATCH_MIB:-0} MiB\` |"
-              ;;
-            *)
-              KERNEL_SRC_DIRNAME="kernel_pixel_6.1"
-              TARGET_LINE="Device / Kleaf target : ${DEVICE} / ${KLEAF_TARGET}"
-              MODE_LINE="Build mode / LTO      : ${BUILD_MODE} / ${LTO_MODE} (initramfs shell=${SHELL_MODE})"
-              KERNEL_LICENSE_BULLET="- Linux kernel image (Image.lz4 inside boot.img), device trees (dtbo.img and
-            DTBs in vendor_boot.img), and kernel modules (modules-*.tar.zst and first-stage
-            .ko modules in vendor_boot.img) are distributed under the GNU General Public
-            License, version 2 only (GPL-2.0-only)."
-              PATCHES_LICENSE_BULLET="- Kernel patches under kernel/patches/ are licensed under GPL-2.0-only to match
-            the Linux kernel."
-              KERNEL_SRC_DESC="Complete patched kernel + out-of-tree module + Kleaf build source archive
-          (excluding VCS metadata, build outputs, and prebuilt host compiler toolchains):"
-              EMBEDDED_CFG_DESC="kernel_pixel_6.1/headless-phone-config/ (kernel.config, build-info.txt, VERSIONS.env, headless.fragment, patches/)"
-              UPSTREAM_REPOS_TEXT="  kernel_pixel_6.1 : ${GRAPHENEOS_KERNEL_6_1_REPO} (branch ${GRAPHENEOS_KERNEL_6_1_BRANCH}, SHA ${KERNEL_PIXEL_SHA})
-            common/ack       : https://github.com/GrapheneOS/kernel_common-6.1 (SHA ${KERNEL_COMMON_SHA})"
-              SUMMARY_MODE_ROW="| Mode / LTO / Shell | \`${BUILD_MODE}\` / \`${LTO_MODE}\` / \`shell=${SHELL_MODE}\` |"
-              SUMMARY_SOURCE_ROW="| Kernel source | \`kernel_pixel_6.1@${KERNEL_PIXEL_SHA:0:12}\` + \`kernel_common-6.1@${KERNEL_COMMON_SHA:0:12}\` |"
+              SUMMARY_SOURCE_ROW="| Kernel source | \`${KERNEL_SRC_DIRNAME}@${KERNEL_PIXEL_SHA:0:12}\` + \`kernel_common-${KLEAF_VER}@${KERNEL_COMMON_SHA_DISPLAY:0:12}\` |"
               SUMMARY_TARGET_ROW="| Kleaf target | \`${KLEAF_TARGET}\` |"
               SUMMARY_MODULES_ROW="| Signed modules | \`${MODULE_COUNT}\` (signature verified on every \`.ko\`) |"
               SUMMARY_SCRATCH_ROW="| Peak Kleaf scratch | \`${SCRATCH_MIB:-0} MiB\` |"
@@ -1436,6 +1313,26 @@ jobs:
           apt_repo_url: ${{ vars.APT_REPO_URL }}
           pacman_repo_url: ${{ vars.PACMAN_REPO_URL }}
 
+      - name: Upload Debian release packages artifact
+        if: matrix.distro == 'debian' && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && needs.checks.outputs.package_sources == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: debs-${{ matrix.device }}
+          path: out/ci/rootfs-${{ matrix.device }}/debs
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
+
+      - name: Upload Arch release packages artifact
+        if: matrix.distro == 'arch' && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && needs.checks.outputs.package_sources == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: arch-pkgs-${{ matrix.device }}
+          path: out/ci/rootfs-arch-${{ matrix.device }}/pkgs
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
+
       - name: Upload rootfs artifact
         if: needs.checks.outputs.package_sources == 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -1498,6 +1395,9 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+
+      - name: Reclaim runner disk space before downloading release artifacts
+        uses: ./.github/actions/reclaim-runner-disk
 
       - name: Download build artifacts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -1567,7 +1467,7 @@ jobs:
             return 1
           }
           rootfs_dirs=(release-artifacts/rootfs-*)
-          checked_debian_rootfs=0
+          debian_debs_dirs=()
           for dir in "${rootfs_dirs[@]}"; do
             [[ -d "${dir}" ]] || continue
             base_dir="$(basename "${dir}")"
@@ -1593,26 +1493,12 @@ jobs:
               echo "  live   : btop_${BTOP_DEB_VERSION}_arm64.deb (${LIVE_SHA})" >&2
               exit 1
             fi
-            checked_debian_rootfs=$((checked_debian_rootfs + 1))
             echo "Verified exact btop .deb SHA-256 parity for ${dir}: ${LIVE_SHA}"
             test -d "${dir}/debs"
-            (cd "${dir}/debs" && sha256sum -c SHA256SUMS.txt)
-            for deb in "${dir}/debs/"*.deb; do
-              [[ -f "${deb}" ]] || continue
-              base="$(basename "${deb}")"
-              if [[ -f "${TMP_DEB_STAGE}/${base}" ]]; then
-                sha_a="$(sha256sum "${TMP_DEB_STAGE}/${base}" | awk '{print $1}')"
-                sha_b="$(sha256sum "${deb}" | awk '{print $1}')"
-                if [[ "${sha_a}" != "${sha_b}" ]]; then
-                  echo "ERROR: non-reproducible duplicate .deb ${base} across rootfs builds (${sha_a} != ${sha_b})" >&2
-                  exit 1
-                fi
-              else
-                cp -a "${deb}" "${TMP_DEB_STAGE}/${base}"
-              fi
-            done
+            debian_debs_dirs+=("${dir}/debs")
           done
-          test "${checked_debian_rootfs}" -gt 0
+          bash .github/actions/scripts/stage-dedup.sh \
+            --dest-dir "${TMP_DEB_STAGE}" --pkg-glob '*.deb' -- "${debian_debs_dirs[@]}"
           echo "Validating release Debian packages (immutability & kernel module identity) against authenticated live APT repo..."
           python3 apt/build_repo.py \
             --deb-dir "${TMP_DEB_STAGE}" \
@@ -1641,7 +1527,7 @@ jobs:
           fi
           LIVE_ARCH_SHA="$(sha256sum "${LIVE_ARCH_PKG}" | awk '{print $1}')"
 
-          checked_arch_rootfs=0
+          arch_pkgs_dirs=()
           for dir in release-artifacts/rootfs-arch-*; do
             [[ -d "${dir}" ]] || continue
             if matches_longer_distro_subdir "$(basename "${dir}")" "rootfs-arch"; then
@@ -1660,27 +1546,12 @@ jobs:
               echo "  live   : ${WANT_ARCH_BTOP} (${LIVE_ARCH_SHA})" >&2
               exit 1
             fi
-            checked_arch_rootfs=$((checked_arch_rootfs + 1))
             echo "Verified exact headless-btop .pkg.tar.zst SHA-256 parity for ${dir}: ${LIVE_ARCH_SHA}"
             test -d "${dir}/pkgs"
-            (cd "${dir}/pkgs" && sha256sum -c SHA256SUMS.txt)
-            for pkg in "${dir}/pkgs/"*.pkg.tar.*; do
-              [[ -f "${pkg}" ]] || continue
-              base="$(basename "${pkg}")"
-              [[ "${base}" == headless-btop-* ]] && continue
-              if [[ -f "${TMP_ARCH_STAGE}/${base}" ]]; then
-                sha_a="$(sha256sum "${TMP_ARCH_STAGE}/${base}" | awk '{print $1}')"
-                sha_b="$(sha256sum "${pkg}" | awk '{print $1}')"
-                if [[ "${sha_a}" != "${sha_b}" ]]; then
-                  echo "ERROR: non-reproducible duplicate Arch package ${base} across rootfs-arch builds (${sha_a} != ${sha_b})" >&2
-                  exit 1
-                fi
-              else
-                cp -a "${pkg}" "${TMP_ARCH_STAGE}/${base}"
-              fi
-            done
+            arch_pkgs_dirs+=("${dir}/pkgs")
           done
-          test "${checked_arch_rootfs}" -gt 0
+          bash .github/actions/scripts/stage-dedup.sh \
+            --dest-dir "${TMP_ARCH_STAGE}" --pkg-glob '*.pkg.tar.*' --skip-prefix 'headless-btop-' -- "${arch_pkgs_dirs[@]}"
           echo "Validating release Arch packages (immutability & durable kernel module identity) against authenticated live Pacman repo..."
           python3 pacman/build_repo.py \
             --pkg-dir "${TMP_ARCH_STAGE}" \
@@ -1793,30 +1664,33 @@ jobs:
             fi
             for dir in "${nd_dirs[@]}"; do
               dev="${dir##*/${nd_subdir}-}"
-              test -s "${dir}/userdata-${dev}${nd_suffix}.simg.zst"
-              test ! -e "${dir}/headless-phone-system-${dev}${nd_suffix}.tar.zst"
+              notice="${dir}/SOURCES-AND-LICENSES-rootfs-${dev}${nd_suffix}.txt"
+              dev_src_tars=("${dir}"/rootfs-"${d}"-source-"${dev}"*.tar)
               if [[ "${d}" == "arch" ]]; then
                 test -d "${dir}/pkgs"
                 (cd "${dir}/pkgs" && sha256sum -c SHA256SUMS.txt)
-              fi
-              notice="${dir}/SOURCES-AND-LICENSES-rootfs-${dev}${nd_suffix}.txt"
-              test -s "${notice}"
-              if grep -Fq 'LOCAL DEVELOPMENT ONLY' "${notice}"; then
-                echo "ERROR: ${notice} is a local-only build without upstream corresponding sources" >&2
-                exit 1
-              fi
-              dev_src_tars=("${dir}"/rootfs-"${d}"-source-"${dev}"*.tar)
-              test "${#dev_src_tars[@]}" -gt 0
-              for src_tar in "${dev_src_tars[@]}"; do
-                test -s "${src_tar}"
-                src_sz="$(stat -c%s "${src_tar}")"
-                if (( src_sz >= 2000000000 )); then
-                  echo "ERROR: ${src_tar} (${src_sz} bytes) exceeds GitHub 2 GiB release asset limit" >&2
+                bash "${GITHUB_WORKSPACE:-${PWD}}/.github/actions/scripts/verify-arch-release-sources.sh" \
+                  --dir "${dir}" --device "${dev}" --compressed true
+              else
+                test -s "${dir}/userdata-${dev}${nd_suffix}.simg.zst"
+                test ! -e "${dir}/headless-phone-system-${dev}${nd_suffix}.tar.zst"
+                test -s "${notice}"
+                if grep -Fq 'LOCAL DEVELOPMENT ONLY' "${notice}"; then
+                  echo "ERROR: ${notice} is a local-only build without upstream corresponding sources" >&2
                   exit 1
                 fi
-                src_sha="$(sha256sum "${src_tar}" | awk '{print $1}')"
-                grep -Fq "${src_sha}  $(basename "${src_tar}")" "${notice}"
-              done
+                test "${#dev_src_tars[@]}" -gt 0
+                for src_tar in "${dev_src_tars[@]}"; do
+                  test -s "${src_tar}"
+                  src_sz="$(stat -c%s "${src_tar}")"
+                  if (( src_sz >= 2000000000 )); then
+                    echo "ERROR: ${src_tar} (${src_sz} bytes) exceeds GitHub 2 GiB release asset limit" >&2
+                    exit 1
+                  fi
+                  src_sha="$(sha256sum "${src_tar}" | awk '{print $1}')"
+                  grep -Fq "${src_sha}  $(basename "${src_tar}")" "${notice}"
+                done
+              fi
               non_default_rootfs_src_tars+=("${dev_src_tars[@]}")
               non_default_rootfs_license_docs+=("${notice}")
             done
@@ -1837,7 +1711,8 @@ jobs:
           test "${#non_default_rootfs_src_tars[@]}" -gt 0
           test "${#non_default_rootfs_license_docs[@]}" -gt 0
 
-          cp \
+          # Move assets into release-dist/ on the same filesystem (0 extra disk bytes).
+          mv \
             "${boot_tars[@]}" \
             "${kernel_src_tars[@]}" \
             "${bb_src_tars[@]}" \
@@ -1951,129 +1826,32 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Download rootfs artifacts (containing built .deb packages)
+      - name: Download Debian release package artifacts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          path: release-artifacts
-          pattern: rootfs-*
+          path: release-debs
+          pattern: debs-*
 
-      - name: Install GPG and APT verification tools
+      - name: Deduplicate release .debs across devices
         run: |
           set -euo pipefail
-          sudo apt-get -o Acquire::Retries=3 update -qq
-          sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
-            ca-certificates curl dpkg-dev gnupg debian-archive-keyring python3
+          shopt -s nullglob
+          deb_dirs=(release-debs/debs-*)
+          bash .github/actions/scripts/stage-dedup.sh \
+            --dest-dir "${RUNNER_TEMP}/release-debs" --pkg-glob '*.deb' -- "${deb_dirs[@]}"
 
       - name: Deduplicate, sign, and publish release .debs (system, device, kernel, btop) to R2
+        uses: ./.github/actions/publish-r2-repo
         env:
           APT_GPG_PRIVATE_KEY: ${{ secrets.APT_GPG_PRIVATE_KEY }}
           R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
           R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
-          R2_BUCKET_VAR: ${{ vars.R2_BUCKET }}
-          APT_REPO_URL_VAR: ${{ vars.APT_REPO_URL }}
-        run: |
-          set -euo pipefail
-          # shellcheck source=/dev/null
-          source packages/VERSIONS.env
-
-          if [[ -z "${APT_GPG_PRIVATE_KEY}" || -z "${R2_ACCOUNT_ID}" || -z "${R2_ACCESS_KEY_ID}" || -z "${R2_SECRET_ACCESS_KEY}" ]]; then
-            echo "ERROR: APT_GPG_PRIVATE_KEY and Cloudflare R2 secrets are required to publish release APT packages" >&2
-            exit 1
-          fi
-
-          LIVE_URL="${APT_REPO_URL_VAR:-${APT_REPO_URL_DEFAULT}}"
-          LIVE_URL="${LIVE_URL%/}"
-          BUCKET="${R2_BUCKET_VAR:-${R2_BUCKET_DEFAULT}}"
-          PUB_KEY="${PWD}/rootfs/overlay/etc/headless-phone/apt/headless-phone.asc"
-
-          DEB_STAGE="$(mktemp -d /tmp/release-debs-XXXXXX)"
-          LIVE_SNAP="$(mktemp -d /tmp/release-apt-snap-XXXXXX)"
-          GPG_WORK_DIR="$(mktemp -d /tmp/release-apt-gpg-XXXXXX)"
-          trap 'rm -rf "${DEB_STAGE}" "${LIVE_SNAP}" "${GPG_WORK_DIR}"' EXIT
-          chmod 0700 "${GPG_WORK_DIR}"
-
-          # Collect unique .deb packages across per-device Debian rootfs artifacts (verifying SHA-256
-          # identity whenever the same package like headless-phone-system or btop appears twice).
-          DISTRO_LIST="$(python3 tools/distros.py list)"
-          non_default_rootfs_subdirs=()
-          while IFS= read -r d; do
-            [[ -n "${d}" && "${d}" != "debian" ]] || continue
-            non_default_rootfs_subdirs+=("$(python3 tools/distros.py field "${d}" rootfs_subdir)")
-          done <<< "${DISTRO_LIST}"
-          for dir in release-artifacts/rootfs-*; do
-            [[ -d "${dir}/debs" ]] || continue
-            base_dir="$(basename "${dir}")"
-            is_non_default=0
-            for nd_subdir in "${non_default_rootfs_subdirs[@]}"; do
-              if [[ "${base_dir}" == "${nd_subdir}-"* ]]; then
-                is_non_default=1
-                break
-              fi
-            done
-            (( is_non_default )) && continue
-            (cd "${dir}/debs" && sha256sum -c SHA256SUMS.txt)
-            for deb in "${dir}/debs/"*.deb; do
-              [[ -f "${deb}" ]] || continue
-              base="$(basename "${deb}")"
-              if [[ -f "${DEB_STAGE}/${base}" ]]; then
-                sha_a="$(sha256sum "${DEB_STAGE}/${base}" | awk '{print $1}')"
-                sha_b="$(sha256sum "${deb}" | awk '{print $1}')"
-                if [[ "${sha_a}" != "${sha_b}" ]]; then
-                  echo "ERROR: non-reproducible duplicate .deb ${base} across rootfs builds (${sha_a} != ${sha_b})" >&2
-                  exit 1
-                fi
-              else
-                cp -a "${deb}" "${DEB_STAGE}/${base}"
-              fi
-            done
-          done
-
-          export GNUPGHOME="${GPG_WORK_DIR}"
-          gpg --batch --no-tty --import <<<"${APT_GPG_PRIVATE_KEY}" >/dev/null 2>&1
-          unset APT_GPG_PRIVATE_KEY
-          FPR="$(gpg --list-secret-keys --with-colons | awk -F: '$1 == "fpr" {print $10; exit}')"
-          test -n "${FPR}"
-
-          python3 apt/build_repo.py \
-            --fetch-live-url "${LIVE_URL}" \
-            --public-key "${PUB_KEY}" \
-            --output-dir "${LIVE_SNAP}" \
-            --suite trixie \
-            --component main \
-            --arch arm64 \
-            --retain-by-hash-generations 2 \
-            --recover-from-by-hash
-
-          rm -rf "${PWD}/site-release-apt"
-          python3 apt/build_repo.py \
-            --deb-dir "${DEB_STAGE}" \
-            --output-dir "${PWD}/site-release-apt" \
-            --suite trixie \
-            --component main \
-            --origin headless-phone \
-            --label headless-phone \
-            --repo-url "${LIVE_URL}" \
-            --public-key "${PUB_KEY}" \
-            --gpg-key-id "${FPR}" \
-            --gpg-homedir "${GPG_WORK_DIR}" \
-            --carry-forward-dir "${LIVE_SNAP}" \
-            --existing-packages "${LIVE_SNAP}/dists/trixie/main/binary-arm64/Packages" \
-            --retain-by-hash-generations 2 \
-            --max-kernel-versions "${APT_MAX_KERNEL_VERSIONS}" \
-            --valid-days 180
-
-          rm -rf "${GPG_WORK_DIR}"
-          unset GNUPGHOME
-
-          INRELEASE_SHA256="$(sha256sum "${PWD}/site-release-apt/dists/trixie/InRelease" | awk '{print $1}')"
-          python3 apt/publish_r2.py \
-            --source-dir "${PWD}/site-release-apt" \
-            --bucket "${BUCKET}" \
-            --prefix apt \
-            --prune \
-            --verify-live-url "${LIVE_URL}/dists/trixie/InRelease" \
-            --verify-sha256 "${INRELEASE_SHA256}"
+        with:
+          mode: apt
+          deb_stage_dir: ${{ runner.temp }}/release-debs
+          apt_repo_url: ${{ vars.APT_REPO_URL }}
+          r2_bucket: ${{ vars.R2_BUCKET }}
 
   publish-release-pacman-r2:
     name: Publish Release Arch Packages to Cloudflare R2
@@ -2096,114 +1874,32 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Download Arch rootfs artifacts (containing built .pkg.tar.zst packages)
+      - name: Download Arch release package artifacts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          path: release-arch-artifacts
-          pattern: rootfs-arch-*
+          path: release-arch-pkgs
+          pattern: arch-pkgs-*
 
-      - name: Install GPG and zstd verification tools
+      - name: Deduplicate release Arch packages across devices
         run: |
           set -euo pipefail
-          sudo apt-get -o Acquire::Retries=3 update -qq
-          sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
-            ca-certificates curl gnupg python3 zstd
+          shopt -s nullglob
+          pkg_dirs=(release-arch-pkgs/arch-pkgs-*)
+          bash .github/actions/scripts/stage-dedup.sh \
+            --dest-dir "${RUNNER_TEMP}/release-arch-pkgs" \
+            --pkg-glob '*.pkg.tar.*' \
+            --skip-prefix 'headless-btop-' \
+            -- "${pkg_dirs[@]}"
 
-      - name: Deduplicate, sign, and publish release Arch .pkg.tar.zst packages to R2
+      - name: Sign, verify, and publish release Arch .pkg.tar.zst packages to R2
+        uses: ./.github/actions/publish-r2-repo
         env:
           APT_GPG_PRIVATE_KEY: ${{ secrets.APT_GPG_PRIVATE_KEY }}
           R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
           R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
-          R2_BUCKET_VAR: ${{ vars.R2_BUCKET }}
-          PACMAN_REPO_URL_VAR: ${{ vars.PACMAN_REPO_URL }}
-        run: |
-          set -euo pipefail
-          # shellcheck source=/dev/null
-          source packages/VERSIONS.env
-
-          if [[ -z "${APT_GPG_PRIVATE_KEY}" || -z "${R2_ACCOUNT_ID}" || -z "${R2_ACCESS_KEY_ID}" || -z "${R2_SECRET_ACCESS_KEY}" ]]; then
-            echo "ERROR: APT_GPG_PRIVATE_KEY and Cloudflare R2 secrets are required to publish release Pacman packages" >&2
-            exit 1
-          fi
-
-          LIVE_URL="${PACMAN_REPO_URL_VAR:-${PACMAN_REPO_URL_DEFAULT}}"
-          LIVE_URL="${LIVE_URL%/}"
-          BUCKET="${R2_BUCKET_VAR:-${R2_BUCKET_DEFAULT}}"
-          PUB_KEY="${PWD}/rootfs/arch/overlay/etc/headless-phone/pacman/headless-phone.asc"
-
-          PKG_STAGE="$(mktemp -d /tmp/release-arch-pkgs-XXXXXX)"
-          LIVE_SNAP="$(mktemp -d /tmp/release-pacman-snap-XXXXXX)"
-          GPG_WORK_DIR="$(mktemp -d /tmp/release-pacman-gpg-XXXXXX)"
-          trap 'rm -rf "${PKG_STAGE}" "${LIVE_SNAP}" "${GPG_WORK_DIR}"' EXIT
-          chmod 0700 "${GPG_WORK_DIR}"
-
-          # Collect unique .pkg.tar.zst packages across per-device Arch rootfs artifacts
-          # (skipping headless-btop here because the rolling-toolchain build is published
-          # and recipe-pinned by apt-repo.yml; system/device/kernel packages are reproducible).
-          for dir in release-arch-artifacts/rootfs-arch-*; do
-            [[ -d "${dir}/pkgs" ]] || continue
-            (cd "${dir}/pkgs" && sha256sum -c SHA256SUMS.txt)
-            for pkg in "${dir}/pkgs/"*.pkg.tar.*; do
-              [[ -f "${pkg}" ]] || continue
-              base="$(basename "${pkg}")"
-              [[ "${base}" == headless-btop-* ]] && continue
-              if [[ -f "${PKG_STAGE}/${base}" ]]; then
-                sha_a="$(sha256sum "${PKG_STAGE}/${base}" | awk '{print $1}')"
-                sha_b="$(sha256sum "${pkg}" | awk '{print $1}')"
-                if [[ "${sha_a}" != "${sha_b}" ]]; then
-                  echo "ERROR: non-reproducible duplicate Arch package ${base} across rootfs-arch builds (${sha_a} != ${sha_b})" >&2
-                  exit 1
-                fi
-              else
-                cp -a "${pkg}" "${PKG_STAGE}/${base}"
-              fi
-            done
-          done
-
-          export GNUPGHOME="${GPG_WORK_DIR}"
-          gpg --batch --no-tty --import <<<"${APT_GPG_PRIVATE_KEY}" >/dev/null 2>&1
-          unset APT_GPG_PRIVATE_KEY
-          FPR="$(gpg --list-secret-keys --with-colons | awk -F: '$1 == "fpr" {print $10; exit}')"
-          test -n "${FPR}"
-
-          python3 pacman/build_repo.py \
-            --fetch-live-url "${LIVE_URL}" \
-            --public-key "${PUB_KEY}" \
-            --output-dir "${LIVE_SNAP}" \
-            --repo-name headless-phone \
-            --arch aarch64 \
-            --retain-prior-versions 4 \
-            --recover-from-inrelease
-
-          rm -rf "${PWD}/site-release-pacman"
-          python3 pacman/build_repo.py \
-            --pkg-dir "${PKG_STAGE}" \
-            --output-dir "${PWD}/site-release-pacman" \
-            --repo-name headless-phone \
-            --arch aarch64 \
-            --repo-url "${LIVE_URL}" \
-            --public-key "${PUB_KEY}" \
-            --gpg-key-id "${FPR}" \
-            --gpg-homedir "${GPG_WORK_DIR}" \
-            --carry-forward-dir "${LIVE_SNAP}" \
-            --retain-prior-versions 4 \
-            --max-kernel-versions "${PACMAN_MAX_KERNEL_VERSIONS}"
-
-          rm -rf "${GPG_WORK_DIR}"
-          unset GNUPGHOME
-
-          python3 pacman/build_repo.py \
-            --verify-local-dir "${PWD}/site-release-pacman" \
-            --repo-name headless-phone \
-            --arch aarch64 \
-            --public-key "${PUB_KEY}"
-
-          PACMAN_DB_SHA256="$(sha256sum "${PWD}/site-release-pacman/aarch64/headless-phone.db" | awk '{print $1}')"
-          python3 apt/publish_r2.py \
-            --source-dir "${PWD}/site-release-pacman" \
-            --bucket "${BUCKET}" \
-            --prefix pacman \
-            --prune \
-            --verify-live-url "${LIVE_URL}/aarch64/headless-phone.db" \
-            --verify-sha256 "${PACMAN_DB_SHA256}"
+        with:
+          mode: pacman
+          pkg_stage_dir: ${{ runner.temp }}/release-arch-pkgs
+          pacman_repo_url: ${{ vars.PACMAN_REPO_URL }}
+          r2_bucket: ${{ vars.R2_BUCKET }}

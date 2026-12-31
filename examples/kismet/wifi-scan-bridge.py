@@ -18,25 +18,29 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import http.client
 import json
 import math
 import os
 import pathlib
 import re
 import select
-import shutil
 import signal
 import socket
-import stat
 import subprocess
 import sys
 import threading
 import time
 import urllib.error
-import urllib.parse
 import urllib.request
 import uuid
 from typing import Any, Callable, Sequence
+
+_THIS_DIR = str(pathlib.Path(__file__).resolve().parent)
+if _THIS_DIR not in sys.path:
+    sys.path.insert(0, _THIS_DIR)
+
+import kismet_config as _kismet_config
 
 DEFAULT_IFACE = "wlan0"
 DEFAULT_KISMET_URL = "http://127.0.0.1:2501"
@@ -46,7 +50,6 @@ DEFAULT_SCAN_TIMEOUT_S = 20.0
 DEFAULT_GPS_MAX_AGE_S = 15.0
 MAX_HTTP_BYTES = 1024 * 1024
 
-VALID_IFACE_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,15}$")
 BSS_LINE_RE = re.compile(r"^BSS\s+([0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5})\b")
 FREQ_RE = re.compile(r"^\s*freq:\s*([0-9]+(?:\.[0-9]+)?)\b")
 SIGNAL_RE = re.compile(r"^\s*signal:\s*(-?[0-9]+(?:\.[0-9]+)?)\s*dBm\b")
@@ -55,25 +58,55 @@ SSID_RE = re.compile(r"^\s*SSID:\s*(.*)$")
 CAP_RE = re.compile(r"^\s*capability:\s*(.*)$")
 MAC_RE = re.compile(r"^[0-9a-f]{2}(?::[0-9a-f]{2}){5}$")
 
+_AKM_TOKEN_MAP: dict[str, str] = {
+    tok: canon
+    for canon, toks in (
+        ("FT/SAE", ("FT/SAE", "FT/SAE-EXT-KEY", "00-0F-AC:9", "00-0F-AC:25")),
+        ("SAE", ("SAE", "SAE-EXT-KEY", "00-0F-AC:8", "00-0F-AC:24")),
+        ("OWE", ("OWE", "00-0F-AC:18")),
+        ("FT/PSK", ("FT/PSK", "FT/PSK/SHA-384", "00-0F-AC:4", "00-0F-AC:19")),
+        ("PSK-SHA256", ("PSK/SHA-256", "PSK-SHA256", "PSK/SHA-384", "00-0F-AC:6", "00-0F-AC:20")),
+        ("PSK", ("PSK", "00-0F-AC:2")),
+        ("EAP_SUITE_B_192", ("802.1X/SUITE-B-192", "EAP_SUITE_B_192", "00-0F-AC:12")),
+        ("FT/EAP", ("FT/802.1X", "FT/802.1X/SHA-384", "FT/EAP", "00-0F-AC:3", "00-0F-AC:13")),
+        ("EAP-SHA256", ("802.1X/SHA-256", "802.1X/SUITE-B", "EAP-SHA256", "802.1X-SHA256", "00-0F-AC:5", "00-0F-AC:11")),
+        ("EAP", ("802.1X", "EAP", "00-0F-AC:1")),
+        ("FILS-SHA256", ("FILS/SHA-256", "FILS-SHA256", "FT/FILS/SHA-256", "00-0F-AC:14", "00-0F-AC:16")),
+        ("FILS-SHA384", ("FILS/SHA-384", "FILS-SHA384", "FT/FILS/SHA-384", "00-0F-AC:15", "00-0F-AC:17")),
+    )
+    for tok in toks
+}
 
-def _find_tool(name: str, override: str | None = None) -> str | None:
-    if override is not None:
-        return override if override else None
-    found = shutil.which(name)
-    if found:
-        return found
-    for prefix in ("/usr/sbin", "/sbin", "/usr/bin", "/usr/local/bin"):
-        cand = pathlib.Path(prefix) / name
-        if cand.is_file() and os.access(cand, os.X_OK):
-            return str(cand)
-    return None
+_CIPHER_TOKEN_MAP: dict[str, str] = {
+    tok: canon
+    for canon, toks in (
+        ("CCMP-256", ("CCMP-256", "00-0F-AC:10")),
+        ("CCMP", ("CCMP", "CCMP-128", "00-0F-AC:4", "00-50-F2:4")),
+        ("GCMP-256", ("GCMP-256", "00-0F-AC:9")),
+        ("GCMP-128", ("GCMP-128", "GCMP", "00-0F-AC:8")),
+        ("TKIP", ("TKIP", "00-0F-AC:2", "00-50-F2:2")),
+    )
+    for tok in toks
+}
+
+_WEP_TOKEN_MAP: dict[str, str] = {
+    tok: canon
+    for canon, toks in (
+        ("WEP104", ("WEP-104", "WEP104", "00-0F-AC:5", "00-50-F2:5")),
+        ("WEP40", ("WEP-40", "WEP40", "00-0F-AC:1", "00-50-F2:1")),
+    )
+    for tok in toks
+}
+
+_find_tool = _kismet_config._which_tool
+load_trusted_token = _kismet_config.read_trusted_token
+_NO_REDIRECT_OPENER = _kismet_config.NO_REDIRECT_OPENER
+_verify_nmea_checksum = _kismet_config.verify_nmea_checksum
+_wait_interruptible = _kismet_config.wait_interruptible
 
 
 def validate_iface(name: str) -> str:
-    cleaned = name.strip()
-    if not VALID_IFACE_RE.match(cleaned) or "/" in cleaned or "," in cleaned:
-        raise ValueError(f"invalid wireless interface name: {name!r}")
-    return cleaned
+    return _kismet_config.validate_iface_name(name, kind="wireless interface", max_len=15)
 
 
 def freq_mhz_to_channel(freq_mhz: float) -> str:
@@ -301,47 +334,19 @@ def parse_iw_scan_output(
                 # "FT/IEEE 802.1X", "IEEE 802.1X/SUITE-B-192", "PSK/SHA-256", "FILS/SHA-256".
                 rhs = rhs.replace("IEEE 802.1X", "802.1X")
                 for tok in rhs.replace(",", " ").split():
-                    if tok in ("FT/SAE", "FT/SAE-EXT-KEY", "00-0F-AC:9", "00-0F-AC:25"):
-                        _append_unique(akm_list, "FT/SAE")
-                    elif tok in ("SAE", "SAE-EXT-KEY", "00-0F-AC:8", "00-0F-AC:24"):
-                        _append_unique(akm_list, "SAE")
-                    elif tok in ("OWE", "00-0F-AC:18"):
-                        _append_unique(akm_list, "OWE")
-                    elif tok in ("FT/PSK", "FT/PSK/SHA-384", "00-0F-AC:4", "00-0F-AC:19"):
-                        _append_unique(akm_list, "FT/PSK")
-                    elif tok in ("PSK/SHA-256", "PSK-SHA256", "PSK/SHA-384", "00-0F-AC:6", "00-0F-AC:20"):
-                        _append_unique(akm_list, "PSK-SHA256")
-                    elif tok in ("PSK", "00-0F-AC:2"):
-                        _append_unique(akm_list, "PSK")
-                    elif tok in ("802.1X/SUITE-B-192", "EAP_SUITE_B_192", "00-0F-AC:12"):
-                        _append_unique(akm_list, "EAP_SUITE_B_192")
-                    elif tok in ("FT/802.1X", "FT/802.1X/SHA-384", "FT/EAP", "00-0F-AC:3", "00-0F-AC:13"):
-                        _append_unique(akm_list, "FT/EAP")
-                    elif tok in ("802.1X/SHA-256", "802.1X/SUITE-B", "EAP-SHA256", "802.1X-SHA256", "00-0F-AC:5", "00-0F-AC:11"):
-                        _append_unique(akm_list, "EAP-SHA256")
-                    elif tok in ("802.1X", "EAP", "00-0F-AC:1"):
-                        _append_unique(akm_list, "EAP")
-                    elif tok in ("FILS/SHA-256", "FILS-SHA256", "FT/FILS/SHA-256", "00-0F-AC:14", "00-0F-AC:16"):
-                        _append_unique(akm_list, "FILS-SHA256")
-                    elif tok in ("FILS/SHA-384", "FILS-SHA384", "FT/FILS/SHA-384", "00-0F-AC:15", "00-0F-AC:17"):
-                        _append_unique(akm_list, "FILS-SHA384")
+                    mapped = _AKM_TOKEN_MAP.get(tok)
+                    if mapped is not None:
+                        _append_unique(akm_list, mapped)
             elif "CIPHER:" in upper or "CIPHERS:" in upper:
                 rhs = upper.split(":", 1)[1]
                 for tok in rhs.replace(",", " ").split():
-                    if tok in ("CCMP-256", "00-0F-AC:10"):
-                        _append_unique(cipher_list, "CCMP-256")
-                    elif tok in ("CCMP", "CCMP-128", "00-0F-AC:4", "00-50-F2:4"):
-                        _append_unique(cipher_list, "CCMP")
-                    elif tok in ("GCMP-256", "00-0F-AC:9"):
-                        _append_unique(cipher_list, "GCMP-256")
-                    elif tok in ("GCMP-128", "GCMP", "00-0F-AC:8"):
-                        _append_unique(cipher_list, "GCMP-128")
-                    elif tok in ("TKIP", "00-0F-AC:2", "00-50-F2:2"):
-                        _append_unique(cipher_list, "TKIP")
-                    elif tok in ("WEP-104", "WEP104", "00-0F-AC:5", "00-50-F2:5"):
-                        _append_unique(cur["wep_widths"], "WEP104")
-                    elif tok in ("WEP-40", "WEP40", "00-0F-AC:1", "00-50-F2:1"):
-                        _append_unique(cur["wep_widths"], "WEP40")
+                    cipher = _CIPHER_TOKEN_MAP.get(tok)
+                    if cipher is not None:
+                        _append_unique(cipher_list, cipher)
+                    else:
+                        wep = _WEP_TOKEN_MAP.get(tok)
+                        if wep is not None:
+                            _append_unique(cur["wep_widths"], wep)
 
     flush()
     return reports
@@ -366,60 +371,6 @@ def read_iface_mac(iface: str, net_sysfs: pathlib.Path = pathlib.Path("/sys/clas
     except OSError:
         return None
     return addr if MAC_RE.match(addr) else None
-
-
-def load_trusted_token(token_file: pathlib.Path) -> str | None:
-    """Read Kismet scanreport API token without following symlinks (and requiring root owner if root)."""
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-    try:
-        fd = os.open(str(token_file), flags)
-    except OSError:
-        return None
-    try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode) or st.st_size > 4096:
-            return None
-        if hasattr(os, "geteuid") and os.geteuid() == 0 and st.st_uid != 0:
-            return None
-        with os.fdopen(fd, "r", encoding="utf-8", errors="replace") as fh:
-            fd = -1
-            tok = fh.read(4096).strip()
-            return tok if tok else None
-    except OSError:
-        return None
-    finally:
-        if fd >= 0:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
-
-
-class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
-    """Refuse HTTP redirects so API credentials are never forwarded cross-origin."""
-
-    def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> Any:
-        raise urllib.error.HTTPError(req.full_url, code, f"redirect refused ({msg})", headers, fp)
-
-
-_NO_REDIRECT_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirectHandler())
-
-
-def _verify_nmea_checksum(line: str) -> str | None:
-    s = line.strip()
-    if not s.startswith("$") or "*" not in s:
-        return None
-    body, csum = s[1:].rsplit("*", 1)
-    if len(csum) != 2 or not body:
-        return None
-    try:
-        expected = int(csum, 16)
-    except ValueError:
-        return None
-    calc = 0
-    for b in body.encode("ascii", errors="ignore"):
-        calc ^= b
-    return body if calc == expected else None
 
 
 def _parse_nmea_coord(raw: str, hemi: str, *, is_lat: bool) -> float | None:
@@ -683,8 +634,6 @@ def submit_scan_reports(
     try:
         with _NO_REDIRECT_OPENER.open(req, timeout=timeout) as resp:
             raw_body = resp.read(MAX_HTTP_BYTES)
-            if not (200 <= resp.status < 300):
-                return False, f"HTTP {resp.status}"
             try:
                 parsed = json.loads(raw_body.decode("utf-8", errors="replace"))
                 if isinstance(parsed, dict) and parsed.get("success") is False:
@@ -692,7 +641,7 @@ def submit_scan_reports(
             except ValueError:
                 pass
             return True, f"HTTP {resp.status}"
-    except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, OSError) as exc:
+    except (urllib.error.HTTPError, urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError) as exc:
         return False, str(exc)
 
 
@@ -740,7 +689,8 @@ def _run_cmd_interruptible(
                 try:
                     rlist, _, _ = select.select(list(open_fds), [], [], min(0.2, rem))
                 except (OSError, ValueError):
-                    rlist = []
+                    open_fds.clear()
+                    continue
                 for fd in rlist:
                     try:
                         chunk = os.read(fd, 65536)
@@ -802,7 +752,10 @@ def run_iw_scan(
         raise FileNotFoundError("iw binary not found")
     ip = _find_tool("ip", ip_bin)
     if ip:
-        _run_cmd_interruptible([ip, "link", "set", iface, "up"], timeout=5.0, is_stopped=is_stopped)
+        try:
+            _run_cmd_interruptible([ip, "link", "set", iface, "up"], timeout=5.0, is_stopped=is_stopped)
+        except (OSError, subprocess.SubprocessError):
+            pass
 
     last_err = ""
     for args, is_dump in (
@@ -826,20 +779,6 @@ def run_iw_scan(
         else:
             last_err = stderr.strip() or f"rc={rc}"
     raise RuntimeError(f"iw scan failed on {iface}: {last_err}")
-
-
-def _wait_interruptible(seconds: float, wake_fd: int, is_stopped: Callable[[], bool]) -> None:
-    deadline = time.monotonic() + max(0.0, seconds)
-    while not is_stopped():
-        rem = deadline - time.monotonic()
-        if rem <= 0:
-            break
-        try:
-            rlist, _, _ = select.select([wake_fd], [], [], min(0.25, rem))
-        except (OSError, ValueError):
-            break
-        if rlist:
-            break
 
 
 def run_daemon(
@@ -866,40 +805,33 @@ def run_daemon(
         nmea_reader = NmeaTcpFixReader(nmea_host, nmea_port, max_age_s=gps_max_age_s)
 
     sig_stop = [False]
-    wake_r, wake_w = os.pipe()
-    os.set_blocking(wake_r, False)
-    os.set_blocking(wake_w, False)
+    wake = _kismet_config.SignalSafeWake()
 
     def is_stopped() -> bool:
         return sig_stop[0] or (stop_event is not None and stop_event.is_set())
 
     def _on_signal(_signum: int, _frame: object) -> None:
         sig_stop[0] = True
-        try:
-            os.write(wake_w, b"\x01")
-        except OSError:
-            pass
+        wake.set()
 
-    prev_int = None
-    prev_term = None
-    if install_signals:
-        prev_int = signal.signal(signal.SIGINT, _on_signal)
-        prev_term = signal.signal(signal.SIGTERM, _on_signal)
-
-    print(
-        f"[kismet-wifi-scan] started (iface={iface}, ap_ignore={ap_clean or 'none'}, "
-        f"url={kismet_url}, uuid={src_uuid}, interval={interval_s:.1f}s"
-        + (f", nmea_tcp={nmea_tcp}" if nmea_tcp else "")
-        + ")",
-        flush=True,
-    )
-
-    if nmea_reader is not None:
-        nmea_reader.start()
-
-    submitted = False
-    completed_once = False
+    prev_int: Any = None
+    prev_term: Any = None
     try:
+        if install_signals:
+            prev_int = signal.signal(signal.SIGINT, _on_signal)
+            prev_term = signal.signal(signal.SIGTERM, _on_signal)
+
+        print(
+            f"[kismet-wifi-scan] started (iface={iface}, ap_ignore={ap_clean or 'none'}, "
+            f"url={kismet_url}, uuid={src_uuid}, interval={interval_s:.1f}s"
+            + (f", nmea_tcp={nmea_tcp}" if nmea_tcp else "")
+            + ")",
+            flush=True,
+        )
+
+        if nmea_reader is not None:
+            nmea_reader.start()
+
         while not is_stopped():
             token = load_trusted_token(token_file)
             if not token:
@@ -910,7 +842,7 @@ def run_daemon(
                 )
                 if once:
                     return 1
-                _wait_interruptible(min(5.0, max(1.0, interval_s)), wake_r, is_stopped)
+                _wait_interruptible(min(5.0, max(1.0, interval_s)), wake.read_fd, is_stopped)
                 continue
 
             ignore: list[str] = []
@@ -937,7 +869,7 @@ def run_daemon(
                     )
                     if once:
                         return 1
-                    _wait_interruptible(max(2.0, interval_s), wake_r, is_stopped)
+                    _wait_interruptible(max(2.0, interval_s), wake.read_fd, is_stopped)
                     continue
                 ok, detail = submit_scan_reports(
                     reports,
@@ -947,8 +879,6 @@ def run_daemon(
                     api_token=token,
                 )
                 if ok:
-                    if reports:
-                        submitted = True
                     print(
                         f"[kismet-wifi-scan] reported {len(reports)} AP(s) from {iface} ({detail})",
                         flush=True,
@@ -960,28 +890,22 @@ def run_daemon(
                         flush=True,
                     )
                 if once:
-                    completed_once = bool(ok and (not require_submit or submitted))
-                    return 0 if completed_once else 1
+                    return 0 if ok else 1
             except Exception as exc:
                 print(f"[kismet-wifi-scan] WARN: {exc}", file=sys.stderr, flush=True)
                 if once:
                     return 1
 
-            _wait_interruptible(max(2.0, interval_s), wake_r, is_stopped)
+            _wait_interruptible(max(2.0, interval_s), wake.read_fd, is_stopped)
     finally:
         if nmea_reader is not None:
             nmea_reader.stop()
-        if install_signals and prev_int is not None and prev_term is not None:
+        if prev_int is not None:
             signal.signal(signal.SIGINT, prev_int)
+        if prev_term is not None:
             signal.signal(signal.SIGTERM, prev_term)
-        for fd in (wake_r, wake_w):
-            try:
-                os.close(fd)
-            except OSError:
-                pass
-    if once and not completed_once:
-        return 1
-    return 0
+        wake.close()
+    return 1 if once else 0
 
 
 def build_parser() -> argparse.ArgumentParser:

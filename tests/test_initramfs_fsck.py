@@ -23,7 +23,6 @@ from __future__ import annotations
 
 import gzip
 import hashlib
-import importlib.util
 import os
 import pathlib
 import shutil
@@ -34,29 +33,23 @@ import tempfile
 import unittest
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
+for _p in (str(REPO_ROOT), str(REPO_ROOT / "tools")):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+from tests._helpers import load_script_module
+
 INIT_SCRIPT = REPO_ROOT / "initramfs" / "init"
 BUILD_SCRIPT = REPO_ROOT / "initramfs" / "build.sh"
 
-
-def _load_module(name: str, path: pathlib.Path):
-    if name in sys.modules:
-        return sys.modules[name]
-    spec = importlib.util.spec_from_file_location(name, path)
-    assert spec and spec.loader
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules[name] = mod
-    spec.loader.exec_module(mod)
-    return mod
-
-
-if str(REPO_ROOT / "tools") not in sys.path:
-    sys.path.insert(0, str(REPO_ROOT / "tools"))
-
-bootimg_mod = _load_module(
-    "headless_bootimg",
+bootimg_mod = sys.modules.get("headless_bootimg") or load_script_module(
     REPO_ROOT / "rootfs" / "overlay" / "usr" / "local" / "lib" / "headless_bootimg.py",
+    "headless_bootimg",
 )
-flash_mod = _load_module("headless_flash_fsck_test", REPO_ROOT / "tools" / "flash.py")
+flash_mod = sys.modules.get("headless_flash_fsck_test") or load_script_module(
+    REPO_ROOT / "tools" / "flash.py",
+    "headless_flash_fsck_test",
+)
 
 
 def _find_e2fs_tool(name: str) -> str:
@@ -1161,6 +1154,173 @@ class TestInitramfsFsckRecovery(unittest.TestCase):
             self.assertEqual(v4_cls["classification"], "headless-phone")
             vb_info = bootimg_mod.parse_boot_image_file(out_v4 / "boot" / "vendor_boot.img")
             self.assertNotIn("headless.root_label=", vb_info["cmdline"])
+
+    def test_initramfs_build_kver_compressed_ko_sbin_fallback_and_insmod_glob(self) -> None:
+        """BUG018 & BUG025: KVER works with compressed .ko.zst + /usr/sbin lookup, and init.insmod.*.cfg ignores $PWD."""
+        with tempfile.TemporaryDirectory() as td:
+            td_p = pathlib.Path(td)
+            fake_mk = td_p / "mkbootimg.py"
+            _write_mkbootimg_stub(fake_mk)
+            fake_bb = td_p / "busybox"
+            fake_bb.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            os.chmod(fake_bb, 0o755)
+
+            shadow = td_p / "repo"
+            shadow.mkdir()
+            (shadow / "kernel").symlink_to(REPO_ROOT / "kernel")
+            (shadow / "devices" / "testkver").mkdir(parents=True)
+            (shadow / "initramfs").mkdir()
+            (shadow / "initramfs" / "build.sh").write_text(BUILD_SCRIPT.read_text(encoding="utf-8"), encoding="utf-8")
+            (shadow / "initramfs" / "init").symlink_to(INIT_SCRIPT)
+            (shadow / "devices" / "testkver" / "device.env").write_text(
+                'DEVICE_CODENAME="testkver"\nDEVICE_NAME="Test KVER"\nDEVICE_SOC="sm8150"\n'
+                'KERNEL_BACKEND="mainline"\nBOOT_HEADER_VERSION="2"\nHAS_INIT_BOOT="0"\n'
+                'HAS_VENDOR_BOOT="0"\nHAS_VENDOR_KERNEL_BOOT="0"\nHAS_DTBO="0"\n'
+                'RAMDISK_COMPRESSION="gzip"\nBOOT_PARTITION_SIZE="67108864"\nBOOT_PAGESIZE="4096"\n'
+                'KERNEL_BASE="0x00000000"\nKERNEL_OFFSET="0x00008000"\nRAMDISK_OFFSET="0x01000000"\n'
+                'TAGS_OFFSET="0x00000100"\nDTB_OFFSET="0x01f00000"\nDTB_FILES="test.dtb"\n'
+                'DTBO_FILE=""\nKERNEL_IMAGE="Image"\nROOTFS_PARTITION="userdata"\nKERNEL_CMDLINE=""\n',
+                encoding="utf-8",
+            )
+            kver = "6.18.99-compressed-test"
+            vm = f"{kver} SMP preempt mod_unload aarch64"
+            out_dir = td_p / "out"
+            kdir = out_dir / "kernel"
+            kdir.mkdir(parents=True)
+            # Intentionally NO kernel.release and NO lib/modules/: only a compressed .ko.zst!
+            (kdir / "Image").write_bytes(vm.encode("ascii") + b"\x00" * 64)
+            (kdir / "test.dtb").write_bytes(_minimal_fdt())
+            (kdir / "mod.ko.zst").write_bytes(b"\x28\xb5\x2f\xfdFAKEZSTMOD")
+            (kdir / "init.insmod.real.cfg").write_text("modprobe|mod.ko\n", encoding="utf-8")
+
+            # Put a decoy init.insmod.decoy.cfg in $PWD to prove BUG025 is fixed.
+            caller_cwd = td_p / "caller_cwd"
+            caller_cwd.mkdir()
+            (caller_cwd / "init.insmod.decoy.cfg").write_text("decoy\n", encoding="utf-8")
+
+            stub_bin = td_p / "stub_bin"
+            stub_bin.mkdir()
+            (stub_bin / "modinfo").write_text(f"#!/bin/sh\necho '{vm}'\n", encoding="utf-8")
+            os.chmod(stub_bin / "modinfo", 0o755)
+            (stub_bin / "depmod").write_text(
+                "#!/usr/bin/env python3\n"
+                "import pathlib, sys\n"
+                "b = pathlib.Path(sys.argv[sys.argv.index('-b') + 1])\n"
+                "k = sys.argv[-1]\n"
+                "(b / 'lib/modules' / k / 'modules.dep').write_text('mod.ko.zst:\\n', encoding='utf-8')\n",
+                encoding="utf-8",
+            )
+            os.chmod(stub_bin / "depmod", 0o755)
+
+            env = {
+                **os.environ,
+                "PATH": f"{stub_bin}:/usr/bin:/bin",
+                "MKBOOTIMG": str(fake_mk),
+                "UNPACK_BOOTIMG": "/nonexistent",
+                "BUSYBOX_ARM64": str(fake_bb),
+                "E2FSCK_ARM64": "",
+                "OUT_DIR": str(out_dir),
+            }
+            res = subprocess.run(
+                ["bash", str(shadow / "initramfs" / "build.sh"), "testkver"],
+                cwd=caller_cwd,
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertIn(f"kver={kver}", res.stdout)
+            mod_tar = out_dir / "boot" / f"modules-{kver}.tar.zst"
+            self.assertTrue(mod_tar.is_file())
+            tar_list = subprocess.check_output(["tar", "--zstd", "-tf", str(mod_tar)], text=True)
+            self.assertIn(f"lib/modules/{kver}/mod.ko.zst", tar_list)
+            self.assertIn(f"lib/modules/{kver}/init.insmod.real.cfg", tar_list)
+            self.assertNotIn("init.insmod.decoy.cfg", tar_list)
+
+            # Also verify resolve_kmod_tool finds /usr/sbin/modinfo & /usr/sbin/depmod even when /usr/sbin is off PATH!
+            if os.access("/usr/sbin/modinfo", os.X_OK) and os.access("/usr/sbin/depmod", os.X_OK):
+                probe = subprocess.run(
+                    [
+                        "bash", "-euo", "pipefail", "-c",
+                        f"source '{REPO_ROOT / 'kernel/build.sh'}'; "
+                        "echo \"$(resolve_kmod_tool modinfo)|$(resolve_kmod_tool depmod)\"",
+                    ],
+                    env={"PATH": "/usr/bin:/bin"},
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(probe.returncode, 0, probe.stderr)
+                mi, dm = probe.stdout.strip().split("|", 1)
+                self.assertTrue(mi.endswith("/modinfo") and os.access(mi, os.X_OK), mi)
+                self.assertTrue(dm.endswith("/depmod") and os.access(dm, os.X_OK), dm)
+
+    def test_mount_move_failure_restores_mounts_before_logging_and_preserves_run_log(self) -> None:
+        """BUG023: when mount --move /sys fails, /dev and /proc are moved back before log() and /run log is kept."""
+        with tempfile.TemporaryDirectory() as td:
+            td_p = pathlib.Path(td)
+            img = td_p / "clean.ext4"
+            _create_ext4_image(img, label="headless-root")
+
+            run_dir = td_p / "run"
+            mnt_root = td_p / "mnt_root"
+            proc_dir = td_p / "proc"
+            etc_dir = td_p / "etc"
+            for d in (run_dir, mnt_root / "sbin", proc_dir, etc_dir):
+                d.mkdir(parents=True, exist_ok=True)
+            (proc_dir / "cmdline").write_text("headless.root_part=userdata headless.fsck=skip\n", encoding="utf-8")
+            events_log = td_p / "events.log"
+
+            raw_init = INIT_SCRIPT.read_text(encoding="utf-8")
+            lines = raw_init.splitlines()
+            main_idx = lines.index("mount_early_fs")
+            func_part = "\n".join(lines[1:main_idx])
+            main_part = "\n".join(lines[main_idx:])
+
+            def _rw(src: str) -> str:
+                return (
+                    src.replace("/run/headless-init.log", str(run_dir / "headless-init.log"))
+                    .replace("/run/initramfs", str(run_dir / "initramfs"))
+                    .replace("/run/.root-sb", str(run_dir / ".root-sb"))
+                    .replace("/etc/headless-root-label", str(etc_dir / "headless-root-label"))
+                    .replace("/proc/cmdline", str(proc_dir / "cmdline"))
+                    .replace("/mnt/root", str(mnt_root))
+                    .replace("/dev/kmsg", "/dev/null")
+                )
+
+            harness = td_p / "run_move_fail.sh"
+            harness.write_text(
+                "#!/bin/sh\nset -u\n"
+                + _rw(func_part)
+                + "\n"
+                + "mount_early_fs() { :; }\n"
+                + "ensure_dev_nodes() { echo 'ensure_dev_nodes' >> '" + str(events_log) + "'; }\n"
+                + "load_boot_modules() { :; }\n"
+                + f"wait_for_partition() {{ echo '{img}'; return 0; }}\n"
+                + f"start_usb_acm_shell() {{ echo 'RECOVERY_SHELL' >> '{events_log}'; exit 42; }}\n"
+                + "mount() {\n"
+                + f"    echo \"mount $*\" >> '{events_log}'\n"
+                + '    if [ "$1" = "--move" ] && [ "$2" = "/sys" ]; then return 1; fi\n'
+                + '    if [ "$1" = "-t" ] && [ "$2" = "ext4" ]; then\n'
+                + f"        touch '{mnt_root}/sbin/init' && chmod 0755 '{mnt_root}/sbin/init'\n"
+                + "    fi\n"
+                + "    return 0\n"
+                + "}\n"
+                + f"umount() {{ rm -f '{mnt_root}/sbin/init'; return 0; }}\n"
+                + _rw(main_part)
+                + "\n",
+                encoding="utf-8",
+            )
+            os.chmod(harness, 0o755)
+            proc = subprocess.run(["sh", str(harness)], capture_output=True, text=True)
+            self.assertEqual(proc.returncode, 42, proc.stdout + proc.stderr)
+            events = events_log.read_text(encoding="utf-8").splitlines()
+            # /proc and /dev must be moved back in reverse order, and tmpfs must NOT be mounted over /run!
+            self.assertIn(f"mount --move {mnt_root}/proc /proc", events)
+            self.assertIn(f"mount --move {mnt_root}/dev /dev", events)
+            self.assertIn("ensure_dev_nodes", events)
+            self.assertFalse(any("tmpfs /run" in e for e in events), f"must not wipe /run: {events}")
+            log_text = (run_dir / "headless-init.log").read_text(encoding="utf-8")
+            self.assertIn("failed to move virtual filesystems", log_text)
 
 
 if __name__ == "__main__":

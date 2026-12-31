@@ -5,7 +5,7 @@
  */
 
 import { assertSha256Match, parseSha256Sums, sha256Hex } from "../crypto/sha256";
-import { assertBootBundleDeviceMatch } from "../fastboot/guardrails";
+import { assertBootBundleDeviceMatch, BOOT_PARTITION_SPECS, type BootImageSetPayloads } from "../fastboot/guardrails";
 import type { DevicePartitionLimits } from "../types/devices";
 import type { BootBundleResult } from "../workers/protocol";
 import { StreamingTarExtractor } from "./tar";
@@ -26,11 +26,7 @@ const META_FILE_CAP = 256 * 1024;
 
 export function buildBootBundleWantedFiles(limits: DevicePartitionLimits): Map<string, number> {
   return new Map<string, number>([
-    ["boot.img", limits.boot],
-    ["init_boot.img", limits.init_boot],
-    ["vendor_boot.img", limits.vendor_boot],
-    ["vendor_kernel_boot.img", limits.vendor_kernel_boot],
-    ["dtbo.img", limits.dtbo],
+    ...BOOT_PARTITION_SPECS.map((spec): [string, number] => [spec.filename, limits[spec.kind]]),
     ["SHA256SUMS.txt", META_FILE_CAP],
     ["build-info.txt", META_FILE_CAP],
     ["boot-manifest.json", META_FILE_CAP],
@@ -56,27 +52,30 @@ export function finalizeBootBundle(
     );
   }
 
-  const bootImg = extracted.get("boot.img");
-  const initBootImg = extracted.get("init_boot.img");
-  const vendorBootImg = extracted.get("vendor_boot.img");
-  const vendorKernelBootImg = extracted.get("vendor_kernel_boot.img");
-  const dtboImg = extracted.get("dtbo.img");
-
+  const requiredFlags = {
+    hasInitBoot: options.requireInitBoot,
+    hasVendorBoot: options.requireVendorBoot,
+    hasVendorKernelBoot: options.requireVendorKernelBoot,
+    hasDtbo: options.requireDtbo,
+  };
   const missing: string[] = [];
-  if (!bootImg) missing.push("boot.img");
-  if (options.requireInitBoot && !initBootImg) missing.push("init_boot.img");
-  if (options.requireVendorBoot && !vendorBootImg) missing.push("vendor_boot.img");
-  if (options.requireVendorKernelBoot && !vendorKernelBootImg) missing.push("vendor_kernel_boot.img");
-  if (options.requireDtbo && !dtboImg) missing.push("dtbo.img");
+  const imagesToVerify: Array<[string, Uint8Array]> = [];
+  const payloads: Partial<BootImageSetPayloads> = {};
+
+  for (const spec of BOOT_PARTITION_SPECS) {
+    const data = extracted.get(spec.filename);
+    const required = spec.profileFlag === null || requiredFlags[spec.profileFlag];
+    if (required && !data) {
+      missing.push(spec.filename);
+    }
+    if (data) {
+      payloads[spec.payloadKey] = data;
+      imagesToVerify.push([spec.filename, data]);
+    }
+  }
   if (missing.length > 0) {
     throw new Error(`Boot bundle is missing required image(s): ${missing.join(", ")}.`);
   }
-
-  const imagesToVerify: Array<[string, Uint8Array]> = [["boot.img", bootImg!]];
-  if (initBootImg) imagesToVerify.push(["init_boot.img", initBootImg]);
-  if (vendorBootImg) imagesToVerify.push(["vendor_boot.img", vendorBootImg]);
-  if (vendorKernelBootImg) imagesToVerify.push(["vendor_kernel_boot.img", vendorKernelBootImg]);
-  if (dtboImg) imagesToVerify.push(["dtbo.img", dtboImg]);
 
   const innerSumsRaw = extracted.get("SHA256SUMS.txt");
   const innerSha256: Record<string, string> = {};
@@ -110,11 +109,11 @@ export function finalizeBootBundle(
 
   return {
     result: {
-      bootImg: bootImg!,
-      initBootImg,
-      vendorBootImg,
-      vendorKernelBootImg,
-      dtboImg,
+      bootImg: payloads.bootImg!,
+      initBootImg: payloads.initBootImg,
+      vendorBootImg: payloads.vendorBootImg,
+      vendorKernelBootImg: payloads.vendorKernelBootImg,
+      dtboImg: payloads.dtboImg,
       buildInfoText,
       outerSha256: options.outerSha256,
       outerVerified: Boolean(options.outerVerified),

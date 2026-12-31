@@ -8,17 +8,12 @@
 
 import { buildBootBundleWantedFiles, finalizeBootBundle } from "../archive/boot-bundle";
 import { StreamingTarExtractor } from "../archive/tar";
-import {
-  expectedFrigateCliLayoutForRef,
-  LEGACY_FACTORY_USER,
-  supportsFlameFrigateForRef,
-  supportsRangoFrigateForRef,
-} from "../config/schema";
+import { checkFrigatePinCompatibility, LEGACY_FACTORY_USER } from "../config/schema";
 import { isTensorFrigateSoc } from "../types/devices";
 import { assertSha256Match, StreamingSha256 } from "../crypto/sha256";
 import {
-  BLOCK_SIZE,
   OpfsSyncBackingStore,
+  RawExt4BlockWriter,
   SparseBlockStore,
   StreamingSparseDecoder,
   type ResparsePiece,
@@ -51,14 +46,22 @@ let activeSliceIterator: Generator<Uint8Array> | null = null;
 
 function getZstd(): Promise<ZstdStreamDecoder> {
   if (!zstdDecoderPromise) {
-    zstdDecoderPromise = ZstdStreamDecoder.create(zstdWasmUrl);
+    const pending = ZstdStreamDecoder.create(zstdWasmUrl);
+    zstdDecoderPromise = pending;
+    pending.catch(() => {
+      if (zstdDecoderPromise === pending) zstdDecoderPromise = null;
+    });
   }
   return zstdDecoderPromise;
 }
 
 function getExt4(): Promise<Ext4SeedWasm> {
   if (!ext4WasmPromise) {
-    ext4WasmPromise = Ext4SeedWasm.create(ext4WasmUrl);
+    const pending = Ext4SeedWasm.create(ext4WasmUrl);
+    ext4WasmPromise = pending;
+    pending.catch(() => {
+      if (ext4WasmPromise === pending) ext4WasmPromise = null;
+    });
   }
   return ext4WasmPromise;
 }
@@ -89,21 +92,15 @@ async function sweepStaleScratchFiles(): Promise<number> {
 async function cleanupActiveStore(): Promise<void> {
   activeSliceIterator = null;
   activePieces = [];
-  if (activeStore) {
+  const toClose = activeStore ?? activeBacking;
+  activeStore = null;
+  activeBacking = null;
+  if (toClose) {
     try {
-      activeStore.close();
+      toClose.close();
     } catch {
       // Ignore close errors during cleanup
     }
-    activeStore = null;
-    activeBacking = null;
-  } else if (activeBacking) {
-    try {
-      activeBacking.close();
-    } catch {
-      // Ignore close errors during cleanup
-    }
-    activeBacking = null;
   }
   if (activeScratchName && navigator.storage?.getDirectory) {
     const nameToRemove = activeScratchName;
@@ -249,38 +246,15 @@ async function handlePrepareUserdata(
     let crcVerified = false;
 
     if (req.source.format === "ext4") {
-      if (totalBytes <= 0 || totalBytes % BLOCK_SIZE !== 0) {
-        throw new Error(`Raw .ext4 image size (${totalBytes} B) must be a positive multiple of ${BLOCK_SIZE} B.`);
-      }
-      const totalBlocks = totalBytes / BLOCK_SIZE;
-      store = new SparseBlockStore(totalBlocks, backing, req.maxLogicalBytes);
-      activeStore = store;
-
-      const blockBuf = new Uint8Array(BLOCK_SIZE);
-      let blockPos = 0;
-      let blockIdx = 0;
+      const rawWriter = new RawExt4BlockWriter(totalBytes, backing, req.maxLogicalBytes);
+      activeStore = rawWriter.store;
 
       while (true) {
         const { done, value } = await reader.read();
         if (done) break;
         if (!value || value.byteLength === 0) continue;
         outerHasher.update(value);
-
-        let off = 0;
-        while (off < value.byteLength) {
-          const take = Math.min(BLOCK_SIZE - blockPos, value.byteLength - off);
-          blockBuf.set(value.subarray(off, off + take), blockPos);
-          blockPos += take;
-          off += take;
-          if (blockPos === BLOCK_SIZE) {
-            if (blockIdx >= totalBlocks) {
-              throw new Error("Raw .ext4 stream exceeded declared file size");
-            }
-            store.writeFullBlock(blockIdx, blockBuf);
-            blockIdx += 1;
-            blockPos = 0;
-          }
-        }
+        rawWriter.push(value);
 
         loaded += value.byteLength;
         const now = performance.now();
@@ -295,10 +269,7 @@ async function handlePrepareUserdata(
           });
         }
       }
-      if (blockPos !== 0 || blockIdx !== totalBlocks) {
-        throw new Error(`Truncated raw .ext4 image (${blockIdx * BLOCK_SIZE + blockPos}/${totalBytes} B)`);
-      }
-      store.flush();
+      store = rawWriter.finish();
     } else {
       const sparseDecoder = new StreamingSparseDecoder((totalBlocks) => {
         const s = new SparseBlockStore(totalBlocks, backing, req.maxLogicalBytes);
@@ -384,7 +355,6 @@ async function handlePrepareUserdata(
       const socLower = req.requireFrigateCaps.deviceSoc?.toLowerCase() ?? "";
       const isTensor = !socLower || isTensorFrigateSoc(socLower);
       const isLga = socLower === "lga";
-      const isFlame = socLower === "sm8150";
       const pinnedRef = req.requireFrigateCaps.pinnedRef?.trim() ?? "";
 
       if (!isTensor) {
@@ -396,11 +366,6 @@ async function handlePrepareUserdata(
         if (!capabilities.supportsFrigateContainerOnly) {
           throw new Error(
             "Selected rootfs image does not include Docker and Docker Compose required for the Frigate NVR example preset."
-          );
-        }
-        if (isFlame && pinnedRef && supportsFlameFrigateForRef(pinnedRef) === false) {
-          throw new Error(
-            `Incompatible Frigate pin '${pinnedRef}': archive predates Pixel 4 (flame) external-RTSP + Qualcomm Venus 5.4 (--hwaccel auto) Frigate support. Pin v0.6.0+ or a commit SHA containing the flame Frigate backend.`
           );
         }
       } else {
@@ -422,24 +387,16 @@ async function handlePrepareUserdata(
             "Selected rootfs image does not include /usr/local/lib/headless-vpu/headless-vpu-worker required for Tensor G5 (rango) internal-camera Frigate support."
           );
         }
-        if (isLga && pinnedRef && supportsRangoFrigateForRef(pinnedRef) === false) {
-          throw new Error(
-            `Incompatible Frigate pin '${pinnedRef}': archive predates Tensor G5 (rango) Buenos Edge TPU / WAVE6 VPU support. Pin v0.4.0+ or a commit SHA containing the rango Frigate backend.`
-          );
-        }
-        const expectedLayout = pinnedRef ? expectedFrigateCliLayoutForRef(pinnedRef) : null;
-        if (expectedLayout && capabilities.cliLayout !== expectedLayout) {
-          const pinDesc =
-            expectedLayout === "legacy"
-              ? "legacy v0.2.x CLIs (headless-tpu.py / headless-mfc-encode.py / headless-camera.py)"
-              : "v0.3.0+ descriptive CLIs (tpu-ctl / mfc-encode / camera-ctl)";
-          const imgDesc =
-            capabilities.cliLayout === "legacy"
-              ? "legacy v0.2.x CLIs (headless-*.py)"
-              : "v0.3.0+ descriptive CLIs (tpu-ctl / mfc-encode / camera-ctl)";
-          throw new Error(
-            `Incompatible Frigate pin '${pinnedRef}': archive expects ${pinDesc}, but the selected rootfs image contains ${imgDesc}. Pin a release tag or commit matching this rootfs image.`
-          );
+      }
+
+      if (pinnedRef) {
+        const compat = checkFrigatePinCompatibility({
+          deviceSoc: req.requireFrigateCaps.deviceSoc,
+          pinnedRef,
+          rootfsCliLayout: capabilities.cliLayout,
+        });
+        if (compat.errors.length > 0) {
+          throw new Error(compat.errors[0]);
         }
       }
     }
@@ -495,8 +452,9 @@ async function handlePrepareUserdata(
   }
 }
 
-self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
-  const req = event.data;
+let messageQueue: Promise<void> = Promise.resolve();
+
+async function dispatchWorkerRequest(req: WorkerRequest): Promise<void> {
   try {
     if (req.type === "sweep_stale") {
       const removed = await sweepStaleScratchFiles();
@@ -562,4 +520,10 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
     };
     self.postMessage(resp);
   }
+}
+
+self.onmessage = (event: MessageEvent<WorkerRequest>) => {
+  const req = event.data;
+  const run = () => dispatchWorkerRequest(req);
+  messageQueue = messageQueue.then(run, run);
 };

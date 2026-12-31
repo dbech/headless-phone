@@ -186,11 +186,11 @@ python3 tools/flash.py \
 
 ### Routine Kernel / OS Upgrades
 
-Once Debian is installed and verified, upgrade with `sudo os-upgrade apply --boot-bundle headless-phone-boot-xun.tar.zst --kernel-only` (or `--release latest` once promoted to releases). For manual boot-only flashes via `tools/flash.py`, always extract the matching `out/xun/boot/modules-<kver>.tar.zst` onto the tablet (`sudo tar --keep-directory-symlink --zstd -xf modules-<kver>.tar.zst -C /`) before rebooting so `ath10k_snoc` and other modules stay in sync.
+Once Debian is installed and verified, upgrade OS packages with `sudo apt update && sudo apt upgrade`. Because `xun` is still `experimental`, its kernel packages are excluded from the published release repositories until promoted: build local `headless-phone-kernel-xun` `.deb` packages (`packages/kernel/build-deb.sh --device xun ...`) and install them (`sudo apt install ...`, which invokes `boot-ctl` automatically and supports `sudo boot-ctl rollback --reboot`). For manual boot-only flashes via `tools/flash.py`, always extract the matching `out/xun/boot/modules-<kver>.tar.zst` onto the tablet (`sudo tar --keep-directory-symlink --zstd -xf modules-<kver>.tar.zst -C /`) before rebooting so `ath10k_snoc` and other modules stay in sync.
 
 ## Arch Linux ARM
 
-Arch is an alternative to Debian on `userdata`, not an addition to it. It uses the same kernel, boot images, hardware commands, `mount-vendor`, `os-upgrade` and `admin` user. The rest is normal Arch Linux ARM: `pacman`, NetworkManager and zram.
+Arch is an alternative to Debian on `userdata`, not an addition to it. It uses the same kernel, boot images, hardware commands, `mount-vendor`, `boot-ctl` and `admin` user. The rest is normal Arch Linux ARM: `pacman`, NetworkManager and zram.
 
 ### Build
 
@@ -229,7 +229,7 @@ python3 tools/flash.py \
 
 - Log in as `admin` with the password `headless`, unless you changed them while flashing.
 - **Wi-Fi:** `sudo nmcli device wifi connect "YourNetwork" --ask`. Without a network, use the USB serial console. Protected management frames (802.11w) are off, because the chip receives nothing with them on. A WPA3-only network needs them, so use WPA2 or a mixed WPA2/WPA3 network.
-- **Updates:** `sudo pacman -Syu` for Arch packages. The kernel is not an Arch package; it comes with `os-upgrade`, as on Debian.
+- **Updates:** `sudo pacman -Syu` updates Arch packages and headless-phone system tools. Because `xun` is `experimental`, its kernel packages are excluded from the published release repos until promoted; install locally built `headless-phone-kernel-xun` `.pkg.tar.zst` packages (`packages/kernel/build-arch-pkg.sh --device xun ...`), which invoke `boot-ctl` automatically and roll back with `sudo boot-ctl rollback --reboot`.
 - **Desktop:** `sudo bash examples/kde-desktop/setup.sh` installs KDE Plasma in tablet mode. See [`examples/kde-desktop/`](../../examples/kde-desktop/README.md).
 
 ### What Worked on Arch

@@ -27,7 +27,7 @@ import posixpath
 import re
 import struct
 import zlib
-from typing import Any, BinaryIO, Sequence
+from typing import Any, BinaryIO, Mapping, Sequence
 
 BOOT_MAGIC = b"ANDROID!"
 VENDOR_BOOT_MAGIC = b"VNDRBOOT"
@@ -56,8 +56,17 @@ MAX_HEADLESS_INIT_BYTES = 256 * 1024
 LZ4_LEGACY_MAGIC = 0x184C2102
 LZ4_LEGACY_BLOCK_MAX = 8 * 1024 * 1024
 LZ4_LEGACY_COMPRESS_BOUND = LZ4_LEGACY_BLOCK_MAX + (LZ4_LEGACY_BLOCK_MAX // 255) + 16
-EMPTY_PROBE_BYTES = 4096
 EMPTY_CHUNK_BYTES = 1024 * 1024
+BOOT_SHIM_DESC_OFFSET = 0x2000
+BOOT_SHIM_DESC_MAGIC = 0x4D494853  # "SHIM"
+BOOT_SHIM_DTB_ALIGN = 8  # arm64 Linux boot protocol: 8-byte aligned DTB
+BOOT_SHIM_DTB_MAX = 2 * 1024 * 1024  # arm64 Linux boot protocol: 2 MiB max DTB size
+BOOT_SHIM_INITRD_DEST = 0x90000000  # INITRD_DEST in devices/xun/shim/start.S
+BOOT_SHIM_RD_ALIGN = 16  # 16-byte ldp/stp copy loop in start.S & pack-shim.py
+BOOT_SHIM_RD_MAX = 0x4000000  # 64 MiB (matches devices/xun/shim/pack-shim.py RD_MAX)
+ARM64_IMAGE_MAGIC = b"ARM\x64"
+ARM64_IMAGE_MAGIC_OFFSET = 0x38
+ARM64_IMAGE_HEADER_SIZE = 64
 _KVER_TOKEN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]*$")
 
 
@@ -117,6 +126,8 @@ def detect_compression(magic: bytes) -> str:
         return "raw-cpio"
     if magic[:4] == b"\xd0\x0d\xfe\xed":
         return "dtb"
+    if len(magic) >= 60 and magic[56:60] == b"ARM\x64":
+        return "uncompressed"
     return "unknown"
 
 
@@ -124,7 +135,7 @@ def _peek_magic(fp: BinaryIO, offset: int, size: int, total_size: int) -> bytes:
     if size <= 0 or offset < 0 or offset >= total_size:
         return b""
     fp.seek(offset)
-    return fp.read(min(8, size, total_size - offset))
+    return fp.read(min(64, size, total_size - offset))
 
 
 MAX_FDT_VALIDATE_BYTES = 16 * 1024 * 1024
@@ -267,21 +278,11 @@ def _is_valid_fdt_blob(fp: BinaryIO, offset: int, size: int, limit: int, *, allo
     buf = fp.read(size)
     if len(buf) != size:
         return False
-    if not allow_concatenated:
-        return _validate_fdt_blob_bytes(buf, 0, size) is not None
-    pos = 0
-    count = 0
-    while pos < size:
-        if buf[pos] == 0:
-            if buf.count(0, pos) == (size - pos):
-                break
-            return False
-        tsz = _validate_fdt_blob_bytes(buf, pos, size)
-        if tsz is None:
-            return False
-        count += 1
-        pos += tsz
-    return count > 0
+    try:
+        _split_fdt_blobs(buf, allow_concatenated=allow_concatenated)
+    except ValueError:
+        return False
+    return True
 
 
 def _parse_fdt_nul_path(raw: bytes) -> str | None:
@@ -871,6 +872,10 @@ def parse_boot_image_stream(fp: BinaryIO, name: str = "", *, max_size: int | Non
     label = name or "image"
     fp.seek(0, io.SEEK_END)
     file_size = fp.tell()
+    avb_footer_found = False
+    if file_size >= AVB_FOOTER_SIZE:
+        fp.seek(file_size - AVB_FOOTER_SIZE)
+        avb_footer_found = fp.read(4) == AVB_FOOTER_MAGIC
     if max_size is not None:
         if max_size < 0 or max_size > file_size:
             raise ValueError(f"{label}: invalid max_size={max_size} (file_size={file_size})")
@@ -894,6 +899,7 @@ def parse_boot_image_stream(fp: BinaryIO, name: str = "", *, max_size: int | Non
             "magic": "ANDROID!",
             "header_version": header_version,
             "file_size": total_size,
+            "has_avb_footer": avb_footer_found,
         }
         if header_version < 3:
             (
@@ -1160,6 +1166,7 @@ def parse_boot_image_stream(fp: BinaryIO, name: str = "", *, max_size: int | Non
             "magic": "VNDRBOOT",
             "header_version": header_version,
             "file_size": total_size,
+            "has_avb_footer": avb_footer_found,
             "page_size": page_size,
             "header_size": header_size,
             "kernel_addr": kernel_addr,
@@ -1215,6 +1222,7 @@ def parse_boot_image_stream(fp: BinaryIO, name: str = "", *, max_size: int | Non
             "magic": f"0x{magic_be:08x}",
             "version": ver,
             "file_size": total_size,
+            "has_avb_footer": avb_footer_found,
             "table_total_size": dtbo_total,
             "image_end_offset": dtbo_total,
             "header_size": hdr_sz,
@@ -1280,6 +1288,7 @@ def parse_boot_image_stream(fp: BinaryIO, name: str = "", *, max_size: int | Non
             "rollback_index_location": rollback_index_location,
             "release_string": release_string,
             "file_size": total_size,
+            "has_avb_footer": avb_footer_found,
             "image_end_offset": need_size,
         }
 
@@ -1512,6 +1521,392 @@ def inspect_vbmeta(path: pathlib.Path) -> dict[str, Any]:
     }
 
 
+def parse_boot_shim_payload(
+    boot_path: pathlib.Path,
+    boot_info: dict[str, Any] | None = None,
+    *,
+    require_payload: bool = True,
+) -> dict[str, Any] | None:
+    """Parse and validate a `BOOT_SHIM` (`SHIM` descriptor at +0x2000) boot.img payload.
+
+    Returns `None` if `boot_path` does not carry a `SHIM` descriptor at kernel offset +0x2000.
+    Raises `ValueError` if a `SHIM` descriptor is present but any embedded span (DTB, uncompressed
+    arm64 Linux kernel Image, or initrd) is missing/zeroed (when `require_payload=True`), out of
+    bounds, overlapping, or malformed.
+    """
+    info = boot_info
+    if info is None:
+        info = parse_boot_image_file(boot_path)
+    if info.get("format") != "boot":
+        return None
+    k_off = int(info.get("kernel_offset") or 0)
+    k_size = int(info.get("kernel_size") or 0)
+    desc_end = BOOT_SHIM_DESC_OFFSET + 64
+    if k_off < 0 or k_size < desc_end:
+        return None
+
+    with boot_path.open("rb") as fp:
+        fp.seek(k_off + BOOT_SHIM_DESC_OFFSET)
+        desc = fp.read(64)
+        if len(desc) != 64:
+            return None
+        desc_magic, sk_off, sk_len, sk_mem, dtb_off, dtb_len, rd_off, rd_len = struct.unpack("<8Q", desc)
+        if desc_magic != BOOT_SHIM_DESC_MAGIC:
+            return None
+
+        # 0. Validate outer shim arm64 Linux Image header (pack-shim.py sets image_size = len(out)).
+        if require_payload:
+            fp.seek(k_off)
+            outer_hdr = fp.read(ARM64_IMAGE_HEADER_SIZE)
+            if len(outer_hdr) != ARM64_IMAGE_HEADER_SIZE:
+                raise ValueError(f"{boot_path.name}: truncated BOOT_SHIM outer Image header")
+            if outer_hdr[ARM64_IMAGE_MAGIC_OFFSET : ARM64_IMAGE_MAGIC_OFFSET + 4] != ARM64_IMAGE_MAGIC:
+                raise ValueError(
+                    f"{boot_path.name}: BOOT_SHIM outer header missing Linux arm64 Image magic "
+                    f"(expected {ARM64_IMAGE_MAGIC!r} at +0x{ARM64_IMAGE_MAGIC_OFFSET:x})"
+                )
+            outer_img_size = struct.unpack_from("<Q", outer_hdr, 16)[0]
+            if outer_img_size != k_size:
+                raise ValueError(
+                    f"{boot_path.name}: BOOT_SHIM outer Image image_size ({outer_img_size}) "
+                    f"does not match boot kernel_size ({k_size})"
+                )
+
+        # 1. Validate all span bounds and reject overlaps before inspecting embedded payloads.
+        dtb_max = min(BOOT_SHIM_DTB_MAX, MAX_FDT_VALIDATE_BYTES)
+        if dtb_off < desc_end or dtb_len < 40 or dtb_len > dtb_max or dtb_off + dtb_len > k_size:
+            raise ValueError(
+                f"{boot_path.name}: BOOT_SHIM embedded DTB span out of bounds "
+                f"(off=0x{dtb_off:x}, size={dtb_len}, max={dtb_max}, kernel_size={k_size})"
+            )
+        if dtb_off % BOOT_SHIM_DTB_ALIGN != 0:
+            raise ValueError(
+                f"{boot_path.name}: BOOT_SHIM embedded DTB offset (0x{dtb_off:x}) is not "
+                f"{BOOT_SHIM_DTB_ALIGN}-byte aligned"
+            )
+        spans: list[tuple[int, int, str]] = [(dtb_off, dtb_off + dtb_len, "dtb")]
+
+        has_kernel = not (sk_off == 0 and sk_len == 0 and sk_mem == 0)
+        if require_payload or has_kernel:
+            if sk_off < desc_end or sk_len < ARM64_IMAGE_HEADER_SIZE or sk_off + sk_len > k_size:
+                raise ValueError(
+                    f"{boot_path.name}: BOOT_SHIM embedded kernel span invalid or out of bounds "
+                    f"(off=0x{sk_off:x}, size={sk_len}, kernel_size={k_size})"
+                )
+            if sk_off % BOOT_SHIM_RD_ALIGN != 0:
+                raise ValueError(
+                    f"{boot_path.name}: BOOT_SHIM embedded kernel offset (0x{sk_off:x}) is not "
+                    f"{BOOT_SHIM_RD_ALIGN}-byte aligned"
+                )
+            if sk_mem < sk_len:
+                raise ValueError(
+                    f"{boot_path.name}: BOOT_SHIM embedded kernel_mem ({sk_mem}) < kernel_size ({sk_len})"
+                )
+            spans.append((sk_off, sk_off + sk_len, "kernel"))
+
+        has_initrd = not (rd_off == 0 and rd_len == 0)
+        if require_payload or has_initrd:
+            rd_limit = min(BOOT_SHIM_RD_MAX, MAX_RAMDISK_READ_BYTES)
+            if rd_off < desc_end or rd_len <= 0 or rd_len > rd_limit or rd_off + rd_len > k_size:
+                raise ValueError(
+                    f"{boot_path.name}: BOOT_SHIM embedded initrd span invalid or out of bounds "
+                    f"(off=0x{rd_off:x}, size={rd_len}, kernel_size={k_size})"
+                )
+            if rd_off % BOOT_SHIM_RD_ALIGN != 0:
+                raise ValueError(
+                    f"{boot_path.name}: BOOT_SHIM embedded initrd offset (0x{rd_off:x}) is not "
+                    f"{BOOT_SHIM_RD_ALIGN}-byte aligned"
+                )
+            if rd_len % BOOT_SHIM_RD_ALIGN != 0:
+                raise ValueError(
+                    f"{boot_path.name}: BOOT_SHIM embedded initrd size ({rd_len}) is not "
+                    f"{BOOT_SHIM_RD_ALIGN}-byte aligned"
+                )
+            spans.append((rd_off, rd_off + rd_len, "initrd"))
+
+        spans.sort()
+        for i in range(1, len(spans)):
+            prev_s, prev_e, prev_name = spans[i - 1]
+            cur_s, cur_e, cur_name = spans[i]
+            if cur_s < prev_e:
+                raise ValueError(
+                    f"{boot_path.name}: overlapping BOOT_SHIM spans: "
+                    f"{prev_name} [0x{prev_s:x}..0x{prev_e:x}) and {cur_name} [0x{cur_s:x}..0x{cur_e:x})"
+                )
+
+        # 2. Validate embedded FDT DTB and extract /chosen/bootargs and initrd bounds.
+        fp.seek(k_off + dtb_off)
+        dtb_bytes = fp.read(dtb_len)
+        if len(dtb_bytes) != dtb_len:
+            raise ValueError(f"{boot_path.name}: truncated BOOT_SHIM embedded DTB")
+        tsz = _validate_fdt_blob_bytes(dtb_bytes, 0, len(dtb_bytes))
+        if tsz is None:
+            raise ValueError(f"{boot_path.name}: invalid BOOT_SHIM embedded FDT DTB")
+        if dtb_bytes[tsz:].strip(b"\x00"):
+            raise ValueError(f"{boot_path.name}: non-zero trailing garbage after BOOT_SHIM embedded DTB")
+        idx = _index_fdt_blob(dtb_bytes, 0, tsz, index_all_props=True)
+        cmdline: str | None = None
+        chosen_id = _fdt_resolve_path(idx["nodes"], "/chosen")
+        chosen_node = idx["nodes"][chosen_id] if chosen_id is not None else None
+        if chosen_node is not None:
+            pidx = chosen_node["first_prop_idx"].get("bootargs")
+            if pidx is not None:
+                raw_val = chosen_node["props"][pidx][1]
+                cmdline = raw_val.split(b"\x00", 1)[0].decode("utf-8", errors="replace")
+
+        if require_payload or has_initrd:
+            def _read_chosen_u64(prop_name: str, *, require_8_bytes: bool = False) -> int:
+                if chosen_node is None:
+                    raise ValueError(f"{boot_path.name}: BOOT_SHIM embedded DTB missing /chosen node")
+                idx_p = chosen_node["first_prop_idx"].get(prop_name)
+                if idx_p is None:
+                    raise ValueError(f"{boot_path.name}: BOOT_SHIM embedded DTB missing /chosen/{prop_name}")
+                raw_p = chosen_node["props"][idx_p][1]
+                if len(raw_p) == 8:
+                    return int(struct.unpack(">Q", raw_p)[0])
+                if not require_8_bytes and len(raw_p) == 4:
+                    return int(struct.unpack(">I", raw_p)[0])
+                raise ValueError(
+                    f"{boot_path.name}: BOOT_SHIM embedded DTB /chosen/{prop_name} has invalid length "
+                    f"{len(raw_p)} (expected {'8' if require_8_bytes else '4 or 8'})"
+                )
+
+            dtb_rd_start = _read_chosen_u64("linux,initrd-start")
+            # handoff.c:copy_bootconfig() requires an 8-byte /chosen/linux,initrd-end property.
+            dtb_rd_end = _read_chosen_u64("linux,initrd-end", require_8_bytes=True)
+            expected_rd_end = BOOT_SHIM_INITRD_DEST + rd_len
+            if dtb_rd_start != BOOT_SHIM_INITRD_DEST or dtb_rd_end != expected_rd_end:
+                raise ValueError(
+                    f"{boot_path.name}: BOOT_SHIM embedded DTB initrd range "
+                    f"[0x{dtb_rd_start:x}..0x{dtb_rd_end:x}) does not match expected "
+                    f"[0x{BOOT_SHIM_INITRD_DEST:x}..0x{expected_rd_end:x})"
+                )
+
+        # 3. Validate embedded uncompressed arm64 Linux kernel Image header (matches pack-shim.py / start.S).
+        if require_payload or has_kernel:
+            fp.seek(k_off + sk_off)
+            kern_hdr = fp.read(ARM64_IMAGE_HEADER_SIZE)
+            if len(kern_hdr) != ARM64_IMAGE_HEADER_SIZE:
+                raise ValueError(f"{boot_path.name}: truncated BOOT_SHIM embedded kernel header")
+            if kern_hdr[ARM64_IMAGE_MAGIC_OFFSET : ARM64_IMAGE_MAGIC_OFFSET + 4] != ARM64_IMAGE_MAGIC:
+                raise ValueError(
+                    f"{boot_path.name}: BOOT_SHIM embedded kernel missing Linux arm64 Image magic "
+                    f"(expected {ARM64_IMAGE_MAGIC!r} at +0x{ARM64_IMAGE_MAGIC_OFFSET:x})"
+                )
+            hdr_img_size = struct.unpack_from("<Q", kern_hdr, 16)[0]
+            if hdr_img_size > 0 and sk_mem < hdr_img_size:
+                raise ValueError(
+                    f"{boot_path.name}: BOOT_SHIM embedded kernel_mem ({sk_mem}) "
+                    f"< arm64 header image_size ({hdr_img_size})"
+                )
+
+        # 4. Read and validate non-zero embedded initrd payload.
+        initrd_bytes: bytes | None = None
+        initrd_sha256: str | None = None
+        if require_payload or has_initrd:
+            fp.seek(k_off + rd_off)
+            initrd_bytes = fp.read(rd_len)
+            if len(initrd_bytes) != rd_len:
+                raise ValueError(f"{boot_path.name}: truncated BOOT_SHIM embedded initrd")
+            if not initrd_bytes.strip(b"\x00"):
+                raise ValueError(f"{boot_path.name}: BOOT_SHIM embedded initrd payload is empty/zeroed")
+            initrd_sha256 = hashlib.sha256(initrd_bytes).hexdigest()
+
+    return {
+        "cmdline": cmdline,
+        "dtb_offset": dtb_off,
+        "dtb_size": dtb_len,
+        "dtb_bytes": dtb_bytes,
+        "kernel_offset": sk_off,
+        "kernel_size": sk_len,
+        "kernel_mem": sk_mem,
+        "initrd_offset": rd_off,
+        "initrd_size": rd_len,
+        "initrd_bytes": initrd_bytes,
+        "initrd_sha256": initrd_sha256,
+    }
+
+
+def extract_boot_shim_cmdline(
+    boot_path: pathlib.Path,
+    boot_info: dict[str, Any] | None = None,
+) -> str | None:
+    """Extract `/chosen/bootargs` from a `BOOT_SHIM` (`SHIM` descriptor at +0x2000) boot.img payload, if present."""
+    try:
+        parsed = parse_boot_shim_payload(boot_path, boot_info, require_payload=False)
+    except (ValueError, struct.error, OSError):
+        return None
+    if parsed is None:
+        return None
+    return parsed["cmdline"]
+
+
+def select_dtb_holder(
+    parts: Mapping[str, Any] | set[str],
+    *,
+    boot_header_version: int,
+) -> str | None:
+    """Return the partition name holding the base DTB for a boot image set, or None."""
+    if "vendor_kernel_boot" in parts:
+        return "vendor_kernel_boot"
+    if "vendor_boot" in parts:
+        return "vendor_boot"
+    if boot_header_version == 2 and "boot" in parts:
+        return "boot"
+    return None
+
+
+def verify_avb_bounded_image(
+    image_path: pathlib.Path,
+    *,
+    expected_partition: str,
+    expected_partition_size: int | None = None,
+    require_dtb: bool = False,
+) -> dict[str, Any]:
+    """Verify AVB v1.0 hash footer AND ensure all declared Android image sections lie within original_image_size."""
+    avb_info = verify_avb_hash_footer(
+        image_path,
+        expected_partition=expected_partition,
+        expected_partition_size=expected_partition_size,
+    )
+    orig_sz = int(avb_info["original_image_size"])
+    bounded = parse_boot_image_file(image_path, max_size=orig_sz)
+    if expected_partition in ("vendor_boot", "vendor_kernel_boot") and require_dtb:
+        if int(bounded.get("dtb_size") or 0) <= 0 or not bounded.get("dtb_valid"):
+            raise ValueError(
+                f"{image_path.name}: {expected_partition} has missing or invalid base FDT DTB within original_image_size"
+            )
+    elif expected_partition == "boot" and bounded.get("header_version") == 2:
+        if int(bounded.get("dtb_size") or 0) <= 0 or not bounded.get("dtb_valid"):
+            raise ValueError(
+                f"{image_path.name}: boot Header v2 image has missing or invalid base FDT DTB within original_image_size"
+            )
+    elif expected_partition == "dtbo":
+        if int(bounded.get("entry_count") or 0) <= 0 or not bounded.get("all_entries_valid_fdt"):
+            raise ValueError(
+                f"{image_path.name}: dtbo has 0 entries or invalid FDT overlay payload within original_image_size"
+            )
+    return avb_info
+
+
+def validate_boot_image_set(
+    plan: Sequence[tuple[str, pathlib.Path]],
+    *,
+    expected_hdr_ver: int | None = None,
+    keeps_stock_vendor_boot: bool = False,
+    require_boot_shim: bool = False,
+) -> dict[str, dict[str, Any]]:
+    """Validate binary headers and cross-partition completeness of an Android boot image set."""
+    by_part = dict(plan)
+    if "boot" not in by_part:
+        raise ValueError("boot set must include a 'boot' partition image")
+
+    parsed: dict[str, dict[str, Any]] = {}
+    for part, fpath in plan:
+        try:
+            info = parse_boot_image_file(fpath)
+        except (ValueError, struct.error, OSError) as exc:
+            raise ValueError(f"invalid boot image {fpath.name} ({part}): {exc}") from exc
+        if part == "boot":
+            if info.get("format") != "boot":
+                raise ValueError(f"{fpath.name} is not an ANDROID! boot image")
+            if int(info.get("kernel_size") or 0) <= 0:
+                raise ValueError(f"{fpath.name} has kernel_size=0")
+        elif part == "init_boot":
+            if info.get("format") != "boot" or info.get("header_version") != 4:
+                raise ValueError(f"{fpath.name} must be an ANDROID! header_version=4 init_boot image")
+            if int(info.get("kernel_size") or 0) != 0 or int(info.get("ramdisk_size") or 0) <= 0:
+                raise ValueError(f"{fpath.name} must be ramdisk-only (kernel_size=0, ramdisk_size>0)")
+        elif part in ("vendor_boot", "vendor_kernel_boot"):
+            if info.get("format") != "vendor_boot":
+                raise ValueError(f"{fpath.name} is not a valid VNDRBOOT image")
+        elif part == "dtbo":
+            if info.get("format") != "dtbo":
+                raise ValueError(f"{fpath.name} is not a valid DTBO image")
+            if int(info.get("entry_count") or 0) <= 0:
+                raise ValueError(f"{fpath.name} contains 0 DTBO overlay entries")
+            if not info.get("all_entries_valid_fdt"):
+                raise ValueError(f"{fpath.name} contains an invalid FDT overlay entry (expected 0xd00dfeed)")
+        parsed[part] = info
+
+    boot_hdr = int(parsed["boot"]["header_version"])
+    if expected_hdr_ver is not None and boot_hdr != expected_hdr_ver:
+        raise ValueError(
+            f"boot-manifest.json declares boot_header_version={expected_hdr_ver}, "
+            f"but {by_part['boot'].name} is actually header_version={boot_hdr}"
+        )
+    if "init_boot" in parsed and boot_hdr != 4:
+        raise ValueError(f"init_boot requires boot header_version=4 (got {boot_hdr})")
+    if "vendor_kernel_boot" in parsed and boot_hdr != 4:
+        raise ValueError(f"vendor_kernel_boot requires boot header_version=4 (got {boot_hdr})")
+    for vpart in ("vendor_boot", "vendor_kernel_boot"):
+        if vpart in parsed and int(parsed[vpart]["header_version"]) != boot_hdr:
+            raise ValueError(
+                f"{vpart} header_version={parsed[vpart]['header_version']} "
+                f"does not match boot header_version={boot_hdr}"
+            )
+
+    boot_rd_size = int(parsed["boot"].get("ramdisk_size") or 0)
+    if boot_hdr < 3:
+        if boot_rd_size <= 0:
+            raise ValueError(f"Header v{boot_hdr} boot image {by_part['boot'].name} has ramdisk_size=0")
+        if boot_hdr == 2 and int(parsed["boot"].get("dtb_size") or 0) <= 0:
+            raise ValueError(f"Header v2 boot image {by_part['boot'].name} has dtb_size=0")
+        forbidden = [p for p in ("init_boot", "vendor_boot", "vendor_kernel_boot") if p in parsed]
+        if forbidden:
+            raise ValueError(f"Header v{boot_hdr} boot set cannot include split partitions {forbidden}")
+    else:
+        has_vendor = "vendor_boot" in parsed or "vendor_kernel_boot" in parsed
+        if not has_vendor and not (keeps_stock_vendor_boot and "init_boot" in parsed):
+            raise ValueError(
+                f"Header v{boot_hdr} boot set is incomplete (missing vendor_boot or vendor_kernel_boot)"
+            )
+        if has_vendor:
+            dtb_part = "vendor_kernel_boot" if "vendor_kernel_boot" in parsed else "vendor_boot"
+            if int(parsed[dtb_part].get("dtb_size") or 0) <= 0 or not parsed[dtb_part].get("dtb_valid"):
+                raise ValueError(
+                    f"{by_part[dtb_part].name} is missing a valid base FDT DTB "
+                    f"(dtb_size={parsed[dtb_part].get('dtb_size', 0)})"
+                )
+        if boot_rd_size == 0 and "init_boot" not in parsed:
+            raise ValueError(f"kernel-only Header v{boot_hdr} boot.img (ramdisk_size=0) requires init_boot.img")
+        if boot_rd_size > 0 and "init_boot" in parsed:
+            raise ValueError(
+                f"boot.img already carries a ramdisk (ramdisk_size={boot_rd_size}) alongside init_boot.img"
+            )
+
+    needs_boot_shim = require_boot_shim or (
+        boot_hdr >= 3
+        and keeps_stock_vendor_boot
+        and "vendor_boot" not in parsed
+        and "vendor_kernel_boot" not in parsed
+    )
+    shim_info = parse_boot_shim_payload(by_part["boot"], parsed["boot"], require_payload=True)
+    if needs_boot_shim and shim_info is None:
+        raise ValueError(
+            f"{by_part['boot'].name} is missing required BOOT_SHIM descriptor at +0x{BOOT_SHIM_DESC_OFFSET:x}"
+        )
+    if shim_info is not None:
+        parsed["boot"]["boot_shim"] = True
+        if "init_boot" in by_part:
+            ib_info = parsed["init_boot"]
+            ib_rd_sz = int(ib_info.get("ramdisk_size") or 0)
+            ib_rd = _read_slice(by_part["init_boot"], int(ib_info.get("ramdisk_offset") or 0), ib_rd_sz)
+            if ib_rd is None:
+                raise ValueError(f"{by_part['init_boot'].name}: failed to read init_boot ramdisk ({ib_rd_sz} bytes)")
+            shim_rd = shim_info.get("initrd_bytes") or b""
+            if len(shim_rd) >= len(ib_rd):
+                rd_equiv = shim_rd.startswith(ib_rd) and not shim_rd[len(ib_rd) :].strip(b"\x00")
+            else:
+                rd_equiv = ib_rd.startswith(shim_rd) and not ib_rd[len(shim_rd) :].strip(b"\x00")
+            if not rd_equiv:
+                raise ValueError(
+                    f"{by_part['boot'].name}: BOOT_SHIM embedded initrd does not match "
+                    f"{by_part['init_boot'].name} generic ramdisk"
+                )
+    return parsed
+
+
 # ---------------------------------------------------------------------------
 # Linux kernel cmdline parsing
 # ---------------------------------------------------------------------------
@@ -1581,11 +1976,6 @@ def has_shell_mode_flag(cmdline: str) -> bool:
     quote-aware parsing or BusyBox Stage 1 POSIX whitespace splitting."""
     if not cmdline:
         return False
-    # initramfs/init splits /proc/cmdline via `for arg in $(cat /proc/cmdline)`
-    # (unquoted POSIX default IFS = space, tab, newline).
-    for tok in re.split(r"[ \t\n]+", cmdline):
-        if tok == "headless.shell=1":
-            return True
     if any(tok == "headless.shell=1" for tok in cmdline.split()):
         return True
     args, _ = parse_linux_cmdline(cmdline)
@@ -1802,9 +2192,7 @@ def _parse_cpio_stream(cpio_bytes: bytes, start_pos: int, state: dict[str, Any])
             return None
         next_pos = data_start + ((filesize + 3) & ~3)
         if next_pos > total:
-            if filesize != 0:
-                return None
-            next_pos = total
+            return None
 
         if magic == b"070702" and (mode & 0o170000) == 0o100000:
             if (sum(cpio_bytes[data_start:data_end]) & 0xFFFFFFFF) != c_check:
@@ -1822,7 +2210,7 @@ def _parse_cpio_stream(cpio_bytes: bytes, start_pos: int, state: dict[str, Any])
             continue
 
         clean = name[2:] if name.startswith("./") else name
-        if not clean or clean.startswith("/") or clean.endswith("/"):
+        if not clean or clean.startswith("/") or clean.endswith("/") or "//" in clean:
             state["strict_ok"] = False
             clean = clean.strip("/")
         parts = [p for p in clean.split("/") if p]
@@ -1996,8 +2384,6 @@ def _is_headless_init_payload(payload: bytes) -> bool:
     """Return True iff payload is a valid headless-phone shell `/init` script."""
     if not payload or len(payload) > MAX_HEADLESS_INIT_BYTES:
         return False
-    if payload.startswith(b"\x7fELF"):
-        return False
     if not payload.startswith(b"#!"):
         return False
     if b"\x00" in payload:
@@ -2109,13 +2495,16 @@ def inspect_initramfs(
 
     valid_strict = bool(parsed_any and error is None and state["strict_ok"])
     init_bytes = state["init_bytes"]
-    is_headless = bool(
+    init_valid = bool(
         valid_strict
         and state["init_count"] == 1
         and state["init_is_regular"]
         and state["init_is_exec"]
         and state["init_nlink"] == 1
         and isinstance(init_bytes, bytes)
+    )
+    is_headless = bool(
+        init_valid
         and _is_headless_init_payload(init_bytes)
         and not state["android_markers"]
     )
@@ -2167,6 +2556,7 @@ def inspect_initramfs(
         "valid_strict": valid_strict,
         "error": error,
         "init_bytes": init_bytes if ok else None,
+        "init_valid": init_valid,
         "init_kind": init_kind,
         "init_count": state["init_count"],
         "is_elf_init": bool(ok and state["is_elf_init"]),
@@ -2250,12 +2640,10 @@ def _read_slice(path: pathlib.Path, offset: int, size: int) -> bytes | None:
 
 def extract_ramdisk_kvers(
     *,
-    boot_path: pathlib.Path | None = None,
-    init_boot_path: pathlib.Path | None = None,
     vendor_boot_path: pathlib.Path | None = None,
     vendor_kernel_boot_path: pathlib.Path | None = None,
 ) -> set[str]:
-    """Extract kernel release names from `lib/modules/<kver>/` and `etc/headless-kver` inside slot ramdisk(s)."""
+    """Extract kernel release names from `lib/modules/<kver>/` and `etc/headless-kver` inside vendor ramdisk(s)."""
     kvers: set[str] = set()
     for vpath in (vendor_kernel_boot_path, vendor_boot_path):
         if vpath is None or not vpath.exists() or _is_region_empty(vpath):
@@ -2282,18 +2670,6 @@ def extract_ramdisk_kvers(
             if raw:
                 rd = inspect_initramfs(raw)
                 kvers.update(rd["module_kvers"])
-
-    for bpath in (boot_path, init_boot_path):
-        if bpath is not None and bpath.exists() and not _is_region_empty(bpath):
-            try:
-                binfo = parse_boot_image_file(bpath)
-            except (ValueError, struct.error, OSError):
-                binfo = None
-            if binfo and binfo.get("format") == "boot" and int(binfo.get("ramdisk_size") or 0) > 0:
-                raw = _read_slice(bpath, int(binfo["ramdisk_offset"]), int(binfo["ramdisk_size"]))
-                if raw:
-                    rd = inspect_initramfs(raw)
-                    kvers.update(rd["module_kvers"])
     return kvers
 
 
@@ -2384,6 +2760,9 @@ def classify_slot(
         str((result["vendor_boot"] or {}).get("cmdline") or ""),
         str((result["vendor_kernel_boot"] or {}).get("cmdline") or ""),
     ]
+    shim_cmd = extract_boot_shim_cmdline(boot_path, boot_info)
+    if shim_cmd:
+        cmd_parts.append(shim_cmd)
     combined_cmdline = " ".join(part for part in cmd_parts if part).strip()
     result["cmdline"] = combined_cmdline
     result["shell_mode"] = has_shell_mode_flag(combined_cmdline)
@@ -2441,7 +2820,6 @@ def classify_slot(
     if result["vendor_boot"] is not None or result["vendor_kernel_boot"] is not None:
         kvers.update(
             extract_ramdisk_kvers(
-                boot_path=None,
                 vendor_boot_path=vendor_boot_path if result["vendor_boot"] is not None else None,
                 vendor_kernel_boot_path=vendor_kernel_boot_path if result["vendor_kernel_boot"] is not None else None,
             )
@@ -2485,8 +2863,20 @@ def classify_slot(
             result["reason"] = f"generic ramdisk contains Android markers: {', '.join(android_markers)}"
         return result
 
-    # Strict positive match for headless-phone: EVERY present generic ramdisk verified headless + cmdline marker.
-    if all_headless and int(boot_info.get("kernel_size") or 0) > 0:
+    # Strict positive match for headless-phone: if ANY generic ramdisk contains headless-phone /init,
+    # never fall through to 'android' even when an AVBf footer is present (e.g. kernel-less or mixed slots).
+    if any_headless:
+        if not all_headless:
+            result["classification"] = "unknown"
+            kinds = [f"{src}={info['init_kind'] if info else 'unreadable'}" for src, info, _ in inspected]
+            result["reason"] = (
+                f"mixed generic ramdisks ({', '.join(kinds)}): headless-phone /init alongside non-headless ramdisk"
+            )
+            return result
+        if int(boot_info.get("kernel_size") or 0) <= 0:
+            result["classification"] = "unknown"
+            result["reason"] = "ramdisk contains headless-phone /init, but boot image has kernel_size=0"
+            return result
         if "headless.root_part=" not in combined_cmdline:
             result["classification"] = "unknown"
             result["reason"] = (

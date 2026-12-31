@@ -31,6 +31,7 @@ import argparse
 import datetime
 import hashlib
 import hmac
+import http.client
 import os
 import pathlib
 import re
@@ -227,10 +228,10 @@ class R2Client:
         query_params: dict[str, str] | None = None,
         body: bytes = b"",
         extra_headers: dict[str, str] | None = None,
+        allowed_error_statuses: tuple[int, ...] = (),
     ) -> tuple[int, dict[str, str], bytes]:
         path = f"/{self.bucket}" + (f"/{key.lstrip('/')}" if key else "")
         payload_sha = hashlib.sha256(body).hexdigest()
-        last_err: Exception | None = None
         for attempt in range(1, _MAX_RETRIES + 1):
             url, headers = build_sigv4_headers(
                 method=method,
@@ -250,19 +251,19 @@ class R2Client:
                     return status, resp_headers, resp.read()
             except urllib.error.HTTPError as exc:
                 err_body = exc.read()
+                if exc.code in allowed_error_statuses:
+                    resp_headers = {k.lower(): v for k, v in exc.headers.items()} if exc.headers else {}
+                    return exc.code, resp_headers, err_body
                 if exc.code in (429, 500, 502, 503, 504) and attempt < _MAX_RETRIES:
                     time.sleep(attempt)
-                    last_err = RuntimeError(f"HTTP {exc.code} {method} {path}: {err_body[:300]!r}")
                     continue
                 raise RuntimeError(f"HTTP {exc.code} {method} {path}: {err_body[:300]!r}") from exc
-            except urllib.error.URLError as exc:
-                last_err = RuntimeError(f"network error {method} {path}: {exc.reason}")
+            except (urllib.error.URLError, http.client.HTTPException, TimeoutError, ConnectionError) as exc:
                 if attempt < _MAX_RETRIES:
                     time.sleep(attempt)
                     continue
-                raise last_err from exc
-        assert last_err is not None
-        raise last_err
+                reason = exc.reason if isinstance(exc, urllib.error.URLError) else exc
+                raise RuntimeError(f"network error {method} {path}: {reason}") from exc
 
     def list_objects(self, prefix: str = "") -> dict[str, str]:
         """Return {object_key: etag_hex_without_quotes} for all keys under prefix."""
@@ -320,7 +321,7 @@ class R2Client:
             raise RuntimeError(f"PUT {key} returned unexpected HTTP {status}")
 
     def delete_object(self, key: str) -> None:
-        status, _headers, _resp = self._request("DELETE", key)
+        status, _headers, _resp = self._request("DELETE", key, allowed_error_statuses=(404,))
         if status not in (200, 204, 404):
             raise RuntimeError(f"DELETE {key} returned unexpected HTTP {status}")
 
@@ -332,9 +333,11 @@ def collect_staged_files(source_dir: pathlib.Path, prefix: str = "") -> list[dic
     clean_prefix = prefix.strip("/")
     items: list[dict[str, Any]] = []
     for fpath in sorted(source_dir.rglob("*")):
+        if fpath.is_symlink():
+            raise ValueError(f"refusing non-regular file in staged repo: {fpath}")
         if fpath.is_dir():
             continue
-        if fpath.is_symlink() or not fpath.is_file():
+        if not fpath.is_file():
             raise ValueError(f"refusing non-regular file in staged repo: {fpath}")
         rel_posix = fpath.relative_to(source_dir).as_posix()
         key = f"{clean_prefix}/{rel_posix}" if clean_prefix else rel_posix
@@ -350,7 +353,6 @@ def collect_staged_files(source_dir: pathlib.Path, prefix: str = "") -> list[dic
                 "content_type": guess_content_type(rel_posix),
                 "size": len(data),
                 "md5": hashlib.md5(data).hexdigest(),
-                "sha256": hashlib.sha256(data).hexdigest(),
             }
         )
     items.sort(
@@ -449,7 +451,13 @@ def verify_live_sha256(
                     f"{LOG_PREFIX} attempt {attempt}/{max_attempts}: live {url} SHA-256={got} != expected {want}",
                     file=sys.stderr,
                 )
-        except (urllib.error.HTTPError, urllib.error.URLError) as exc:
+        except (
+            urllib.error.HTTPError,
+            urllib.error.URLError,
+            http.client.HTTPException,
+            TimeoutError,
+            ConnectionError,
+        ) as exc:
             print(f"{LOG_PREFIX} attempt {attempt}/{max_attempts}: failed fetching {url}: {exc}", file=sys.stderr)
         if attempt < max_attempts:
             time.sleep(sleep_seconds)
@@ -484,6 +492,9 @@ def main(argv: list[str] | None = None) -> int:
     if not access_key or not secret_key:
         parser.error("R2_ACCESS_KEY_ID and R2_SECRET_ACCESS_KEY environment variables are required")
 
+    if args.verify_live_url and not args.dry_run and not args.verify_sha256:
+        parser.error("--verify-sha256 is required with --verify-live-url")
+
     client = R2Client(
         endpoint_url=endpoint,
         bucket=args.bucket,
@@ -502,8 +513,6 @@ def main(argv: list[str] | None = None) -> int:
         f"uploaded={len(summary['uploaded'])} skipped={len(summary['skipped'])} pruned={len(summary['pruned'])}"
     )
     if args.verify_live_url and not args.dry_run:
-        if not args.verify_sha256:
-            parser.error("--verify-sha256 is required with --verify-live-url")
         verify_live_sha256(args.verify_live_url, args.verify_sha256)
     return 0
 

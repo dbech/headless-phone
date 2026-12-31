@@ -1,6 +1,4 @@
 import contextlib
-import importlib.machinery
-import importlib.util
 import io
 import json
 import os
@@ -11,22 +9,13 @@ import unittest
 from unittest import mock
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+from tests._helpers import assert_clean_source_files, load_script_module  # noqa: E402
+
 BIN_DIR = REPO_ROOT / "rootfs" / "overlay" / "usr" / "local" / "bin"
 GXP_TOOLS_DIR = REPO_ROOT / "tools" / "gxp"
-
-
-def _load(name: str, filename: str):
-    path = BIN_DIR / filename
-    loader = importlib.machinery.SourceFileLoader(name, str(path))
-    spec = importlib.util.spec_from_file_location(name, path, loader=loader)
-    assert spec and spec.loader
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules[name] = mod
-    spec.loader.exec_module(mod)
-    return mod
-
-
-gxp = _load("headless_gxp", "gxp-ctl")
+gxp = load_script_module(BIN_DIR / "gxp-ctl", "headless_gxp")
 
 
 SAMPLE_CAPI_INFO = {
@@ -357,24 +346,7 @@ class TestGxpCtl(unittest.TestCase):
             GXP_TOOLS_DIR / "build.sh",
             BIN_DIR / "gxp-ctl",
         ]
-        import re
-
-        lan_ip_re = re.compile(rb"\b(?:192\.168|10\.\d+|172\.(?:1[6-9]|2\d|3[01]))\.\d+\.\d+\b")
-        for path in files:
-            raw = path.read_bytes()
-            self.assertNotIn(b"\r\n", raw, msg=f"CRLF detected in {path}")
-            self.assertIsNone(lan_ip_re.search(raw), msg=f"private LAN IP leaked in {path}")
-
-        worker_src = (GXP_TOOLS_DIR / "worker.c").read_text(encoding="utf-8")
-        self.assertIn("__libc_init", worker_src)
-        self.assertIn("GxpCapi_QueryDeviceCapabilities", worker_src)
-        self.assertIn("GxpCapi_AcquireWakelock", worker_src)
-
-        props_src = (GXP_TOOLS_DIR / "shim_props.c").read_text(encoding="utf-8")
-        self.assertIn("vendor.gxp.force_disable_tachyon", props_src)
-
-        metrics_src = (GXP_TOOLS_DIR / "shim_metrics.c").read_text(encoding="utf-8")
-        self.assertIn("GxpCapi_CreateMetricsLogger", metrics_src)
+        assert_clean_source_files(self, files, check_lan_ip=True)
 
 
 if __name__ == "__main__":

@@ -51,11 +51,18 @@ if ! [[ "${CHARGE_START}" =~ ^[0-9]+$ && "${CHARGE_STOP}" =~ ^[0-9]+$ ]]; then
   echo "[charge-limit] ERROR: non-integer thresholds (${CHARGE_START}/${CHARGE_STOP})" >&2
   exit 1
 fi
+CHARGE_START=$((10#${CHARGE_START}))
+CHARGE_STOP=$((10#${CHARGE_STOP}))
 if (( CHARGE_START < 20 || CHARGE_STOP > 100 || CHARGE_START >= CHARGE_STOP )); then
   echo "[charge-limit] ERROR: invalid threshold range (${CHARGE_START}%..${CHARGE_STOP}%)" >&2
   exit 1
 fi
-if ! [[ "${RETRY_SECONDS}" =~ ^[0-9]+$ ]] || (( RETRY_SECONDS < 1 )); then
+if [[ "${RETRY_SECONDS}" =~ ^[0-9]+$ ]]; then
+  RETRY_SECONDS=$((10#${RETRY_SECONDS}))
+else
+  RETRY_SECONDS=1
+fi
+if (( RETRY_SECONDS < 1 )); then
   RETRY_SECONDS=1
 fi
 if ! [[ "${RETRY_SLEEP}" =~ ^[0-9]+([.][0-9]+)?$ ]] || [[ "${RETRY_SLEEP}" =~ ^0+([.]0+)?$ ]]; then
@@ -72,6 +79,8 @@ apply_pair_thresholds() {
     LAST_ERR="charge levels unreadable on ${target} (driver still initializing)"
     return 1
   fi
+  cur_start=$((10#${cur_start}))
+  cur_stop=$((10#${cur_stop}))
 
   apply_ok=1
   if (( CHARGE_STOP > cur_stop )); then
@@ -111,6 +120,7 @@ apply_end_only_threshold() {
     LAST_ERR="charge threshold unreadable on ${target} (driver still initializing)"
     return 1
   fi
+  cur_stop=$((10#${cur_stop}))
 
   if (( CHARGE_STOP != cur_stop )); then
     if ! printf '%s\n' "${CHARGE_STOP}" > "${target}/${stop_node}" 2>/dev/null; then
@@ -128,62 +138,37 @@ apply_end_only_threshold() {
   return 1
 }
 
+find_charge_node() {
+  local start_node="$1" stop_node="$2" base
+  shift 2
+  for base in "$@"; do
+    [[ -d "${base}" && -w "${base}/${stop_node}" ]] || continue
+    if [[ -z "${start_node}" || -w "${base}/${start_node}" ]]; then
+      printf '%s\n' "${base}"
+      return 0
+    fi
+  done
+  return 1
+}
+
 FOUND_TARGET=""
 LAST_ERR="no supported hardware charge-threshold sysfs node appeared"
 shopt -s nullglob
 for attempt in $(seq 1 "${RETRY_SECONDS}"); do
-  TARGET=""
-  MODE=""
-
   # Priority 1: Pixel google_charger / google_battery (charge_start_level + charge_stop_level)
-  for base in "${SYSFS_ROOT}/devices/platform/google,charger" "${SYSFS_ROOT}/class/power_supply/battery" "${SYSFS_ROOT}/class/power_supply"/*; do
-    [[ -d "${base}" ]] || continue
-    if [[ -w "${base}/charge_start_level" && -w "${base}/charge_stop_level" ]]; then
-      TARGET="${base}"
-      MODE="google"
-      break
-    fi
-  done
-
-  # Priority 2: Standard Linux power_supply charge_control_{start,end}_threshold
-  if [[ -z "${TARGET}" ]]; then
-    for base in "${SYSFS_ROOT}/class/power_supply/battery" "${SYSFS_ROOT}/class/power_supply"/*; do
-      [[ -d "${base}" ]] || continue
-      if [[ -w "${base}/charge_control_start_threshold" && -w "${base}/charge_control_end_threshold" ]]; then
-        TARGET="${base}"
-        MODE="linux_pair"
-        break
-      fi
-    done
-  fi
-  if [[ -z "${TARGET}" ]]; then
-    for base in "${SYSFS_ROOT}/class/power_supply/battery" "${SYSFS_ROOT}/class/power_supply"/*; do
-      [[ -d "${base}" ]] || continue
-      if [[ -w "${base}/charge_control_end_threshold" ]]; then
-        TARGET="${base}"
-        MODE="linux_end"
-        break
-      fi
-    done
-  fi
-
-  if [[ -z "${TARGET}" ]]; then
-    if (( attempt < RETRY_SECONDS )); then
-      LC_NUMERIC=C sleep "${RETRY_SLEEP}"
-    fi
-    continue
-  fi
-  FOUND_TARGET="${TARGET}"
-
-  if [[ "${MODE}" == "google" ]]; then
+  # Priority 2: Standard Linux power_supply charge_control_{start,end}_threshold (pair, then end-only)
+  if TARGET="$(find_charge_node charge_start_level charge_stop_level "${SYSFS_ROOT}/devices/platform/google,charger" "${SYSFS_ROOT}/class/power_supply/battery" "${SYSFS_ROOT}/class/power_supply"/*)"; then
+    FOUND_TARGET="${TARGET}"
     if apply_pair_thresholds "${TARGET}" "charge_start_level" "charge_stop_level"; then
       exit 0
     fi
-  elif [[ "${MODE}" == "linux_pair" ]]; then
+  elif TARGET="$(find_charge_node charge_control_start_threshold charge_control_end_threshold "${SYSFS_ROOT}/class/power_supply/battery" "${SYSFS_ROOT}/class/power_supply"/*)"; then
+    FOUND_TARGET="${TARGET}"
     if apply_pair_thresholds "${TARGET}" "charge_control_start_threshold" "charge_control_end_threshold"; then
       exit 0
     fi
-  elif [[ "${MODE}" == "linux_end" ]]; then
+  elif TARGET="$(find_charge_node "" charge_control_end_threshold "${SYSFS_ROOT}/class/power_supply/battery" "${SYSFS_ROOT}/class/power_supply"/*)"; then
+    FOUND_TARGET="${TARGET}"
     if apply_end_only_threshold "${TARGET}" "charge_control_end_threshold"; then
       exit 0
     fi

@@ -4,10 +4,7 @@
 from __future__ import annotations
 
 import base64
-import gzip
 import hashlib
-import importlib.machinery
-import importlib.util
 import io
 import json
 import os
@@ -16,51 +13,28 @@ import shutil
 import struct
 import subprocess
 import sys
-import tarfile
 import tempfile
 import unittest
 import unittest.mock
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+from tests._helpers import (  # noqa: E402
+    DTC_MINIMAL_FDT,
+    build_boot_v3_v4,
+    build_cpio_newc_gz as _make_cpio_newc,
+    build_dtbo,
+    build_vbmeta as _make_vbmeta,
+    build_vendor_boot,
+    load_script_module,
+    make_devinfo_bytes,
+    seed_legacy_migration_tree,
+    write_synthetic_boot_dir as _write_boot_dir,
+)
 
-
-def _load_module(name: str, path: pathlib.Path):
-    loader = importlib.machinery.SourceFileLoader(name, str(path))
-    spec = importlib.util.spec_from_file_location(name, path, loader=loader)
-    if spec is None or spec.loader is None:
-        raise RuntimeError(f"failed to load {path}")
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules[name] = mod
-    spec.loader.exec_module(mod)
-    return mod
-
-
-boot_ctl = _load_module("headless_boot_ctl", REPO_ROOT / "rootfs" / "overlay" / "usr" / "local" / "sbin" / "boot-ctl")
-apt_migrate = _load_module("headless_apt_migrate", REPO_ROOT / "packages" / "migrate" / "headless_apt_migrate.py")
-
-
-def _make_cpio_newc(files: dict[str, bytes]) -> bytes:
-    """Build a minimal valid SVR4 newc CPIO archive (gzip-compressed)."""
-    out = bytearray()
-
-    def _entry(name: str, data: bytes, mode: int, ino: int) -> None:
-        name_b = name.encode("ascii") + b"\x00"
-        hdr = (
-            f"070701{ino:08x}{mode:08x}{0:08x}{0:08x}{1:08x}{0:08x}"
-            f"{len(data):08x}{0:08x}{0:08x}{0:08x}{0:08x}{len(name_b):08x}{0:08x}"
-        ).encode("ascii")
-        out.extend(hdr)
-        out.extend(name_b)
-        while len(out) % 4:
-            out.append(0)
-        out.extend(data)
-        while len(out) % 4:
-            out.append(0)
-
-    for idx, (fname, fdata) in enumerate(files.items(), start=1):
-        _entry(fname, fdata, 0o100755, idx)
-    _entry("TRAILER!!!", b"", 0, 0)
-    return gzip.compress(bytes(out))
+boot_ctl = load_script_module(REPO_ROOT / "rootfs" / "overlay" / "usr" / "local" / "sbin" / "boot-ctl", "headless_boot_ctl")
+apt_migrate = load_script_module(REPO_ROOT / "packages" / "migrate" / "headless_apt_migrate.py", "headless_apt_migrate")
 
 
 def _make_minimal_boot_v4(
@@ -77,76 +51,66 @@ def _make_minimal_boot_v4(
         if kver:
             rd_files["etc/headless-kver"] = (kver + "\n").encode("ascii")
         ramdisk_bytes = _make_cpio_newc(rd_files)
-    hdr_size = 1584
-    hdr = bytearray(4096)
-    hdr[0:8] = b"ANDROID!"
-    struct.pack_into("<I", hdr, 8, len(kernel_bytes))
-    struct.pack_into("<I", hdr, 12, len(ramdisk_bytes))
-    struct.pack_into("<I", hdr, 16, 0)
-    struct.pack_into("<I", hdr, 20, hdr_size)
-    struct.pack_into("<I", hdr, 40, 4)  # header_version = 4
-    cmd_b = cmdline.encode("ascii")[:1535]
-    hdr[44 : 44 + len(cmd_b)] = cmd_b
-    k_padded = kernel_bytes + b"\x00" * ((4096 - (len(kernel_bytes) % 4096)) % 4096)
-    r_padded = ramdisk_bytes + b"\x00" * ((4096 - (len(ramdisk_bytes) % 4096)) % 4096) if ramdisk_bytes else b""
-    return bytes(hdr) + k_padded + r_padded
+    return build_boot_v3_v4(
+        header_version=4,
+        kernel_payload=kernel_bytes,
+        ramdisk_payload=ramdisk_bytes,
+        cmdline=cmdline,
+        os_val=0,
+    )
 
 
-def _make_minimal_vendor_boot_v4(cmdline: str = "console=tty0", ramdisk: bytes = b"") -> bytes:
+def _make_minimal_vendor_boot_v4(
+    cmdline: str = "console=tty0", ramdisk: bytes = b"", dtb: bytes | None = None
+) -> bytes:
     """Build a minimal valid Android vendor_boot Header v4 image (with valid base FDT DTB)."""
-    page = 4096
-    dtb = _make_minimal_fdt()
-    hdr = bytearray(page)
-    hdr[0:8] = b"VNDRBOOT"
-    struct.pack_into("<I", hdr, 8, 4)  # header_version = 4
-    struct.pack_into("<I", hdr, 12, page)
-    struct.pack_into("<I", hdr, 24, len(ramdisk))
-    cmd_b = cmdline.encode("ascii")[:2047]
-    hdr[28 : 28 + len(cmd_b)] = cmd_b
-    entry_size = 108
-    table_size = entry_size if ramdisk else 0
-    table_num = 1 if ramdisk else 0
-    struct.pack_into("<IIQ4I", hdr, 2096, 2128, len(dtb), 0x11F00000, table_size, table_num, entry_size, 0)
-    r_padded = ramdisk + b"\x00" * ((page - (len(ramdisk) % page)) % page) if ramdisk else b""
-    d_padded = dtb + b"\x00" * ((page - (len(dtb) % page)) % page)
-    if ramdisk:
-        table = bytearray(entry_size)
-        struct.pack_into("<3I", table, 0, len(ramdisk), 0, 3)
-        table[12:44] = b"dlkm".ljust(32, b"\x00")
-        t_padded = bytes(table) + b"\x00" * ((page - (len(table) % page)) % page)
-    else:
-        t_padded = b""
-    return bytes(hdr) + r_padded + d_padded + t_padded
-
-
-def _make_minimal_fdt() -> bytes:
-    """Return a real dtc-compiled minimal valid Flattened Device Tree (FDT) blob."""
-    return bytes.fromhex(
-        "d00dfeed00000048000000380000004800000028000000110000001000000000"
-        "0000000000000010000000000000000000000000000000000000000100000000"
-        "0000000200000009"
+    return build_vendor_boot(
+        header_version=4,
+        page_size=4096,
+        cmdline=cmdline,
+        bootconfig="",
+        dlkm_payload=ramdisk,
+        dtb_payload=DTC_MINIMAL_FDT if dtb is None else dtb,
     )
 
 
 def _make_minimal_dtbo() -> bytes:
-    """Build a minimal valid Android DTBO table with 1 valid FDT entry."""
-    fdt = _make_minimal_fdt()
-    hdr_size = 32
-    entry_size = 32
-    dt_offset = hdr_size + entry_size
-    total_size = dt_offset + len(fdt)
-    table_hdr = struct.pack(">IIIIIIII", 0xD7B7AB1E, total_size, hdr_size, entry_size, 1, hdr_size, 4096, 0)
-    entry = struct.pack(">IIIIIIII", len(fdt), dt_offset, 0, 0, 0, 0, 0, 0)
-    return table_hdr + entry + fdt
+    return build_dtbo(entry_count=1)
 
 
-def _make_vbmeta(flags: int = 2) -> bytes:
-    """Build a minimal valid AVB0 vbmeta header (flags=2 -> verification_disabled)."""
-    buf = bytearray(256)
-    buf[0:4] = b"AVB0"
-    struct.pack_into(">II", buf, 4, 1, 0)
-    struct.pack_into(">I", buf, 120, flags)
-    return bytes(buf)
+def _write_devinfo(base: pathlib.Path, ctx: boot_ctl.BootContext, *, active_slot: str = "a") -> tuple[pathlib.Path, bytes]:
+    devinfo_path = base / "parts" / "devinfo.bin"
+    bc = boot_ctl.bootctrl
+    if active_slot == "a":
+        s0 = (3, bc.DEVINFO_FLAG_ACTIVE | bc.DEVINFO_FLAG_SUCCESSFUL)
+        s1 = (3, bc.DEVINFO_FLAG_SUCCESSFUL)
+    else:
+        s0 = (3, bc.DEVINFO_FLAG_SUCCESSFUL)
+        s1 = (3, bc.DEVINFO_FLAG_ACTIVE | bc.DEVINFO_FLAG_SUCCESSFUL)
+    buf = make_devinfo_bytes(slot0=s0, slot1=s1, size=bc.DEVINFO_SIZE)
+    devinfo_path.write_bytes(buf)
+    ctx.bootctrl_device_path = devinfo_path
+    return devinfo_path, buf
+
+
+def _activate_devinfo_slot_b(devinfo_path: pathlib.Path) -> None:
+    bc = boot_ctl.bootctrl
+    buf = bytearray(devinfo_path.read_bytes())
+    buf[48], buf[49] = (3, bc.DEVINFO_FLAG_SUCCESSFUL)
+    buf[52], buf[53] = (3, bc.DEVINFO_FLAG_ACTIVE | bc.DEVINFO_FLAG_SUCCESSFUL)
+    devinfo_path.write_bytes(bytes(buf))
+
+
+def _stage_boot_dir(
+    ctx: boot_ctl.BootContext,
+    kver: str,
+    *,
+    device: str = "raven",
+    shell_mode: int = 0,
+) -> pathlib.Path:
+    (ctx.modules_dir / kver).mkdir(parents=True, exist_ok=True)
+    (ctx.modules_dir / kver / "modules.dep").write_text("", encoding="utf-8")
+    return _write_boot_dir(ctx.boot_store_dir / kver, device=device, kver=kver, shell_mode=shell_mode)
 
 
 def _setup_synthetic_phone(
@@ -238,69 +202,6 @@ def _setup_synthetic_phone(
     return ctx, part_map
 
 
-def _write_boot_dir(
-    dest: pathlib.Path,
-    *,
-    device: str = "raven",
-    kver: str = "6.1.145-headless",
-    kernel_payload: bytes = b"NEWKERNEL-V2",
-    cmdline: str = "console=tty0",
-    shell_mode: int = 0,
-    include_modules_tar: bool = False,
-) -> pathlib.Path:
-    dest.mkdir(parents=True, exist_ok=True)
-    boot_bytes = _make_minimal_boot_v4(
-        kernel_bytes=kernel_payload,
-        cmdline="headless.root_part=userdata" + (" headless.shell=1" if shell_mode else ""),
-        kver=kver,
-    )
-    vb_rd = (
-        _make_cpio_newc(
-            {
-                "lib/modules/modules.boot": b"ufs-exynos-gs.ko\n",
-                f"lib/modules/{kver}/modules.dep": b"ufs-exynos-gs.ko:\n",
-                f"lib/modules/{kver}/ufs-exynos-gs.ko": b"SYNTHETIC-KO",
-            }
-        )
-        if device in ("raven", "oriole", "rango")
-        else b""
-    )
-    vb_bytes = _make_minimal_vendor_boot_v4(cmdline=cmdline, ramdisk=vb_rd)
-    dtbo_bytes = _make_minimal_dtbo()
-
-    (dest / "boot.img").write_bytes(boot_bytes)
-    (dest / "vendor_boot.img").write_bytes(vb_bytes)
-    (dest / "dtbo.img").write_bytes(dtbo_bytes)
-    manifest = {
-        "schema_version": 1,
-        "device": device,
-        "kernel_release": kver,
-        "boot_header_version": 4,
-        "ramdisk_compression": "gzip",
-        "shell_mode": shell_mode,
-        "images": [
-            {"partition": "boot", "file": "boot.img", "size": len(boot_bytes)},
-            {"partition": "vendor_boot", "file": "vendor_boot.img", "size": len(vb_bytes)},
-            {"partition": "dtbo", "file": "dtbo.img", "size": len(dtbo_bytes)},
-        ],
-    }
-    (dest / "boot-manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
-
-    files_to_hash = ["boot.img", "vendor_boot.img", "dtbo.img", "boot-manifest.json"]
-    if include_modules_tar:
-        mod_tar = dest / f"modules-{kver}.tar.zst"
-        with tempfile.TemporaryDirectory() as td:
-            mroot = pathlib.Path(td) / "lib" / "modules" / kver
-            mroot.mkdir(parents=True)
-            (mroot / "modules.dep").write_text("# synthetic\n", encoding="utf-8")
-            subprocess.run(["tar", "--zstd", "-cf", str(mod_tar), "-C", td, "lib"], check=True)
-        files_to_hash.append(mod_tar.name)
-
-    sums = [f"{hashlib.sha256((dest / fn).read_bytes()).hexdigest()}  {fn}\n" for fn in files_to_hash]
-    (dest / "SHA256SUMS.txt").write_text("".join(sums), encoding="utf-8")
-    return dest
-
-
 class BootCtlTests(unittest.TestCase):
     def test_same_slot_flash_skip_if_matching_and_rollback(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -310,9 +211,7 @@ class BootCtlTests(unittest.TestCase):
             parts["boot_a"].write_bytes(orig_boot_a)
 
             new_kver = "6.1.145-headless"
-            (ctx.modules_dir / new_kver).mkdir(parents=True)
-            (ctx.modules_dir / new_kver / "modules.dep").write_text("", encoding="utf-8")
-            bdir = _write_boot_dir(ctx.boot_store_dir / new_kver, kver=new_kver)
+            bdir = _stage_boot_dir(ctx, new_kver)
 
             # 1. Flash same-slot and touch /var/run/reboot-required
             rc = boot_ctl.main(
@@ -357,13 +256,7 @@ class BootCtlTests(unittest.TestCase):
             )
             # Populate synthetic Pixel devinfo (slot a active+successful, slot b successful)
             # plus Pixel GS101 UFS boot_lun_enabled (1 = Boot LUN A / slot a).
-            devinfo_path = base / "parts" / "devinfo.bin"
-            buf = bytearray(boot_ctl.bootctrl.DEVINFO_SIZE)
-            struct.pack_into("<IHH", buf, 0, boot_ctl.bootctrl.DEVINFO_MAGIC, 3, 15)
-            buf[48], buf[49] = (3, boot_ctl.bootctrl.DEVINFO_FLAG_ACTIVE | boot_ctl.bootctrl.DEVINFO_FLAG_SUCCESSFUL)
-            buf[52], buf[53] = (3, boot_ctl.bootctrl.DEVINFO_FLAG_SUCCESSFUL)
-            devinfo_path.write_bytes(bytes(buf))
-            ctx.bootctrl_device_path = devinfo_path
+            devinfo_path, buf = _write_devinfo(base, ctx)
 
             lun_path = ctx.sysfs_dir / "devices" / "platform" / "14700000.ufs" / "pixel" / "boot_lun_enabled"
             lun_path.parent.mkdir(parents=True, exist_ok=True)
@@ -384,9 +277,7 @@ class BootCtlTests(unittest.TestCase):
 
             (ctx.root_dir / "etc" / "apt" / "apt.conf.d").mkdir(parents=True, exist_ok=True)
             new_kver = "6.1.145-headless"
-            (ctx.modules_dir / new_kver).mkdir(parents=True)
-            (ctx.modules_dir / new_kver / "modules.dep").write_text("", encoding="utf-8")
-            bdir = _write_boot_dir(ctx.boot_store_dir / new_kver, kver=new_kver)
+            bdir = _stage_boot_dir(ctx, new_kver)
 
             rc = boot_ctl.main(
                 ["flash", "--boot-dir", str(bdir), "--slot-policy", "inactive-ab", "--touch-reboot-required"],
@@ -425,9 +316,7 @@ class BootCtlTests(unittest.TestCase):
             base = pathlib.Path(td)
             ctx, _parts = _setup_synthetic_phone(base, battery_cap=8)
             new_kver = "6.1.145-headless"
-            (ctx.modules_dir / new_kver).mkdir(parents=True)
-            (ctx.modules_dir / new_kver / "modules.dep").write_text("", encoding="utf-8")
-            bdir = _write_boot_dir(ctx.boot_store_dir / new_kver, kver=new_kver)
+            bdir = _stage_boot_dir(ctx, new_kver)
 
             # Low battery blocks flash (with exact battery error, not boot-image error)
             args = boot_ctl.build_parser().parse_args(["flash", "--boot-dir", str(bdir)])
@@ -455,9 +344,7 @@ class BootCtlTests(unittest.TestCase):
             parts["vendor_boot_a"].write_bytes(orig_vb_a)
 
             new_kver = "6.1.145-headless"
-            (ctx.modules_dir / new_kver).mkdir(parents=True)
-            (ctx.modules_dir / new_kver / "modules.dep").write_text("", encoding="utf-8")
-            bdir = _write_boot_dir(ctx.boot_store_dir / new_kver, kver=new_kver)
+            bdir = _stage_boot_dir(ctx, new_kver)
 
             def _corrupt_then_fail_on_vendor_boot(part_path: pathlib.Path, _off: int, _n: int) -> None:
                 if part_path.name == "vendor_boot_a.bin":
@@ -518,9 +405,7 @@ class BootCtlTests(unittest.TestCase):
             # Same-slot flash stages 6.1.145 onto active slot while still running 6.1.140 ->
             # BOTH 6.1.140 (running + backup) and 6.1.145 (flashed on active slot) must be protected!
             new_kver = "6.1.145-headless"
-            (ctx.modules_dir / new_kver).mkdir(parents=True)
-            (ctx.modules_dir / new_kver / "modules.dep").write_text("", encoding="utf-8")
-            bdir = _write_boot_dir(ctx.boot_store_dir / new_kver, kver=new_kver)
+            bdir = _stage_boot_dir(ctx, new_kver)
             self.assertEqual(boot_ctl.main(["flash", "--boot-dir", str(bdir)], ctx=ctx), 0)
             self.assertEqual(boot_ctl.main(["check-removable", new_kver], ctx=ctx), 1)
             # ALPM PreTransaction hook guard blocks removing protected kernel and allows unused one
@@ -557,13 +442,7 @@ class BootCtlTests(unittest.TestCase):
                 active_slot="a",
                 bootctrl_backend="devinfo",
             )
-            devinfo_path = base / "parts" / "devinfo.bin"
-            buf = bytearray(boot_ctl.bootctrl.DEVINFO_SIZE)
-            struct.pack_into("<IHH", buf, 0, boot_ctl.bootctrl.DEVINFO_MAGIC, 3, 15)
-            buf[48], buf[49] = (3, boot_ctl.bootctrl.DEVINFO_FLAG_ACTIVE | boot_ctl.bootctrl.DEVINFO_FLAG_SUCCESSFUL)
-            buf[52], buf[53] = (3, boot_ctl.bootctrl.DEVINFO_FLAG_SUCCESSFUL)
-            devinfo_path.write_bytes(bytes(buf))
-            ctx.bootctrl_device_path = devinfo_path
+            devinfo_path, buf = _write_devinfo(base, ctx)
 
             # Populate slot a with running K1 and slot b with valid headless-phone K1 so slot b
             # would otherwise be an eligible rollback target!
@@ -573,11 +452,8 @@ class BootCtlTests(unittest.TestCase):
 
             k2 = "6.1.145-headless"
             k3 = "6.1.150-headless"
-            for kv in (k2, k3):
-                (ctx.modules_dir / kv).mkdir(parents=True)
-                (ctx.modules_dir / kv / "modules.dep").write_text("", encoding="utf-8")
-            bdir2 = _write_boot_dir(ctx.boot_store_dir / k2, kver=k2)
-            bdir3 = _write_boot_dir(ctx.boot_store_dir / k3, kver=k3)
+            bdir2 = _stage_boot_dir(ctx, k2)
+            bdir3 = _stage_boot_dir(ctx, k3)
 
             # 1. First same-slot flash stages K2; next flash K3 must reject across same-slot, auto, AND inactive-ab!
             self.assertEqual(boot_ctl.main(["flash", "--boot-dir", str(bdir2), "--slot-policy", "same-slot"], ctx=ctx), 0)
@@ -733,10 +609,7 @@ class BootCtlTests(unittest.TestCase):
             # 3c4b. Unconfirmed cancelling_pending rollback (b -> a) MUST persist pre-write intent via on_before_write,
             #       block same-boot flash AND same-boot rollback retry (never reactivating b!), and post-reboot
             #       reconcile as status='rolled-back' (not 'switched')!
-            buf_pending_cancel = bytearray(devinfo_path.read_bytes())
-            buf_pending_cancel[48], buf_pending_cancel[49] = (3, boot_ctl.bootctrl.DEVINFO_FLAG_SUCCESSFUL)
-            buf_pending_cancel[52], buf_pending_cancel[53] = (3, boot_ctl.bootctrl.DEVINFO_FLAG_ACTIVE | boot_ctl.bootctrl.DEVINFO_FLAG_SUCCESSFUL)
-            devinfo_path.write_bytes(bytes(buf_pending_cancel))
+            _activate_devinfo_slot_b(devinfo_path)
             intent_seen_before_write = False
             with unittest.mock.patch.object(boot_ctl.bootctrl, "set_active_slot", side_effect=_fail_unconfirmed_switch):
                 self.assertEqual(boot_ctl.main(["rollback"], ctx=ctx), 1)
@@ -806,10 +679,7 @@ class BootCtlTests(unittest.TestCase):
 
             # 3d. Explicit rollback --backup MUST still reject when a pending A/B switch is active or devinfo is corrupt!
             # Mark slot b active in devinfo while running slot a (pending A/B switch)
-            buf_pending = bytearray(devinfo_path.read_bytes())
-            buf_pending[48], buf_pending[49] = (3, boot_ctl.bootctrl.DEVINFO_FLAG_SUCCESSFUL)
-            buf_pending[52], buf_pending[53] = (3, boot_ctl.bootctrl.DEVINFO_FLAG_ACTIVE | boot_ctl.bootctrl.DEVINFO_FLAG_SUCCESSFUL)
-            devinfo_path.write_bytes(bytes(buf_pending))
+            _activate_devinfo_slot_b(devinfo_path)
             self.assertEqual(boot_ctl.main(["rollback", "--backup", latest_bak, "--dry-run"], ctx=ctx), 1)
             # Corrupt devinfo -> unresolved bootctrl MUST reject rollback --backup
             devinfo_path.write_bytes(b"\x00" * boot_ctl.bootctrl.DEVINFO_SIZE)
@@ -840,24 +710,15 @@ class BootCtlTests(unittest.TestCase):
                 active_slot="a",
                 bootctrl_backend="devinfo",
             )
-            devinfo_path = base / "parts" / "devinfo.bin"
-            buf = bytearray(boot_ctl.bootctrl.DEVINFO_SIZE)
-            struct.pack_into("<IHH", buf, 0, boot_ctl.bootctrl.DEVINFO_MAGIC, 3, 15)
-            buf[48], buf[49] = (3, boot_ctl.bootctrl.DEVINFO_FLAG_ACTIVE | boot_ctl.bootctrl.DEVINFO_FLAG_SUCCESSFUL)
-            buf[52], buf[53] = (3, boot_ctl.bootctrl.DEVINFO_FLAG_SUCCESSFUL)
-            devinfo_path.write_bytes(bytes(buf))
-            ctx.bootctrl_device_path = devinfo_path
+            devinfo_path, buf = _write_devinfo(base, ctx)
 
             k1_boot = _make_minimal_boot_v4(cmdline="headless.root_part=userdata", kver="6.1.140-headless")
             parts["boot_a"].write_bytes(k1_boot + b"\x00" * (65536 - len(k1_boot)))
             parts["boot_b"].write_bytes(k1_boot + b"\x00" * (65536 - len(k1_boot)))
 
             k2, k3 = "6.1.145-headless", "6.1.150-headless"
-            for kv in (k2, k3):
-                (ctx.modules_dir / kv).mkdir(parents=True)
-                (ctx.modules_dir / kv / "modules.dep").write_text("", encoding="utf-8")
-            bdir2 = _write_boot_dir(ctx.boot_store_dir / k2, kver=k2)
-            bdir3 = _write_boot_dir(ctx.boot_store_dir / k3, kver=k3)
+            bdir2 = _stage_boot_dir(ctx, k2)
+            bdir3 = _stage_boot_dir(ctx, k3)
 
             # Create two same-slot backups (seq=1 then seq=2 across a simulated reboot)
             self.assertEqual(boot_ctl.main(["flash", "--boot-dir", str(bdir2), "--slot-policy", "same-slot"], ctx=ctx), 0)
@@ -897,10 +758,7 @@ class BootCtlTests(unittest.TestCase):
             # 3. Cancelling a pending inactive-ab switch when last-update.json still holds an older same-slot record
             #    MUST write policy='inactive-ab', status='rolled-back' (NOT the same-slot record), so a follow-up
             #    `boot-ctl rollback` refuses with 'already rolled back' instead of restoring a same-slot backup!
-            buf_pend = bytearray(buf)
-            buf_pend[48], buf_pend[49] = (3, boot_ctl.bootctrl.DEVINFO_FLAG_SUCCESSFUL)
-            buf_pend[52], buf_pend[53] = (3, boot_ctl.bootctrl.DEVINFO_FLAG_ACTIVE | boot_ctl.bootctrl.DEVINFO_FLAG_SUCCESSFUL)
-            devinfo_path.write_bytes(bytes(buf_pend))
+            _activate_devinfo_slot_b(devinfo_path)
             (ctx.state_dir / "pending-update.json").write_text(
                 json.dumps({"schema_version": 1, "policy": "inactive-ab", "from_slot": "a", "to_slot": "b", "status": "switched"}),
                 encoding="utf-8",
@@ -921,9 +779,7 @@ class BootCtlTests(unittest.TestCase):
             base = pathlib.Path(td)
             ctx, parts = _setup_synthetic_phone(base, running_kver="6.1.140-headless")
             new_kver = "6.1.145-headless"
-            (ctx.modules_dir / new_kver).mkdir(parents=True)
-            (ctx.modules_dir / new_kver / "modules.dep").write_text("", encoding="utf-8")
-            bdir = _write_boot_dir(ctx.boot_store_dir / new_kver, kver=new_kver)
+            bdir = _stage_boot_dir(ctx, new_kver)
             self.assertEqual(boot_ctl.main(["flash", "--boot-dir", str(bdir)], ctx=ctx), 0)
 
             backups = boot_ctl.list_backups(ctx)
@@ -965,9 +821,7 @@ class BootCtlTests(unittest.TestCase):
             base = pathlib.Path(td)
             ctx, _parts = _setup_synthetic_phone(base)
             new_kver = "6.1.145-headless"
-            (ctx.modules_dir / new_kver).mkdir(parents=True)
-            (ctx.modules_dir / new_kver / "modules.dep").write_text("", encoding="utf-8")
-            bdir = _write_boot_dir(ctx.boot_store_dir / new_kver, kver=new_kver, shell_mode=1)
+            bdir = _stage_boot_dir(ctx, new_kver, shell_mode=1)
             args = boot_ctl.build_parser().parse_args(["flash", "--boot-dir", str(bdir)])
             args.json = False
             with self.assertRaises(boot_ctl.BootCtlError) as cm_shell:
@@ -1013,6 +867,473 @@ class BootCtlTests(unittest.TestCase):
                 ["20261226T000003Z-0003-k3", "20261226T000004Z-0004-k4"],
             )
 
+    def test_xun_keeps_stock_vendor_boot_and_shim_cmdline_bug257(self) -> None:
+        """BUG257: xun (BOOT_SHIM + init_boot, no vendor_boot/dtbo) validates outer/inner headers, DTB initrd range, and bootargs."""
+        from tests._helpers import build_boot_shim_kernel
+
+        def _make_arm64_kernel(size: int = 128, *, valid_magic: bool = True) -> bytes:
+            kern = bytearray(size)
+            if valid_magic and size >= 64:
+                struct.pack_into("<Q", kern, 16, size)
+                kern[0x38:0x3C] = b"ARM\x64"
+            return bytes(kern)
+
+        def _make_headless_rd(kver: str, *, extra_note: str = "") -> bytes:
+            rd_files = {
+                "init": (
+                    f"#!/bin/sh\n# headless-phone Stage 1 initramfs {extra_note}\n"
+                    "# headless.root_part=userdata\nexec switch_root /mnt /sbin/init\n"
+                ).encode("ascii"),
+                "etc/headless-kver": (kver + "\n").encode("ascii"),
+            }
+            return _make_cpio_newc(rd_files)
+
+        with tempfile.TemporaryDirectory() as td:
+            base = pathlib.Path(td)
+            ctx, parts = _setup_synthetic_phone(base, device="xun", running_kver="7.3.8")
+            (ctx.root_dir / "etc" / "headless-phone" / "device.conf").write_text(
+                "DEVICE_CODENAME=xun\nDEVICE_NAME=Redmi Pad SE\nDEVICE_SOC=sm6225\n"
+                "BOOT_HEADER_VERSION=4\nHAS_INIT_BOOT=1\nHAS_VENDOR_BOOT=0\n"
+                "HAS_VENDOR_KERNEL_BOOT=0\nHAS_DTBO=0\nBOOT_SHIM=devices/xun/shim\n"
+                "AVB_HASH_FOOTER=0\nIS_AB_DEVICE=1\n",
+                encoding="utf-8",
+            )
+            part_dir = base / "parts"
+            for slot in ("a", "b"):
+                ib_p = part_dir / f"init_boot_{slot}.bin"
+                ib_p.write_bytes(b"\x00" * 65536)
+                parts[f"init_boot_{slot}"] = ib_p
+
+            new_kver = "7.3.9"
+            (ctx.modules_dir / new_kver).mkdir(parents=True)
+            (ctx.modules_dir / new_kver / "modules.dep").write_text("", encoding="utf-8")
+            generic_rd = _make_headless_rd(new_kver)
+
+            def _make_xun_bdir(
+                name: str,
+                bootargs: str,
+                *,
+                shell_mode: int = 0,
+                embedded_kernel: bytes | None = None,
+                embedded_initrd: bytes | None = None,
+                overlap_initrd: bool = False,
+                valid_outer_magic: bool = True,
+                include_initrd_props: bool = True,
+                initrd_end_delta: int = 0,
+                initrd_end_4byte: bool = False,
+                rd_off_delta: int = 0,
+                pad_initrd_16: bool = True,
+            ) -> pathlib.Path:
+                bdir = ctx.boot_store_dir / name
+                bdir.mkdir(parents=True, exist_ok=True)
+                shim_rd = generic_rd if embedded_initrd is None else embedded_initrd
+                boot_bytes = _make_minimal_boot_v4(
+                    kernel_bytes=build_boot_shim_kernel(
+                        bootargs,
+                        embedded_kernel=embedded_kernel,
+                        embedded_initrd=shim_rd,
+                        overlap_initrd=overlap_initrd,
+                        valid_outer_magic=valid_outer_magic,
+                        include_initrd_props=include_initrd_props,
+                        initrd_end_delta=initrd_end_delta,
+                        initrd_end_4byte=initrd_end_4byte,
+                        rd_off_delta=rd_off_delta,
+                        pad_initrd_16=pad_initrd_16,
+                    ),
+                    ramdisk_bytes=b"",
+                    cmdline="",
+                )
+                ib_bytes = _make_minimal_boot_v4(kernel_bytes=b"", ramdisk_bytes=generic_rd)
+                (bdir / "boot.img").write_bytes(boot_bytes)
+                (bdir / "init_boot.img").write_bytes(ib_bytes)
+                manifest = {
+                    "schema_version": 1,
+                    "device": "xun",
+                    "kernel_release": new_kver,
+                    "boot_header_version": 4,
+                    "ramdisk_compression": "gzip",
+                    "shell_mode": shell_mode,
+                    "images": [
+                        {"partition": "boot", "file": "boot.img", "size": len(boot_bytes)},
+                        {"partition": "init_boot", "file": "init_boot.img", "size": len(ib_bytes)},
+                    ],
+                }
+                (bdir / "boot-manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+                sums = [
+                    f"{hashlib.sha256((bdir / fn).read_bytes()).hexdigest()}  {fn}\n"
+                    for fn in ("boot.img", "init_boot.img", "boot-manifest.json")
+                ]
+                (bdir / "SHA256SUMS.txt").write_text("".join(sums), encoding="utf-8")
+                return bdir
+
+            # 1. Valid xun boot+init_boot bundle passes dry-run!
+            ok_dir = _make_xun_bdir("xun-ok", "console=ttyMSM0 headless.root_part=userdata")
+            self.assertEqual(boot_ctl.main(["flash", "--boot-dir", str(ok_dir), "--dry-run"], ctx=ctx), 0)
+
+            # 2. SHIM DTB setting headless.shell=1 is refused unless --allow-shell-mode is passed!
+            shell_dir = _make_xun_bdir("xun-shell", "headless.root_part=userdata headless.shell=1")
+            args_sh = boot_ctl.build_parser().parse_args(["flash", "--boot-dir", str(shell_dir), "--dry-run"])
+            args_sh.json = False
+            with self.assertRaisesRegex(boot_ctl.BootCtlError, "shell"):
+                boot_ctl.cmd_flash(ctx, args_sh)
+            self.assertEqual(
+                boot_ctl.main(["flash", "--boot-dir", str(shell_dir), "--allow-shell-mode", "--dry-run"], ctx=ctx),
+                0,
+            )
+
+            # 3. SHIM DTB missing headless.root_part= is refused!
+            noroot_dir = _make_xun_bdir("xun-noroot", "console=ttyMSM0")
+            args_nr = boot_ctl.build_parser().parse_args(["flash", "--boot-dir", str(noroot_dir), "--dry-run"])
+            args_nr.json = False
+            with self.assertRaisesRegex(boot_ctl.BootCtlError, "headless.root_part"):
+                boot_ctl.cmd_flash(ctx, args_nr)
+
+            # 4. Broken outer header, missing/4-byte DTB initrd props, bad initrd-end, or unaligned initrd offset/size fail!
+            for tag, kwargs, pat in (
+                ("no-outer-magic", {"valid_outer_magic": False}, "outer header missing Linux arm64"),
+                ("no-initrd-props", {"include_initrd_props": False}, "linux,initrd-start"),
+                ("4byte-initrd-end", {"initrd_end_4byte": True}, r"linux,initrd-end.*expected 8"),
+                ("bad-initrd-end", {"initrd_end_delta": 16}, "initrd range"),
+                ("unaligned-rd-off", {"rd_off_delta": 1}, r"initrd offset.*16-byte aligned"),
+                (
+                    "unaligned-rd",
+                    {
+                        "embedded_initrd": generic_rd + b"\x00" * ((16 - len(generic_rd) % 16) % 16 + 1),
+                        "pad_initrd_16": False,
+                    },
+                    "16-byte aligned",
+                ),
+            ):
+                bad_dir = _make_xun_bdir(f"xun-{tag}", "headless.root_part=userdata", **kwargs)
+                args_bad = boot_ctl.build_parser().parse_args(["flash", "--boot-dir", str(bad_dir), "--dry-run"])
+                args_bad.json = False
+                with self.assertRaisesRegex(boot_ctl.BootCtlError, pat, msg=tag):
+                    boot_ctl.cmd_flash(ctx, args_bad)
+
+            # 5. Empty or zeroed embedded kernel fails preflight!
+            empty_k_dir = _make_xun_bdir(
+                "xun-empty-kern", "headless.root_part=userdata", embedded_kernel=b""
+            )
+            args_ek = boot_ctl.build_parser().parse_args(["flash", "--boot-dir", str(empty_k_dir), "--dry-run"])
+            args_ek.json = False
+            with self.assertRaisesRegex(boot_ctl.BootCtlError, "embedded kernel"):
+                boot_ctl.cmd_flash(ctx, args_ek)
+
+            zero_k_dir = _make_xun_bdir(
+                "xun-zero-kern",
+                "headless.root_part=userdata",
+                embedded_kernel=_make_arm64_kernel(128, valid_magic=False),
+            )
+            args_zk = boot_ctl.build_parser().parse_args(["flash", "--boot-dir", str(zero_k_dir), "--dry-run"])
+            args_zk.json = False
+            with self.assertRaisesRegex(boot_ctl.BootCtlError, "arm64 Image magic"):
+                boot_ctl.cmd_flash(ctx, args_zk)
+
+            # 6. Empty/zeroed or mismatched embedded initrd fails preflight!
+            empty_rd_dir = _make_xun_bdir(
+                "xun-empty-rd", "headless.root_part=userdata", embedded_initrd=b""
+            )
+            args_erd = boot_ctl.build_parser().parse_args(["flash", "--boot-dir", str(empty_rd_dir), "--dry-run"])
+            args_erd.json = False
+            with self.assertRaisesRegex(boot_ctl.BootCtlError, "embedded initrd"):
+                boot_ctl.cmd_flash(ctx, args_erd)
+
+            zero_rd_dir = _make_xun_bdir(
+                "xun-zero-rd", "headless.root_part=userdata", embedded_initrd=b"\x00" * 128
+            )
+            args_zrd = boot_ctl.build_parser().parse_args(["flash", "--boot-dir", str(zero_rd_dir), "--dry-run"])
+            args_zrd.json = False
+            with self.assertRaisesRegex(boot_ctl.BootCtlError, "embedded initrd"):
+                boot_ctl.cmd_flash(ctx, args_zrd)
+
+            mismatch_rd_dir = _make_xun_bdir(
+                "xun-mismatch-rd",
+                "headless.root_part=userdata",
+                embedded_initrd=_make_headless_rd(new_kver, extra_note="different"),
+            )
+            args_mrd = boot_ctl.build_parser().parse_args(["flash", "--boot-dir", str(mismatch_rd_dir), "--dry-run"])
+            args_mrd.json = False
+            with self.assertRaisesRegex(boot_ctl.BootCtlError, "does not match init_boot.img"):
+                boot_ctl.cmd_flash(ctx, args_mrd)
+
+            # 7. Overlapping embedded spans fail preflight!
+            overlap_dir = _make_xun_bdir(
+                "xun-overlap", "headless.root_part=userdata", overlap_initrd=True
+            )
+            args_ov = boot_ctl.build_parser().parse_args(["flash", "--boot-dir", str(overlap_dir), "--dry-run"])
+            args_ov.json = False
+            with self.assertRaisesRegex(boot_ctl.BootCtlError, "overlapping"):
+                boot_ctl.cmd_flash(ctx, args_ov)
+
+    def test_avb_original_image_size_bounded_verification_bug258(self) -> None:
+        """BUG258: boot-ctl must reject AVB-footered images whose declared sections spill past original_image_size."""
+        if str(REPO_ROOT / "tools") not in sys.path:
+            sys.path.insert(0, str(REPO_ROOT / "tools"))
+        import avb_footer  # noqa: E402
+        from tests import test_avb_footer as _taf  # noqa: E402
+
+        with tempfile.TemporaryDirectory() as td:
+            base = pathlib.Path(td)
+            ctx, parts = _setup_synthetic_phone(base, device="pdx223", running_kver="7.3.8")
+            (ctx.root_dir / "etc" / "headless-phone" / "device.conf").write_text(
+                "DEVICE_CODENAME=pdx223\nDEVICE_NAME=Xperia 1 IV\nDEVICE_SOC=sm8450\n"
+                "BOOT_HEADER_VERSION=4\nHAS_INIT_BOOT=0\nHAS_VENDOR_BOOT=1\n"
+                "HAS_VENDOR_KERNEL_BOOT=0\nHAS_DTBO=1\nAVB_HASH_FOOTER=1\nIS_AB_DEVICE=1\n",
+                encoding="utf-8",
+            )
+            part_sz = 131072
+            for pname in ("boot", "vendor_boot", "dtbo"):
+                parts[f"{pname}_a"].write_bytes(b"\x00" * part_sz)
+                parts[f"{pname}_b"].write_bytes(b"\x00" * part_sz)
+
+            new_kver = "7.3.9"
+            bdir = _stage_boot_dir(ctx, new_kver, device="pdx223")
+            # Supply pdx223-valid base DTB (/__symbols__/{firmware,arch_timer,tlmm}) + matching DTBO overlay
+            (bdir / "vendor_boot.img").write_bytes(
+                _make_minimal_vendor_boot_v4(cmdline="console=tty0", ramdisk=b"", dtb=_taf.DTC_PDX223_BASE_FDT)
+            )
+            _taf._make_minimal_dtbo(bdir / "dtbo.img", entry_count=1, payload=_taf.DTC_PDX223_OVERLAY_FDT)
+            for pname, fname in (("boot", "boot.img"), ("vendor_boot", "vendor_boot.img"), ("dtbo", "dtbo.img")):
+                avb_footer.add_hash_footer(image_path=bdir / fname, partition_name=pname, partition_size=part_sz)
+
+            def _refresh_manifest_and_sums() -> None:
+                mpath = bdir / "boot-manifest.json"
+                mdata = json.loads(mpath.read_text(encoding="utf-8"))
+                for ent in mdata["images"]:
+                    ent["size"] = (bdir / ent["file"]).stat().st_size
+                mpath.write_text(json.dumps(mdata, indent=2) + "\n", encoding="utf-8")
+                sums = [
+                    f"{hashlib.sha256((bdir / fn).read_bytes()).hexdigest()}  {fn}\n"
+                    for fn in ("boot.img", "vendor_boot.img", "dtbo.img", "boot-manifest.json")
+                ]
+                (bdir / "SHA256SUMS.txt").write_text("".join(sums), encoding="utf-8")
+
+            _refresh_manifest_and_sums()
+            self.assertEqual(boot_ctl.main(["flash", "--boot-dir", str(bdir), "--dry-run"], ctx=ctx), 0)
+
+            # Forge boot.img: AVBf hashes only the 4096-byte header (original_image_size=4096),
+            # while unhashed kernel + valid headless-phone ramdisk sit at 4096..12288 and AVB0 vbmeta
+            # sits at 32768. Unbounded inspection + raw verify_avb_hash_footer BOTH pass; ONLY
+            # original_image_size-bounded parsing catches the unhashed payload!
+            orig_boot = _make_minimal_boot_v4(cmdline="headless.root_part=userdata", kver=new_kver)
+            forged_path = bdir / "boot.img"
+            forged_path.write_bytes(orig_boot[:4096])
+            avb_meta = avb_footer.add_hash_footer(image_path=forged_path, partition_name="boot", partition_size=part_sz)
+            raw_forged = bytearray(forged_path.read_bytes())
+            old_vb_off = int(avb_meta["vbmeta_offset"])
+            vb_sz = int(avb_meta["vbmeta_size"])
+            vb_blob = bytes(raw_forged[old_vb_off : old_vb_off + vb_sz])
+            new_vb_off = 32768
+            raw_forged[4096 : len(orig_boot)] = orig_boot[4096:]
+            raw_forged[new_vb_off : new_vb_off + vb_sz] = vb_blob
+            struct.pack_into("!Q", raw_forged, len(raw_forged) - 64 + 20, new_vb_off)
+            forged_path.write_bytes(bytes(raw_forged))
+            _refresh_manifest_and_sums()
+
+            # Confirm raw AVB hash footer alone succeeds while boot-ctl rejects it via bounded verification!
+            avb_footer.verify_hash_footer(image_path=forged_path, expected_partition="boot", expected_partition_size=part_sz)
+            args = boot_ctl.build_parser().parse_args(["flash", "--boot-dir", str(bdir), "--dry-run"])
+            args.json = False
+            with self.assertRaisesRegex(boot_ctl.BootCtlError, r"truncated"):
+                boot_ctl.cmd_flash(ctx, args)
+
+    def test_battery_gate_range_and_dual_battery_backfill_bug259(self) -> None:
+        """BUG259: check_battery_gate validates 0..100 capacity, supports dual_battery/maxfg backfill, and handles batteryless."""
+        with tempfile.TemporaryDirectory() as td:
+            base = pathlib.Path(td)
+            ctx, _ = _setup_synthetic_phone(base, battery_cap=80, battery_uv=4_100_000)
+            ps = ctx.sysfs_dir / "class" / "power_supply"
+            bat = ps / "battery"
+
+            # 1. Out-of-range capacity (255 or -1) must fail closed!
+            for bad_cap in ("255", "-1"):
+                (bat / "capacity").write_text(f"{bad_cap}\n", encoding="utf-8")
+                res = boot_ctl.check_battery_gate(ctx)
+                self.assertFalse(res["ok"], f"expected failure for capacity={bad_cap}")
+                self.assertIsNone(res["capacity"])
+
+            # 2. Dual-battery + typeless maxfg backfill: primary dual_battery has capacity=60 (no voltage/status),
+            #    typeless maxfg supplies voltage_now=4150000 & status=Charging (and low capacity=5 that MUST NOT override primary!).
+            shutil.rmtree(bat)
+            dual = ps / "dual_battery"
+            dual.mkdir()
+            (dual / "type").write_text("Battery\n", encoding="utf-8")
+            (dual / "present").write_text("1\n", encoding="utf-8")
+            (dual / "capacity").write_text("60\n", encoding="utf-8")
+            maxfg = ps / "maxfg"
+            maxfg.mkdir()
+            (maxfg / "voltage_now").write_text("4150000\n", encoding="utf-8")
+            (maxfg / "status").write_text("Charging\n", encoding="utf-8")
+            (maxfg / "capacity").write_text("5\n", encoding="utf-8")
+            res_bf = boot_ctl.check_battery_gate(ctx)
+            self.assertTrue(res_bf["ok"], res_bf["reason"])
+            self.assertEqual(res_bf["capacity"], 60)
+            self.assertEqual(res_bf["voltage_uv"], 4_150_000)
+            self.assertEqual(res_bf["status"], "Charging")
+
+            # Low primary capacity=5 MUST NOT be overridden by higher secondary maxfg capacity=80!
+            (dual / "capacity").write_text("5\n", encoding="utf-8")
+            (maxfg / "capacity").write_text("80\n", encoding="utf-8")
+            res_low = boot_ctl.check_battery_gate(ctx)
+            self.assertFalse(res_low["ok"])
+            self.assertEqual(res_low["capacity"], 5)
+
+            # 3. Batteryless (present=0) passes; invalid present=bogus fails closed!
+            shutil.rmtree(maxfg)
+            (dual / "present").write_text("0\n", encoding="utf-8")
+            res_zero = boot_ctl.check_battery_gate(ctx)
+            self.assertTrue(res_zero["ok"])
+            self.assertEqual(res_zero["present"], 0)
+
+            (dual / "present").write_text("bogus\n", encoding="utf-8")
+            res_badp = boot_ctl.check_battery_gate(ctx)
+            self.assertFalse(res_badp["ok"])
+
+    def test_battery_gate_mixed_present_zero_and_unreadable_present_one_fails_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = pathlib.Path(td)
+            ctx, _ = _setup_synthetic_phone(base, battery_cap=80, battery_uv=4_100_000)
+            ps = ctx.sysfs_dir / "class" / "power_supply"
+            bat = ps / "battery"
+            (bat / "present").write_text("0\n", encoding="utf-8")
+
+            maxfg = ps / "maxfg"
+            maxfg.mkdir()
+            (maxfg / "present").write_text("1\n", encoding="utf-8")
+            (maxfg / "capacity").write_text("bad\n", encoding="utf-8")
+            (maxfg / "voltage_now").write_text("bad\n", encoding="utf-8")
+
+            res = boot_ctl.check_battery_gate(ctx)
+            self.assertFalse(res["ok"])
+            self.assertEqual(res["source"], "maxfg")
+
+            # Unreadable present on secondary supply must also fail closed instead of treating battery(present=0) as batteryless
+            (maxfg / "present").write_text("bogus\n", encoding="utf-8")
+            res_bad_pres = boot_ctl.check_battery_gate(ctx)
+            self.assertFalse(res_bad_pres["ok"])
+            self.assertEqual(res_bad_pres["source"], "maxfg")
+
+            # Only when EVERY supply reports present=0 is the device treated as batteryless
+            (maxfg / "present").write_text("0\n", encoding="utf-8")
+            res_all_zero = boot_ctl.check_battery_gate(ctx)
+            self.assertTrue(res_all_zero["ok"])
+            self.assertEqual(res_all_zero["present"], 0)
+
+    def test_parse_sha256sums_rejects_conflicting_duplicates_bug260(self) -> None:
+        """BUG260: parse_sha256sums rejects conflicting duplicate filenames and accepts identical ones."""
+        h1 = "a" * 64
+        h2 = "b" * 64
+        self.assertEqual(boot_ctl.parse_sha256sums(f"{h1}  boot.img\n{h1}  boot.img\n"), {"boot.img": h1})
+
+        with self.assertRaisesRegex(boot_ctl.BootCtlError, "conflicting duplicate"):
+            boot_ctl.parse_sha256sums(f"{h1}  boot.img\n{h2}  boot.img\n")
+
+    def test_critical_write_lock_cleanup_and_sig_ign_bug308(self) -> None:
+        """BUG308: _critical_write_lock cleans up fd & raises BootCtlError on flock OSError; _defer_termination_signals preserves SIG_IGN."""
+        if os.name != "posix":
+            return
+        import signal
+
+        with tempfile.TemporaryDirectory() as td:
+            ctx, _ = _setup_synthetic_phone(pathlib.Path(td))
+            opened_fds: list[int] = []
+            real_open = os.open
+
+            def _track_open(*args: object, **kwargs: object) -> int:
+                fd = real_open(*args, **kwargs)
+                opened_fds.append(fd)
+                return fd
+
+            with (
+                unittest.mock.patch.object(os, "open", side_effect=_track_open),
+                unittest.mock.patch.object(boot_ctl.fcntl, "flock", side_effect=OSError("EIO simulated flock")),
+            ):
+                with self.assertRaisesRegex(boot_ctl.BootCtlError, "unable to acquire"):
+                    with boot_ctl._critical_write_lock(ctx, dry_run=False):
+                        pass
+
+            self.assertEqual(len(opened_fds), 1)
+            with self.assertRaises(OSError):
+                os.fstat(opened_fds[0])
+
+            # _defer_termination_signals must not clobber SIG_IGN
+            prev_hup = signal.getsignal(signal.SIGHUP)
+            try:
+                signal.signal(signal.SIGHUP, signal.SIG_IGN)
+                with boot_ctl._defer_termination_signals():
+                    self.assertEqual(signal.getsignal(signal.SIGHUP), signal.SIG_IGN)
+            finally:
+                signal.signal(signal.SIGHUP, prev_hup)
+
+    def test_reconcile_pending_promotes_rollback_retires_pending_flash_and_warns_on_eio(self) -> None:
+        """BUG263 / F0702 / F0408: boot-ctl reconcile-pending promotes rollback, retires matching pending-flash, and logs WARN on unlink EIO."""
+        with tempfile.TemporaryDirectory() as td:
+            base = pathlib.Path(td)
+            ctx, _ = _setup_synthetic_phone(base, active_slot="a", bootctrl_backend="devinfo")
+            devinfo_path, buf = _write_devinfo(base, ctx)
+
+            # Completed A/B rollback pending-update.json from a prior boot_id (b -> a) + matching pending-flash.json
+            target_bdir = str(ctx.boot_store_dir / "6.1.140-headless")
+            target_hashes = {"boot": "a" * 64, "vendor_boot": "b" * 64, "dtbo": "c" * 64}
+            pending_rec = {
+                "schema_version": 1,
+                "created_at": "2026-12-28T01:00:00Z",
+                "rolled_back_at": "2026-12-28T01:00:00Z",
+                "policy": "inactive-ab",
+                "operation": "rollback",
+                "from_slot": "b",
+                "to_slot": "a",
+                "from_kver": "6.1.145-headless",
+                "to_kver": "6.1.140-headless",
+                "boot_dir": target_bdir,
+                "target_hashes": target_hashes,
+                "boot_id": "00000000-0000-4000-8000-000000000000",
+                "status": "switched",
+            }
+            (ctx.state_dir / "pending-update.json").write_text(json.dumps(pending_rec), encoding="utf-8")
+            (ctx.state_dir / "pending-flash.json").write_text(
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "created_at": "2026-12-28T00:30:00Z",
+                        "boot_dir": target_bdir,
+                        "validated_kver": "6.1.140-headless",
+                        "validated_hashes": target_hashes,
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            out = io.StringIO()
+            with unittest.mock.patch("sys.stdout", out):
+                rc = boot_ctl.main(["reconcile-pending", "--slot", "a", "--json"], ctx=ctx)
+            self.assertEqual(rc, 0)
+            payload = json.loads(out.getvalue())
+            self.assertTrue(payload["reconciled"])
+            self.assertTrue(payload["promoted"])
+            self.assertFalse((ctx.state_dir / "pending-update.json").exists())
+            self.assertFalse((ctx.state_dir / "pending-flash.json").exists())
+            last_rec = json.loads((ctx.state_dir / "last-update.json").read_text(encoding="utf-8"))
+            self.assertEqual(last_rec["status"], "rolled-back")
+
+            # F0408: unlink OSError in non-strict reconcile emits WARN to stderr instead of silent swallow
+            (ctx.state_dir / "pending-update.json").write_text(json.dumps(pending_rec), encoding="utf-8")
+            err_buf = io.StringIO()
+            orig_unlink = pathlib.Path.unlink
+
+            def _fail_pending_unlink(self_p: pathlib.Path, *a: object, **kw: object) -> None:
+                if self_p.name == "pending-update.json":
+                    raise OSError("EIO simulated unlink")
+                orig_unlink(self_p, *a, **kw)
+
+            with (
+                unittest.mock.patch.object(pathlib.Path, "unlink", _fail_pending_unlink),
+                unittest.mock.patch("sys.stderr", err_buf),
+            ):
+                rc2 = boot_ctl.main(["reconcile-pending", "--slot", "a"], ctx=ctx)
+            self.assertEqual(rc2, 0)
+            self.assertIn("WARN:", err_buf.getvalue())
+
 
 class AptMigrateTests(unittest.TestCase):
     def test_v06_migration_retires_unmodified_preserves_edits_and_links_compat(self) -> None:
@@ -1048,49 +1369,23 @@ class AptMigrateTests(unittest.TestCase):
                 "/etc/modprobe.d/90-headless-vendor-fw.conf": b"stock-modprobe",
                 "/etc/headless-phone/device.conf": b"stock-device-conf",
             }
-            manifest_entries = []
-            for abs_p, content in legacy_files.items():
-                fp = root / abs_p.lstrip("/")
-                fp.parent.mkdir(parents=True, exist_ok=True)
-                fp.write_bytes(content)
-                # Pretend charge-limit.service and logind/90-headless-phone.conf were edited locally after install (hash mismatch!)
-                if abs_p.endswith("charge-limit.service"):
-                    rec_bytes = b"original-stock-charge-limit"
-                elif abs_p.endswith("logind/90-headless-phone.conf"):
-                    rec_bytes = b"[Login]\nHandleLidSwitch=ignore\n"
-                else:
-                    rec_bytes = content
-                manifest_entries.append(
-                    {"path": abs_p, "type": "file", "sha256": hashlib.sha256(rec_bytes).hexdigest()}
-                )
-
-            # Add a user-created custom script in /usr/local/bin/hw-status that is NOT in manifest
             (root / "usr/bin/hw-status").write_bytes(b"fhs-hw-status")
-            (root / "usr/local/bin/hw-status").write_bytes(b"custom-user-script")
-
-            # Add legacy apt-repo-sync.service wants link and /usr/local/bin/cloud-init link
-            wants = root / "etc/systemd/system/multi-user.target.wants/apt-repo-sync.service"
-            wants.parent.mkdir(parents=True, exist_ok=True)
-            wants.symlink_to("/etc/systemd/system/apt-repo-sync.service")
-            (root / "usr/local/bin/cloud-init").symlink_to("/usr/local/sbin/cloud-init-lite")
-            # Legacy runtime drop-in symlink (must be removed when target is retired) + custom /run override (preserved)
-            run_j = root / "run/systemd/journald.conf.d/90-headless-phone.conf"
-            run_j.parent.mkdir(parents=True, exist_ok=True)
-            run_j.symlink_to("/etc/headless-phone/journald/90-headless-phone.conf")
-            run_l = root / "run/systemd/logind.conf.d/90-headless-phone.conf"
-            run_l.parent.mkdir(parents=True, exist_ok=True)
-            run_l.write_bytes(b"[Login]\n# operator custom\n")
-
-            state = root / "var/lib/headless-phone"
-            state.mkdir(parents=True)
-            (state / "installed-system-manifest.json").write_text(
-                json.dumps({"schema_version": 1, "files": manifest_entries}),
-                encoding="utf-8",
+            seeded = seed_legacy_migration_tree(
+                root,
+                schema_version=1,
+                distro=None,
+                legacy_files=legacy_files,
+                recorded_overrides={
+                    "/etc/systemd/system/charge-limit.service": b"original-stock-charge-limit",
+                    "/etc/headless-phone/logind/90-headless-phone.conf": b"[Login]\nHandleLidSwitch=ignore\n",
+                },
+                wants_unit="apt-repo-sync.service",
+                run_logind_content=b"[Login]\n# operator custom\n",
+                extra_state_files={
+                    "apt-managed.sha256": f"{hashlib.sha256(b'old-sources').hexdigest()}  /etc/apt/sources.list.d/headless-phone.sources\n",
+                },
             )
-            (state / "apt-managed.sha256").write_text(
-                f"{hashlib.sha256(b'old-sources').hexdigest()}  /etc/apt/sources.list.d/headless-phone.sources\n",
-                encoding="utf-8",
-            )
+            wants, run_j, run_l, state = seeded["wants"], seeded["run_j"], seeded["run_l"], seeded["state"]
 
             # Run preinst + postinst for system and device (atomic in-place replacement keeps live configs present!)
             sys_incoming = base64.b64encode(
@@ -1277,6 +1572,8 @@ class DebBuilderTests(unittest.TestCase):
             kmeta_ctrl = subprocess.check_output(["dpkg-deb", "-f", str(kmeta_deb)], text=True)
             self.assertIn("Depends: headless-phone-kernel-raven-6.1.145-headless (= 0.7.0~ut1)", kmeta_ctrl)
 
+
+class KernelBuildLocalversionTests(unittest.TestCase):
     def test_kernel_localversion_resolution_and_validation(self) -> None:
         # Extract the KERNEL_LOCALVERSION resolution & validation block from kernel/build.sh
         # and verify tag, +tag digest, dev-SHA, baseline, opt-out, and invalid-input behavior.

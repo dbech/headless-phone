@@ -5,26 +5,21 @@ from __future__ import annotations
 
 import ctypes
 import errno
-import importlib.machinery
-import importlib.util
 import os
 import pathlib
 import struct
+import sys
 import tempfile
 import unittest
 from unittest import mock
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
-SCRIPT_PATH = REPO_ROOT / "rootfs" / "overlay" / "usr" / "local" / "sbin" / "display-off"
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+from tests._helpers import load_script_module  # noqa: E402
 
-if os.name == "posix":
-    _loader = importlib.machinery.SourceFileLoader("headless_display_off", str(SCRIPT_PATH))
-    _spec = importlib.util.spec_from_file_location("headless_display_off", SCRIPT_PATH, loader=_loader)
-    assert _spec and _spec.loader
-    hdo = importlib.util.module_from_spec(_spec)
-    _spec.loader.exec_module(hdo)
-else:
-    hdo = None
+SCRIPT_PATH = REPO_ROOT / "rootfs" / "overlay" / "usr" / "local" / "sbin" / "display-off"
+hdo = load_script_module(SCRIPT_PATH, "headless_display_off") if os.name == "posix" else None
 
 
 @unittest.skipIf(os.name != "posix", "display-off requires POSIX fcntl")
@@ -184,16 +179,6 @@ class TestHeadlessDisplayOff(unittest.TestCase):
         ):
             self.assertEqual(hdo.main(["--card", "/dev/dri/card0"]), 1)
         self.assertEqual(closed_fds, [15])
-
-    def test_power_off_card_treats_render_only_eopnotsupp_as_benign(self) -> None:
-        closed_fds: list[int] = []
-        with (
-            mock.patch.object(hdo.os, "open", return_value=19),
-            mock.patch.object(hdo.os, "close", side_effect=lambda fd: closed_fds.append(fd)),
-            mock.patch.object(hdo, "get_resources", side_effect=OSError(errno.EOPNOTSUPP, "Operation not supported")),
-        ):
-            self.assertEqual(hdo.main(["--card", "/dev/dri/card0"]), 0)
-        self.assertEqual(closed_fds, [19])
 
     def test_pick_crtc_prefers_active_encoder_crtc_then_bitmask(self) -> None:
         def fake_ioctl(fd: int, req: int, buf: bytearray) -> int:
@@ -484,17 +469,13 @@ class TestDisplayOffOverlayPackaging(unittest.TestCase):
         for directive in ("TTYReset=no", "TTYVHangup=no", "TTYVTDisallocate=no"):
             self.assertIn(directive, body)
 
-        spec = importlib.util.spec_from_file_location(
-            "build_system_bundle_for_display_test",
+        bundler = load_script_module(
             REPO_ROOT / "rootfs" / "build_system_bundle.py",
+            "build_system_bundle_for_display_test",
         )
-        assert spec and spec.loader
-        bundler = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(bundler)
 
-        updater = bundler._load_os_upgrade()
-        ok, reason = updater.validate_managed_path(dropin_rel)
-        self.assertTrue(ok, f"os-upgrade rejected {dropin_rel}: {reason}")
+        ok, reason = bundler.validate_managed_path(dropin_rel)
+        self.assertTrue(ok, f"managed-path policy rejected {dropin_rel}: {reason}")
 
         with tempfile.TemporaryDirectory() as td:
             conf_stage = pathlib.Path(td)

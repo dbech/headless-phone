@@ -3,27 +3,22 @@
 
 from __future__ import annotations
 
-import importlib.machinery
-import importlib.util
 import pathlib
+import sys
 import tempfile
 import unittest
 from unittest import mock
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
-HW_STATUS_PATH = REPO_ROOT / "rootfs" / "overlay" / "usr" / "local" / "bin" / "hw-status"
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
 
+from tests._helpers import load_script_module, write_xun_power_supply_sysfs
 
-def _load(name: str, path: pathlib.Path):
-    loader = importlib.machinery.SourceFileLoader(name, str(path))
-    spec = importlib.util.spec_from_file_location(name, path, loader=loader)
-    assert spec and spec.loader
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
-
-
-hw_status = _load("headless_hw_status_portable", HW_STATUS_PATH)
+hw_status = load_script_module(
+    REPO_ROOT / "rootfs" / "overlay" / "usr" / "local" / "bin" / "hw-status",
+    "headless_hw_status_portable",
+)
 
 
 class TestHwStatusPortable(unittest.TestCase):
@@ -325,19 +320,7 @@ class TestHwStatusPortable(unittest.TestCase):
                 'KERNEL_BACKEND="mainline"\n',
                 encoding="utf-8",
             )
-            ps = root / "sys" / "class" / "power_supply"
-            bat = ps / "bq27421-0"
-            chg = ps / "bq25890-charger-0"
-            bat.mkdir(parents=True)
-            chg.mkdir(parents=True)
-            (bat / "type").write_text("Battery\n", encoding="utf-8")
-            (bat / "capacity").write_text("62\n", encoding="utf-8")
-            (bat / "voltage_now").write_text("3950000\n", encoding="utf-8")
-            (bat / "status").write_text("Charging\n", encoding="utf-8")
-            (chg / "type").write_text("USB\n", encoding="utf-8")
-            (chg / "status").write_text("Charging\n", encoding="utf-8")
-            (chg / "voltage_now").write_text("3944000\n", encoding="utf-8")
-            (chg / "online").write_text("1\n", encoding="utf-8")
+            write_xun_power_supply_sysfs(root / "sys")
 
             rep = hw_status.collect_hardware_status(root)
             self.assertEqual(rep["device"]["codename"], "xun")
@@ -346,6 +329,42 @@ class TestHwStatusPortable(unittest.TestCase):
             self.assertTrue(battery["ready"])
             self.assertEqual(battery["detail"], "bq27421-0 (62%, Charging)")
             self.assertNotIn("bq25890", battery["detail"])
+
+    def test_bug274_bug275_lga_hwrng_rng_current_and_bt_uart_dev_check(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td) / "rango"
+            (root / "etc" / "headless-phone").mkdir(parents=True)
+            (root / "etc" / "headless-phone" / "device.conf").write_text(
+                'DEVICE_CODENAME="rango"\nDEVICE_SOC="lga"\nKERNEL_BACKEND="grapheneos-6.18"\n',
+                encoding="utf-8",
+            )
+            (root / "dev").mkdir(parents=True)
+            (root / "dev" / "hwrng").write_text("", encoding="utf-8")
+            rng_dir = root / "sys" / "class" / "misc" / "hw_random"
+            rng_dir.mkdir(parents=True)
+            (rng_dir / "rng_current").write_text("none\n", encoding="utf-8")
+
+            # BUG275: /dev/ttyS0 exists (serial8250), but ttyS2 lacks /dev/ttyS2 -> must NOT report ttyS2
+            (root / "dev" / "ttyS0").write_text("", encoding="utf-8")
+            bt_tty = root / "sys" / "class" / "tty" / "ttyS2"
+            (bt_tty / "device").mkdir(parents=True)
+            (bt_tty / "type").write_text("4\n", encoding="utf-8")
+            (bt_tty / "device" / "uevent").write_text("DRIVER=goog-dw-apb-uart\n", encoding="utf-8")
+            (root / "vendor" / "firmware" / "brcm").mkdir(parents=True)
+            (root / "vendor" / "firmware" / "brcm" / "BTFW_B.hcd").write_bytes(b"\x01")
+
+            rep = hw_status.collect_hardware_status(root)
+            self.assertFalse(rep["subsystems"]["hwrng"]["ready"])
+            self.assertFalse(rep["subsystems"]["bluetooth"]["ready"])
+
+            # Adding /dev/ttyS2 + active rng_current makes both ready
+            (root / "dev" / "ttyS2").write_text("", encoding="utf-8")
+            (rng_dir / "rng_current").write_text("google-trng\n", encoding="utf-8")
+            rep2 = hw_status.collect_hardware_status(root)
+            self.assertTrue(rep2["subsystems"]["hwrng"]["ready"])
+            self.assertIn("google-trng", rep2["subsystems"]["hwrng"]["detail"])
+            self.assertTrue(rep2["subsystems"]["bluetooth"]["ready"])
+            self.assertIn("/dev/ttyS2", rep2["subsystems"]["bluetooth"]["detail"])
 
 if __name__ == "__main__":
     unittest.main()

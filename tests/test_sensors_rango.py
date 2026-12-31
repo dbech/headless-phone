@@ -4,8 +4,6 @@
 from __future__ import annotations
 
 import contextlib
-import importlib.machinery
-import importlib.util
 import io
 import json
 import pathlib
@@ -15,23 +13,15 @@ import unittest
 from unittest import mock
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from tests._helpers import assert_clean_source_files, load_script_module
+
 BIN_DIR = REPO_ROOT / "rootfs" / "overlay" / "usr" / "local" / "bin"
 SENSORS_TOOLS_DIR = REPO_ROOT / "tools" / "sensors"
 
-
-def _load_sensors_ctl():
-    name = "headless_sensors_rango_sut"
-    path = BIN_DIR / "sensors-ctl"
-    loader = importlib.machinery.SourceFileLoader(name, str(path))
-    spec = importlib.util.spec_from_file_location(name, path, loader=loader)
-    assert spec and spec.loader
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules[name] = mod
-    spec.loader.exec_module(mod)
-    return mod
-
-
-sensors = _load_sensors_ctl()
+sensors = load_script_module(BIN_DIR / "sensors-ctl", "headless_sensors_rango_sut")
 
 # Representative subset of live Pixel 10 Pro Fold (rango) AoC Context Hub catalog.
 RANGO_CATALOG = [
@@ -53,17 +43,27 @@ RANGO_CATALOG = [
 
 
 class TestSensorsRango(unittest.TestCase):
+    @staticmethod
+    def _make_fake_bionic() -> mock.Mock:
+        @contextlib.contextmanager
+        def _fake_use_runtime(_rt, **_kw):
+            yield {"linker": pathlib.Path("/run/rt/bionic/linker64")}
+
+        fake_bio = mock.Mock()
+        fake_bio.use_runtime.side_effect = _fake_use_runtime
+        return fake_bio
+
     def test_owned_sensor_sources_use_lf_and_zero_private_ips(self) -> None:
-        files = [
-            BIN_DIR / "sensors-ctl",
-            SENSORS_TOOLS_DIR / "build.sh",
-            SENSORS_TOOLS_DIR / "shim_nobinder.c",
-            SENSORS_TOOLS_DIR / "worker.c",
-        ]
-        for path in files:
-            raw = path.read_bytes()
-            self.assertNotIn(b"\r", raw, f"CRLF detected in {path}")
-            self.assertNotIn(b"192.168.88.", raw, f"Private LAN IP leaked in {path}")
+        assert_clean_source_files(
+            self,
+            [
+                BIN_DIR / "sensors-ctl",
+                SENSORS_TOOLS_DIR / "build.sh",
+                SENSORS_TOOLS_DIR / "shim_nobinder.c",
+                SENSORS_TOOLS_DIR / "worker.c",
+            ],
+            check_lan_ip=True,
+        )
 
     def test_ns_worker_cmd_mounts_persist_ro_norecovery_for_f2fs_and_ext4(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -126,13 +126,7 @@ class TestSensorsRango(unittest.TestCase):
 
     def test_cmd_read_passes_per_sensor_samples_and_supports_trailing_json_flag(self) -> None:
         captured_cmds: list[list[str]] = []
-
-        @contextlib.contextmanager
-        def fake_use_runtime(_rt, **_kw):
-            yield {"linker": pathlib.Path("/run/rt/bionic/linker64")}
-
-        fake_bio = mock.Mock()
-        fake_bio.use_runtime.side_effect = fake_use_runtime
+        fake_bio = self._make_fake_bionic()
 
         def fake_build_cmd(worker_args, **_kw):
             captured_cmds.append(list(worker_args))
@@ -175,13 +169,7 @@ class TestSensorsRango(unittest.TestCase):
 
     def test_cmd_stream_preserves_total_count_and_supports_trailing_json_flag(self) -> None:
         captured_cmds: list[list[str]] = []
-
-        @contextlib.contextmanager
-        def fake_use_runtime(_rt, **_kw):
-            yield {"linker": pathlib.Path("/run/rt/bionic/linker64")}
-
-        fake_bio = mock.Mock()
-        fake_bio.use_runtime.side_effect = fake_use_runtime
+        fake_bio = self._make_fake_bionic()
 
         def fake_build_cmd(worker_args, **_kw):
             captured_cmds.append(list(worker_args))
@@ -219,12 +207,7 @@ class TestSensorsRango(unittest.TestCase):
         self.assertEqual(captured_cmds[0][3], "5")
 
     def test_list_accepts_json_before_or_after_subcommand(self) -> None:
-        @contextlib.contextmanager
-        def fake_use_runtime(_rt, **_kw):
-            yield {"linker": pathlib.Path("/run/rt/bionic/linker64")}
-
-        fake_bio = mock.Mock()
-        fake_bio.use_runtime.side_effect = fake_use_runtime
+        fake_bio = self._make_fake_bionic()
 
         with (
             mock.patch.object(sensors, "_ensure_ready"),

@@ -50,19 +50,19 @@ from __future__ import annotations
 
 import argparse
 import os
-import platform
 import re
-import shutil
 import subprocess
 import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Iterator
 
 _TOOLS_DIR = str(Path(__file__).resolve().parent)
 if _TOOLS_DIR not in sys.path:
     sys.path.insert(0, _TOOLS_DIR)
 
+from triage import find_platform_tool  # noqa: E402
 from verify_device_profiles import parse_env_file  # noqa: E402
 
 ALLOWED_FLASH_PARTITIONS = frozenset({"bootloader", "radio", "super"})
@@ -228,18 +228,22 @@ def _parse_device_env_fields(env_path: Path) -> dict[str, str]:
         raise SystemExit(f"ERROR: invalid device profile {env_path}: {exc}") from exc
 
 
-def _list_supported_firmware_devices() -> list[str]:
-    """Return sorted codenames of in-repo Pixel/GrapheneOS profiles (KERNEL_BACKEND=grapheneos-*)."""
+def _iter_device_profiles() -> Iterator[tuple[str, dict[str, str]]]:
     if not DEVICES_DIR.is_dir():
-        return []
-    supported: list[str] = []
+        return
     for env_path in sorted(DEVICES_DIR.glob("*/device.env")):
         fields = _parse_device_env_fields(env_path)
-        backend = fields.get("KERNEL_BACKEND", "").strip().lower()
-        if backend.startswith("grapheneos-"):
-            codename = fields.get("DEVICE_CODENAME", env_path.parent.name).strip().lower()
-            if codename and codename not in supported:
-                supported.append(codename)
+        codename = fields.get("DEVICE_CODENAME", env_path.parent.name).strip().lower()
+        if codename:
+            yield codename, fields
+
+
+def _list_supported_firmware_devices() -> list[str]:
+    """Return sorted codenames of in-repo Pixel/GrapheneOS profiles (KERNEL_BACKEND=grapheneos-*)."""
+    supported: list[str] = []
+    for codename, fields in _iter_device_profiles():
+        if fields.get("KERNEL_BACKEND", "").strip().lower().startswith("grapheneos-") and codename not in supported:
+            supported.append(codename)
     return supported
 
 
@@ -248,25 +252,16 @@ def _resolve_device_profile(device: str | None) -> tuple[str, dict[str, str]] | 
     if not device:
         return None
     norm = device.strip().lower()
-    if not norm or not re.fullmatch(r"[a-z0-9._-]+", norm):
-        return None
-    if not DEVICES_DIR.is_dir():
+    if not norm or not re.fullmatch(r"[a-z0-9._-]+", norm) or not DEVICES_DIR.is_dir():
         return None
 
     direct = DEVICES_DIR / norm / "device.env"
     if direct.is_file():
         fields = _parse_device_env_fields(direct)
-        codename = fields.get("DEVICE_CODENAME", norm).strip().lower() or norm
-        return codename, fields
+        return fields.get("DEVICE_CODENAME", norm).strip().lower() or norm, fields
 
-    for env_path in sorted(DEVICES_DIR.glob("*/device.env")):
-        fields = _parse_device_env_fields(env_path)
-        codename = fields.get("DEVICE_CODENAME", env_path.parent.name).strip().lower()
-        products = [
-            tok.lower()
-            for tok in re.split(r"[\s,]+", fields.get("FASTBOOT_PRODUCTS", ""))
-            if tok
-        ]
+    for codename, fields in _iter_device_profiles():
+        products = [tok.lower() for tok in re.split(r"[\s,]+", fields.get("FASTBOOT_PRODUCTS", "")) if tok]
         if norm == codename or norm in products:
             return codename, fields
     return None
@@ -322,26 +317,9 @@ def parse_size_int(raw: str, label: str) -> int:
 
 
 def find_fastboot(allow_missing: bool = False) -> str:
-    exe = "fastboot.exe" if platform.system() == "Windows" else "fastboot"
-    hit = shutil.which(exe) or shutil.which("fastboot")
+    hit = find_platform_tool("fastboot")
     if hit:
         return hit
-    candidates: list[Path] = []
-    if platform.system() == "Windows":
-        local = os.environ.get("LOCALAPPDATA")
-        if local:
-            candidates.append(Path(local) / "Android" / "Sdk" / "platform-tools" / exe)
-        candidates.append(Path("C:/platform-tools") / exe)
-    else:
-        candidates.extend(
-            [
-                Path.home() / "Android" / "Sdk" / "platform-tools" / exe,
-                Path("/usr/lib/android-sdk/platform-tools") / exe,
-            ]
-        )
-    for p in candidates:
-        if p.is_file():
-            return str(p)
     if allow_missing:
         return "fastboot"
     raise SystemExit("ERROR: fastboot not found on PATH or Android SDK platform-tools")
@@ -422,82 +400,16 @@ def _validate_manifest_super_indices(indices: list[int], path: Path) -> int | No
     return len(indices)
 
 
-def parse_script_txt(path: Path) -> InstallerManifest:
-    """Parse GrapheneOS installer script.txt for product, bootloader version, max-download-size, and split super count."""
-    try:
-        text = path.read_text(encoding="utf-8")
-    except OSError as exc:
-        raise SystemExit(f"ERROR: failed to read {path}: {exc}") from exc
-
-    product: str | None = None
-    bl_product: str | None = None
-    bl_version: str | None = None
-    max_dl: int | None = None
-    max_dl_raw: str | None = None
-    super_indices: list[int] = []
-
-    for raw_line in text.splitlines():
-        line = raw_line.strip()
-        if not line or line.startswith("#"):
-            continue
-        m_prod = SCRIPT_PRODUCT_RE.match(line)
-        if m_prod:
-            found_prod = m_prod.group(1).strip().lower()
-            if product is not None and product != found_prod:
-                raise SystemExit(f"ERROR: conflicting product checks in {path.name}: {product!r} vs {found_prod!r}")
-            product = found_prod
-            continue
-        m_dl = SCRIPT_MAX_DL_RE.match(line)
-        if m_dl:
-            found_raw = m_dl.group(1).strip()
-            found_val = parse_size_int(found_raw, f"max-download-size in {path.name}")
-            if max_dl is not None and max_dl != found_val:
-                raise SystemExit(
-                    f"ERROR: conflicting max-download-size checks in {path.name}: {max_dl_raw!r} vs {found_raw!r}"
-                )
-            max_dl = found_val
-            max_dl_raw = found_raw
-            continue
-        m_bl = SCRIPT_BOOTLOADER_RE.match(line)
-        if m_bl:
-            found_bl_prod, found_bl_ver = parse_image_filename_metadata(Path(m_bl.group(1)), "bootloader")
-            if found_bl_prod is not None:
-                if bl_product is not None and bl_product != found_bl_prod:
-                    raise SystemExit(
-                        f"ERROR: conflicting bootloader product targets in {path.name}: "
-                        f"{bl_product!r} vs {found_bl_prod!r}"
-                    )
-                bl_product = found_bl_prod
-            if found_bl_ver is not None:
-                if bl_version is not None and bl_version.lower() != found_bl_ver.lower():
-                    raise SystemExit(
-                        f"ERROR: conflicting bootloader versions in {path.name}: "
-                        f"{bl_version!r} vs {found_bl_ver!r}"
-                    )
-                bl_version = found_bl_ver
-            continue
-        m_super = SCRIPT_SUPER_CHUNK_RE.match(line)
-        if m_super:
-            super_indices.append(int(m_super.group(1)))
-
-    if product is not None and bl_product is not None and product != bl_product:
-        raise SystemExit(
-            f"ERROR: product mismatch in {path.name}: product check is {product!r}, "
-            f"but bootloader image targets {bl_product!r}"
-        )
-
-    return InstallerManifest(
-        sources=(path.name,),
-        product=product or bl_product,
-        bootloader_version=bl_version,
-        super_count=_validate_manifest_super_indices(super_indices, path),
-        max_download_size=max_dl,
-        max_download_size_raw=max_dl_raw,
-    )
-
-
-def parse_flash_all_sh(path: Path) -> InstallerManifest:
-    """Parse GrapheneOS/factory flash-all.sh for product, bootloader version, max-download-size, and split super count."""
+def _parse_installer_manifest_file(
+    path: Path,
+    *,
+    product_re: re.Pattern[str],
+    max_dl_re: re.Pattern[str],
+    bootloader_re: re.Pattern[str],
+    super_chunk_re: re.Pattern[str],
+    super_echo_re: re.Pattern[str] | None = None,
+) -> InstallerManifest:
+    """Parse flash-all.sh or script.txt for product, bootloader version, max-download-size, and split super count."""
     try:
         text = path.read_text(encoding="utf-8")
     except OSError as exc:
@@ -515,14 +427,14 @@ def parse_flash_all_sh(path: Path) -> InstallerManifest:
         line = raw_line.strip()
         if not line or line.startswith("#"):
             continue
-        m_prod = FLASH_ALL_PRODUCT_RE.match(line)
+        m_prod = product_re.match(line)
         if m_prod:
             found_prod = m_prod.group(1).strip().lower()
             if product is not None and product != found_prod:
                 raise SystemExit(f"ERROR: conflicting product checks in {path.name}: {product!r} vs {found_prod!r}")
             product = found_prod
             continue
-        m_dl = FLASH_ALL_MAX_DL_RE.match(line)
+        m_dl = max_dl_re.match(line)
         if m_dl:
             found_raw = m_dl.group(1).strip()
             found_val = parse_size_int(found_raw, f"max-download-size in {path.name}")
@@ -533,7 +445,7 @@ def parse_flash_all_sh(path: Path) -> InstallerManifest:
             max_dl = found_val
             max_dl_raw = found_raw
             continue
-        m_bl = FLASH_ALL_BOOTLOADER_RE.match(line)
+        m_bl = bootloader_re.match(line)
         if m_bl:
             found_bl_prod, found_bl_ver = parse_image_filename_metadata(Path(m_bl.group(1)), "bootloader")
             if found_bl_prod is not None:
@@ -551,11 +463,12 @@ def parse_flash_all_sh(path: Path) -> InstallerManifest:
                     )
                 bl_version = found_bl_ver
             continue
-        m_echo = FLASH_ALL_SUPER_ECHO_RE.match(line)
-        if m_echo:
-            echo_totals.add(int(m_echo.group(2)))
-            continue
-        m_super = FLASH_ALL_SUPER_CHUNK_RE.match(line)
+        if super_echo_re is not None:
+            m_echo = super_echo_re.match(line)
+            if m_echo:
+                echo_totals.add(int(m_echo.group(2)))
+                continue
+        m_super = super_chunk_re.match(line)
         if m_super:
             super_indices.append(int(m_super.group(1)))
 
@@ -566,12 +479,11 @@ def parse_flash_all_sh(path: Path) -> InstallerManifest:
         )
 
     super_count = _validate_manifest_super_indices(super_indices, path)
-    if echo_totals:
-        if len(echo_totals) > 1 or echo_totals != {super_count}:
-            raise SystemExit(
-                f"ERROR: inconsistent split super counts in {path.name}: "
-                f"flash commands count={super_count}, echo totals={sorted(echo_totals)}"
-            )
+    if echo_totals and (len(echo_totals) > 1 or echo_totals != {super_count}):
+        raise SystemExit(
+            f"ERROR: inconsistent split super counts in {path.name}: "
+            f"flash commands count={super_count}, echo totals={sorted(echo_totals)}"
+        )
 
     return InstallerManifest(
         sources=(path.name,),
@@ -580,6 +492,29 @@ def parse_flash_all_sh(path: Path) -> InstallerManifest:
         super_count=super_count,
         max_download_size=max_dl,
         max_download_size_raw=max_dl_raw,
+    )
+
+
+def parse_script_txt(path: Path) -> InstallerManifest:
+    """Parse GrapheneOS installer script.txt for product, bootloader version, max-download-size, and split super count."""
+    return _parse_installer_manifest_file(
+        path,
+        product_re=SCRIPT_PRODUCT_RE,
+        max_dl_re=SCRIPT_MAX_DL_RE,
+        bootloader_re=SCRIPT_BOOTLOADER_RE,
+        super_chunk_re=SCRIPT_SUPER_CHUNK_RE,
+    )
+
+
+def parse_flash_all_sh(path: Path) -> InstallerManifest:
+    """Parse GrapheneOS/factory flash-all.sh for product, bootloader version, max-download-size, and split super count."""
+    return _parse_installer_manifest_file(
+        path,
+        product_re=FLASH_ALL_PRODUCT_RE,
+        max_dl_re=FLASH_ALL_MAX_DL_RE,
+        bootloader_re=FLASH_ALL_BOOTLOADER_RE,
+        super_chunk_re=FLASH_ALL_SUPER_CHUNK_RE,
+        super_echo_re=FLASH_ALL_SUPER_ECHO_RE,
     )
 
 
@@ -728,6 +663,37 @@ def discover_super_images(
     return tuple(_require_nonempty_file(path, f"super_{idx}") for idx, path in numbered), True
 
 
+def _intersect_source_values(
+    sources: list[tuple[str, tuple[str, ...]]],
+    *,
+    kind: str,
+    verb: str,
+    case_insensitive: bool = False,
+) -> tuple[list[str] | None, str]:
+    """Compute pairwise intersection across bundle metadata sources, failing closed on mismatch."""
+    common: list[str] | None = None
+    common_label = ""
+    for label, values in sources:
+        if common is None:
+            common = list(values)
+            common_label = label
+            continue
+        if case_insensitive:
+            val_set = {v.lower() for v in values}
+            next_common = [v for v in common if v.lower() in val_set]
+        else:
+            val_set = set(values)
+            next_common = [v for v in common if v in val_set]
+        if not next_common:
+            raise SystemExit(
+                f"ERROR: {kind} mismatch — {common_label} {verb} [{', '.join(common)}], "
+                f"but {label} {verb} [{', '.join(values)}]"
+            )
+        common = next_common
+        common_label = f"{common_label} & {label}"
+    return common, common_label
+
+
 def _resolve_expected_products(
     *,
     android_info: AndroidInfo | None,
@@ -749,23 +715,7 @@ def _resolve_expected_products(
     if manifest and manifest.product:
         sources.append((f"{'/'.join(manifest.sources)}", (manifest.product,)))
 
-    # Validate pairwise agreement across all bundle-derived sources first.
-    common: list[str] | None = None
-    common_label = ""
-    for label, products in sources:
-        if common is None:
-            common = list(products)
-            common_label = label
-            continue
-        product_set = set(products)
-        next_common = [p for p in common if p in product_set]
-        if not next_common:
-            raise SystemExit(
-                f"ERROR: product mismatch — {common_label} targets [{', '.join(common)}], "
-                f"but {label} targets [{', '.join(products)}]"
-            )
-        common = next_common
-        common_label = f"{common_label} & {label}"
+    common, common_label = _intersect_source_values(sources, kind="product", verb="targets")
 
     normalized_device = expected_device.strip().lower() if expected_device else None
     if normalized_device:
@@ -809,22 +759,9 @@ def _resolve_expected_bootloader_versions(
     if manifest and manifest.bootloader_version:
         sources.append((f"{'/'.join(manifest.sources)}", (manifest.bootloader_version,)))
 
-    common: list[str] | None = None
-    common_label = ""
-    for label, versions in sources:
-        if common is None:
-            common = list(versions)
-            common_label = label
-            continue
-        version_lower_set = {v.lower() for v in versions}
-        next_common = [v for v in common if v.lower() in version_lower_set]
-        if not next_common:
-            raise SystemExit(
-                f"ERROR: version-bootloader mismatch — {common_label} expects [{', '.join(common)}], "
-                f"but {label} expects [{', '.join(versions)}]"
-            )
-        common = next_common
-        common_label = f"{common_label} & {label}"
+    common, common_label = _intersect_source_values(
+        sources, kind="version-bootloader", verb="expects", case_insensitive=True
+    )
 
     if expected_bootloader is not None:
         cleaned = expected_bootloader.strip()
@@ -1246,32 +1183,29 @@ def parse_fastboot_getvar(output: str, var: str) -> str | None:
     return m.group(1).strip() if m else None
 
 
-def query_fastboot_var(fastboot: str, serial: str | None, var: str) -> str:
+def _query_fastboot_var_raw(fastboot: str, serial: str | None, var: str) -> tuple[int, str, str | None]:
     full_args = (["-s", serial] if serial else []) + ["getvar", var]
     assert_safe_fastboot_args(full_args)
-    cmd = [fastboot, *full_args]
-    res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    res = subprocess.run([fastboot, *full_args], capture_output=True, text=True, check=False)
     combined = f"{res.stdout}\n{res.stderr}"
-    if res.returncode != 0:
-        raise SystemExit(
-            f"ERROR: fastboot getvar {var} failed (exit {res.returncode}): {combined.strip()}"
-        )
-    val = parse_fastboot_getvar(combined, var)
+    return res.returncode, combined, parse_fastboot_getvar(combined, var)
+
+
+def query_fastboot_var(fastboot: str, serial: str | None, var: str) -> str:
+    rc, combined, val = _query_fastboot_var_raw(fastboot, serial, var)
+    if rc != 0:
+        raise SystemExit(f"ERROR: fastboot getvar {var} failed (exit {rc}): {combined.strip()}")
     if val is None:
         raise SystemExit(f"ERROR: could not parse '{var}' from fastboot getvar output:\n{combined.strip()}")
     return val
 
 
 def query_fastboot_var_optional(fastboot: str, serial: str | None, var: str) -> str | None:
-    full_args = (["-s", serial] if serial else []) + ["getvar", var]
-    assert_safe_fastboot_args(full_args)
-    cmd = [fastboot, *full_args]
-    res = subprocess.run(cmd, capture_output=True, text=True, check=False)
-    combined = f"{res.stdout}\n{res.stderr}"
-    if res.returncode != 0:
+    rc, _combined, val = _query_fastboot_var_raw(fastboot, serial, var)
+    if rc != 0 or val is None:
         return None
-    val = parse_fastboot_getvar(combined, var)
-    return val.strip() if val is not None and val.strip() else None
+    cleaned = val.strip()
+    return cleaned or None
 
 
 def fastboot_partition_exists(fastboot: str, serial: str, partition: str, current_slot: str) -> tuple[bool, str]:
@@ -1288,12 +1222,12 @@ def fastboot_partition_exists(fastboot: str, serial: str, partition: str, curren
     if ptype is not None and ptype.lower() not in ("none", "unknown"):
         return True, target
 
-    raw_size = query_fastboot_var_optional(fastboot, serial, f"partition-size:{target}")
-    if raw_size is not None:
+    raw_size = (query_fastboot_var_optional(fastboot, serial, f"partition-size:{target}") or "").strip()
+    if raw_size:
         try:
-            if parse_size_int(raw_size, f"partition-size:{target}") > 0:
+            if int(raw_size, 0) > 0:
                 return True, target
-        except SystemExit:
+        except ValueError:
             pass
 
     return False, target
@@ -1546,8 +1480,7 @@ def execute_plan(
                 else:
                     print("# [live check] verify getvar max-download-size >= largest super chunk")
             else:
-                if not serial:
-                    raise SystemExit("ERROR: refusing live fastboot execution without a pinned device serial")
+                assert serial is not None
                 if bundle is None:
                     raise SystemExit("ERROR: cannot verify max-download-size without FirmwareBundle metadata")
                 max_dl = verify_max_download_size(fastboot, serial, bundle)
@@ -1573,8 +1506,7 @@ def execute_plan(
                 )
             continue
 
-        if not serial:
-            raise SystemExit("ERROR: refusing live fastboot execution without a pinned device serial")
+        assert serial is not None
         res = subprocess.run(cmd, check=False)
         if res.returncode != 0:
             raise SystemExit(f"ERROR: fastboot command failed with exit code {res.returncode}: {' '.join(cmd)}")
@@ -1730,10 +1662,6 @@ def main(argv: list[str] | None = None) -> int:
         raise SystemExit(f"ERROR: --reboot-timeout must be >= 0 (got {args.reboot_timeout})")
     if args.super_count is not None and args.super_count < 1:
         raise SystemExit(f"ERROR: --super-count must be >= 1 (got {args.super_count})")
-
-    # 0. Strict Pixel/GrapheneOS allowlist check on explicit --device before touching anything.
-    if args.device is not None:
-        assert_supported_firmware_device(args.device)
 
     skip_super = bool(args.skip_super or args.only_bootloader_radio)
 

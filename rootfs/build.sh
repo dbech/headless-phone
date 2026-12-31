@@ -112,6 +112,7 @@ stage_device_config() {
     printf 'HAS_VENDOR_BOOT=%s\n' "${HAS_VENDOR_BOOT:-${DEFAULT_HAS_VENDOR_BOOT}}"
     printf 'HAS_VENDOR_KERNEL_BOOT=%s\n' "${HAS_VENDOR_KERNEL_BOOT:-0}"
     printf 'HAS_DTBO=%s\n' "${HAS_DTBO:-1}"
+    printf 'BOOT_SHIM=%s\n' "${BOOT_SHIM:-}"
     printf 'ROOTFS_PARTITION=%s\n' "${ROOTFS_PARTITION:-userdata}"
     printf 'ROOTFS_LABEL=%s\n' "${ROOTFS_LABEL:-headless-root}"
     printf 'REQUIRES_VENDOR_BOOT_MODULES=%s\n' "${REQUIRES_VENDOR_BOOT_MODULES}"
@@ -161,17 +162,36 @@ overlay_services() {
 }
 
 resolve_headless_pkg_version() {
-  local repo_root
-  repo_root="$(_rootfs_repo_root)"
+  local repo_root="${1:-$(_rootfs_repo_root)}"
+  if [[ -f "${repo_root}/packages/_pkg_common.sh" ]]; then
+    (
+      # shellcheck source=../packages/_pkg_common.sh
+      source "${repo_root}/packages/_pkg_common.sh"
+      resolve_headless_pkg_version "${repo_root}"
+    )
+    return $?
+  fi
   if [[ -n "${HEADLESS_PKG_VERSION:-}" ]]; then
     printf '%s\n' "${HEADLESS_PKG_VERSION}"
   elif [[ "${HEADLESS_VERSION:-}" =~ ^v([0-9][A-Za-z0-9.+~:-]*)$ ]]; then
     printf '%s\n' "${BASH_REMATCH[1]}"
   else
+    local next_release="${HEADLESS_NEXT_RELEASE:-}"
+    if [[ -z "${next_release}" && -f "${repo_root}/packages/VERSIONS.env" ]]; then
+      next_release="$(
+        # shellcheck source=/dev/null
+        source "${repo_root}/packages/VERSIONS.env"
+        printf '%s' "${HEADLESS_NEXT_RELEASE:-}"
+      )"
+    fi
+    if [[ -z "${next_release}" ]]; then
+      echo "ERROR: HEADLESS_NEXT_RELEASE is unset (check ${repo_root}/packages/VERSIONS.env)" >&2
+      return 1
+    fi
     local commit_stamp short_sha
     commit_stamp="$(TZ=UTC git -C "${repo_root}" show -s --format=%cd --date=format:%Y%m%d%H%M HEAD 2>/dev/null || date -u +%Y%m%d%H%M)"
     short_sha="$(git -C "${repo_root}" rev-parse --short=7 HEAD 2>/dev/null || echo 'local')"
-    printf '%s\n' "${HEADLESS_NEXT_RELEASE:-0.8.0}~git${commit_stamp}.${short_sha}"
+    printf '%s\n' "${next_release}~git${commit_stamp}.${short_sha}"
   fi
 }
 
@@ -210,7 +230,7 @@ load_device_profile() {
   fi
 }
 
-if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then return; fi
+if (return 0 2>/dev/null); then return 0; fi
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 

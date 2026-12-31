@@ -18,6 +18,15 @@ export const AVB_FLAG_HASHTREE_DISABLED = 0x01;
 export const AVB_FLAG_VERIFICATION_DISABLED = 0x02;
 export const AVB_FLAGS_DISABLE_BOTH = AVB_FLAG_HASHTREE_DISABLED | AVB_FLAG_VERIFICATION_DISABLED;
 
+export interface VbmetaHeaderInfo {
+  avbVersionMajor: number;
+  avbVersionMinor: number;
+  authBlockSize: bigint;
+  auxBlockSize: bigint;
+  algorithmType: number;
+  requiredMinSize: number;
+}
+
 export interface VbmetaInspection {
   valid: boolean;
   fileSize: number;
@@ -30,7 +39,11 @@ export interface VbmetaInspection {
   releaseString: string;
 }
 
-export function inspectVbmetaImage(bytes: Uint8Array, partitionLimitBytes?: number): VbmetaInspection {
+/**
+ * Parse and bounds-check an `AVB0` AvbVBMetaImageHeader (magic, major version == 1,
+ * 64-byte alignment of authentication/auxiliary blocks, and total-size fit).
+ */
+export function parseVbmetaHeader(bytes: Uint8Array): VbmetaHeaderInfo {
   if (bytes.byteLength < AVB_VBMETA_HEADER_SIZE) {
     throw new Error(
       `vbmeta image is too small (${bytes.byteLength} bytes; minimum AVB0 header is ${AVB_VBMETA_HEADER_SIZE} bytes)`
@@ -58,7 +71,7 @@ export function inspectVbmetaImage(bytes: Uint8Array, partitionLimitBytes?: numb
   const auxBlockSize = view.getBigUint64(20, false);
   const algorithmType = view.getUint32(28, false);
 
-  // Bounds-check top-level AVB image blocks against file length.
+  // Bounds-check top-level AVB image blocks against buffer length.
   if (authBlockSize % 64n !== 0n || auxBlockSize % 64n !== 0n) {
     throw new Error("Invalid vbmeta image: authentication/auxiliary block sizes are not 64-byte aligned");
   }
@@ -69,12 +82,26 @@ export function inspectVbmetaImage(bytes: Uint8Array, partitionLimitBytes?: numb
     );
   }
 
+  return {
+    avbVersionMajor,
+    avbVersionMinor,
+    authBlockSize,
+    auxBlockSize,
+    algorithmType,
+    requiredMinSize: Number(requiredBig),
+  };
+}
+
+export function inspectVbmetaImage(bytes: Uint8Array, partitionLimitBytes?: number): VbmetaInspection {
+  const hdr = parseVbmetaHeader(bytes);
+
   if (partitionLimitBytes !== undefined && bytes.byteLength > partitionLimitBytes) {
     throw new Error(
       `vbmeta image (${bytes.byteLength} bytes) exceeds target vbmeta partition size (${partitionLimitBytes} bytes)`
     );
   }
 
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   // Offset 120..123: flags (big-endian uint32)
   const originalFlags = view.getUint32(AVB_VBMETA_FLAGS_OFFSET, false);
 
@@ -86,10 +113,10 @@ export function inspectVbmetaImage(bytes: Uint8Array, partitionLimitBytes?: numb
   return {
     valid: true,
     fileSize: bytes.byteLength,
-    requiredMinSize: Number(requiredBig),
-    avbVersionMajor,
-    avbVersionMinor,
-    algorithmType,
+    requiredMinSize: hdr.requiredMinSize,
+    avbVersionMajor: hdr.avbVersionMajor,
+    avbVersionMinor: hdr.avbVersionMinor,
+    algorithmType: hdr.algorithmType,
     originalFlags,
     patchedFlags: (originalFlags | AVB_FLAGS_DISABLE_BOTH) >>> 0,
     releaseString,

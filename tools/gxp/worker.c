@@ -15,88 +15,17 @@
  * License: AGPL-3.0-only
  */
 
-#include <stddef.h>
-#include <stdint.h>
-
-extern void __libc_init(void *raw_args, void (*onexit)(void),
-                        int (*slingshot)(int, char **, char **), void *structors);
-extern void *dlopen(const char *filename, int flag);
-extern void *dlsym(void *handle, const char *symbol);
-extern int dlclose(void *handle);
-extern const char *dlerror(void);
-extern int open(const char *pathname, int flags, ...);
-extern long read(int fd, void *buf, size_t count);
-extern int close(int fd);
-extern int printf(const char *fmt, ...);
-extern int fprintf(void *stream, const char *fmt, ...);
-extern int fflush(void *stream);
-extern void *memset(void *s, int c, size_t n);
-extern int strcmp(const char *s1, const char *s2);
-extern long strtol(const char *nptr, char **endptr, int base);
-extern char *getenv(const char *name);
-extern int *__errno(void);
-extern int clock_gettime(int clk_id, void *tp);
-extern int nanosleep(const void *req, void *rem);
-extern void *stdout;
-extern void *stderr;
-
-#define RTLD_NOW 0x2
-#define O_RDONLY 0
+#include "../_bionic_common.h"
 
 #define DEFAULT_GXP_LIB "/vendor/lib64/libgxp.so"
 #define MAX_HOLD_MS 5000L
 
-struct timespec_b {
-    long tv_sec;
-    long tv_nsec;
-};
-
-static double now_ms(void) {
-    struct timespec_b ts;
-    clock_gettime(1 /* CLOCK_MONOTONIC */, &ts);
-    return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec / 1e6;
-}
-
 static void sleep_ms(long ms) {
     if (ms <= 0) return;
-    struct timespec_b ts;
+    struct bionic_timespec ts;
     ts.tv_sec = ms / 1000;
     ts.tv_nsec = (ms % 1000) * 1000000L;
     nanosleep(&ts, NULL);
-}
-
-static int parse_bounded_long(const char *s, long min_v, long max_v, long *out) {
-    if (!s || s[0] == '\0') return -1;
-    *__errno() = 0;
-    char *end = NULL;
-    long v = strtol(s, &end, 10);
-    if (*__errno() != 0 || end == s || *end != '\0') return -1;
-    if (v < min_v || v > max_v) return -1;
-    *out = v;
-    return 0;
-}
-
-static void print_json_escaped(const char *s) {
-    printf("\"");
-    if (s) {
-        for (const unsigned char *p = (const unsigned char *)s; *p; ++p) {
-            unsigned char c = *p;
-            if (c == '"' || c == '\\') {
-                printf("\\%c", c);
-            } else if (c == '\n') {
-                printf("\\n");
-            } else if (c == '\r') {
-                printf("\\r");
-            } else if (c == '\t') {
-                printf("\\t");
-            } else if (c < 0x20 || c >= 0x7f) {
-                printf("\\u%04x", (unsigned int)c);
-            } else {
-                printf("%c", c);
-            }
-        }
-    }
-    printf("\"");
 }
 
 static int read_sysfs_str(const char *path, char *buf, size_t cap) {
@@ -162,7 +91,6 @@ struct gxp_api {
     uint32_t (*Spec_GetMaxConcurrentVirtualDeviceCount)(void *spec);
     uint32_t (*Spec_GetBufferCoherencySupport)(void *spec);
     uint32_t (*Spec_GetVirtualizationSupport)(void *spec);
-    void (*Spec_SetCoreCount)(void *spec, uint32_t count);
     void (*Spec_SetShared)(void *spec, uint32_t shared);
     int (*SetSharedVirtualDeviceSpec)(void *rt, void *spec);
     int (*CreateDevice)(void *rt, void *spec, void **out_dev);
@@ -174,7 +102,6 @@ struct gxp_api {
     int (*CreateWakelockDescriptor)(void **out_wl);
     int (*ReleaseWakelockDescriptor)(void *wl);
     void (*Wakelock_SetDevicePowerState)(void *wl, uint32_t state);
-    void (*Wakelock_SetMemoryPowerState)(void *wl, uint32_t state);
     uint32_t (*Wakelock_GetDevicePowerState)(void *wl);
     uint32_t (*Wakelock_GetMemoryPowerState)(void *wl);
     int (*AcquireWakelock)(void *dev, void *wl);
@@ -239,7 +166,6 @@ static int load_gxp(struct gxp_api *api) {
 
     LOAD_SYM_OPT(api, GetVersion, "GxpCapi_GetVersion");
     LOAD_SYM_OPT(api, GetHostBufferAlignment, "GxpCapi_GetHostBufferAlignment");
-    LOAD_SYM_OPT(api, Spec_SetCoreCount, "GxpCapi_DeviceSpec_SetCoreCount");
     LOAD_SYM_OPT(api, Spec_SetShared, "GxpCapi_DeviceSpec_SetShared");
     LOAD_SYM_OPT(api, SetSharedVirtualDeviceSpec, "GxpCapi_SetSharedVirtualDeviceSpec");
     LOAD_SYM_OPT(api, CreateDevice, "GxpCapi_CreateDevice");
@@ -251,7 +177,6 @@ static int load_gxp(struct gxp_api *api) {
     LOAD_SYM_OPT(api, CreateWakelockDescriptor, "GxpCapi_CreateWakelockDescriptor");
     LOAD_SYM_OPT(api, ReleaseWakelockDescriptor, "GxpCapi_ReleaseWakelockDescriptor");
     LOAD_SYM_OPT(api, Wakelock_SetDevicePowerState, "GxpCapi_Wakelock_SetDevicePowerState");
-    LOAD_SYM_OPT(api, Wakelock_SetMemoryPowerState, "GxpCapi_Wakelock_SetMemoryPowerState");
     LOAD_SYM_OPT(api, Wakelock_GetDevicePowerState, "GxpCapi_Wakelock_GetDevicePowerState");
     LOAD_SYM_OPT(api, Wakelock_GetMemoryPowerState, "GxpCapi_Wakelock_GetMemoryPowerState");
     LOAD_SYM_OPT(api, AcquireWakelock, "GxpCapi_AcquireWakelock");
@@ -259,7 +184,7 @@ static int load_gxp(struct gxp_api *api) {
     return 0;
 }
 
-static int cmd_info(struct gxp_api *api) {
+static int cmd_info(struct gxp_api *api, int proto_fd) {
     uint32_t capi_maj = 0, capi_min = 0;
     if (api->GetVersion) {
         api->GetVersion(&capi_maj, &capi_min);
@@ -324,40 +249,52 @@ static int cmd_info(struct gxp_api *api) {
     uint32_t spec_coherency = api->Spec_GetBufferCoherencySupport(spec);
     uint32_t spec_virt = api->Spec_GetVirtualizationSupport(spec);
 
-    printf("{");
-    printf("\"gxp_lib\": ");
-    print_json_escaped(api->lib_path);
-    printf(", \"capi_version\": \"%u.%u\"", capi_maj, capi_min);
-    printf(", \"kernel_version\": \"%u.%u\"", kern_maj, kern_min);
-    printf(", \"device_family_id\": %u", fam);
-    printf(", \"device_family\": ");
-    print_json_escaped(device_family_name(fam));
-    printf(", \"max_core_count\": %u", max_cores);
-    printf(", \"max_virtual_device_count\": %u", max_vd);
-    printf(", \"max_concurrent_virtual_device_count\": %u", max_conc_vd);
-    printf(", \"buffer_coherency_support\": %s", coherency ? "true" : "false");
-    printf(", \"virtualization_support\": %s", virt ? "true" : "false");
-    printf(", \"fence_support\": %s", fence ? "true" : "false");
-    printf(", \"host_buffer_alignment\": %u", host_align);
-    printf(", \"device_spec\": {");
-    printf("\"device_family_id\": %u", spec_fam);
-    printf(", \"device_family\": ");
-    print_json_escaped(device_family_name(spec_fam));
-    printf(", \"core_count\": %u", spec_cores);
-    printf(", \"threads_per_core\": %u", threads_per_core);
-    printf(", \"tcm_kb_per_core\": %u", tcm_kb);
-    printf(", \"private_memory_kb_per_core\": %u", priv_kb);
-    printf(", \"shared_memory_kb_per_core\": %u", shared_kb);
-    printf(", \"cacheable_shared_memory_kb_all_cores\": %u", cacheable_shared_kb);
-    printf(", \"stack_size_kb\": %u", stack_size);
-    printf(", \"stack_location\": %u", stack_loc);
-    printf(", \"max_memory_allocation_blocks\": %u", max_mem_blocks);
-    printf(", \"max_virtual_device_count\": %u", spec_max_vd);
-    printf(", \"max_concurrent_virtual_device_count\": %u", spec_max_conc_vd);
-    printf(", \"buffer_coherency_support\": %s", spec_coherency ? "true" : "false");
-    printf(", \"virtualization_support\": %s", spec_virt ? "true" : "false");
-    printf("}}\n");
-    fflush(stdout);
+    if (dprintf(proto_fd, "{\"gxp_lib\": ") < 0 ||
+        bionic_write_json_escaped(proto_fd, api->lib_path) != 0 ||
+        dprintf(proto_fd,
+                ", \"capi_version\": \"%u.%u\""
+                ", \"kernel_version\": \"%u.%u\""
+                ", \"device_family_id\": %u"
+                ", \"device_family\": ",
+                capi_maj, capi_min, kern_maj, kern_min, fam) < 0 ||
+        bionic_write_json_escaped(proto_fd, device_family_name(fam)) != 0 ||
+        dprintf(proto_fd,
+                ", \"max_core_count\": %u"
+                ", \"max_virtual_device_count\": %u"
+                ", \"max_concurrent_virtual_device_count\": %u"
+                ", \"buffer_coherency_support\": %s"
+                ", \"virtualization_support\": %s"
+                ", \"fence_support\": %s"
+                ", \"host_buffer_alignment\": %u"
+                ", \"device_spec\": {\"device_family_id\": %u"
+                ", \"device_family\": ",
+                max_cores, max_vd, max_conc_vd,
+                coherency ? "true" : "false",
+                virt ? "true" : "false",
+                fence ? "true" : "false",
+                host_align, spec_fam) < 0 ||
+        bionic_write_json_escaped(proto_fd, device_family_name(spec_fam)) != 0 ||
+        dprintf(proto_fd,
+                ", \"core_count\": %u"
+                ", \"threads_per_core\": %u"
+                ", \"tcm_kb_per_core\": %u"
+                ", \"private_memory_kb_per_core\": %u"
+                ", \"shared_memory_kb_per_core\": %u"
+                ", \"cacheable_shared_memory_kb_all_cores\": %u"
+                ", \"stack_size_kb\": %u"
+                ", \"stack_location\": %u"
+                ", \"max_memory_allocation_blocks\": %u"
+                ", \"max_virtual_device_count\": %u"
+                ", \"max_concurrent_virtual_device_count\": %u"
+                ", \"buffer_coherency_support\": %s"
+                ", \"virtualization_support\": %s}}\n",
+                spec_cores, threads_per_core, tcm_kb, priv_kb, shared_kb,
+                cacheable_shared_kb, stack_size, stack_loc, max_mem_blocks,
+                spec_max_vd, spec_max_conc_vd,
+                spec_coherency ? "true" : "false",
+                spec_virt ? "true" : "false") < 0) {
+        goto cleanup;
+    }
     rc = 0;
 
 cleanup:
@@ -367,7 +304,7 @@ cleanup:
     return rc;
 }
 
-static int cmd_probe(struct gxp_api *api, long power_state, long hold_ms) {
+static int cmd_probe(struct gxp_api *api, int proto_fd, long power_state, long hold_ms) {
     if (!api->CreateDevice || !api->ReleaseDevice ||
         !api->CreateWakelockDescriptor || !api->ReleaseWakelockDescriptor ||
         !api->AcquireWakelock || !api->ReleaseWakelock) {
@@ -385,7 +322,7 @@ static int cmd_probe(struct gxp_api *api, long power_state, long hold_ms) {
     void *wl = NULL;
     int wl_held = 0;
     int rc = 1;
-    double t0 = now_ms();
+    double t0 = bionic_now_ms();
 
     char fw_active[256];
     char pwr_active[64];
@@ -453,9 +390,9 @@ static int cmd_probe(struct gxp_api *api, long power_state, long hold_ms) {
     uint32_t req_dev_pwr = api->Wakelock_GetDevicePowerState ? api->Wakelock_GetDevicePowerState(wl) : (uint32_t)power_state;
     uint32_t req_mem_pwr = api->Wakelock_GetMemoryPowerState ? api->Wakelock_GetMemoryPowerState(wl) : 0;
 
-    double t_wl0 = now_ms();
+    double t_wl0 = bionic_now_ms();
     err = api->AcquireWakelock(dev, wl);
-    double acquire_ms = now_ms() - t_wl0;
+    double acquire_ms = bionic_now_ms() - t_wl0;
     if (err != 0) {
         fprintf(stderr, "headless-gxp-worker: GxpCapi_AcquireWakelock failed (rc=%d)\n", err);
         goto cleanup;
@@ -476,9 +413,9 @@ static int cmd_probe(struct gxp_api *api, long power_state, long hold_ms) {
         read_sysfs_str(sysfs_freq, freq_active, sizeof(freq_active));
     }
 
-    double t_rel0 = now_ms();
+    double t_rel0 = bionic_now_ms();
     err = api->ReleaseWakelock(dev, wl);
-    double release_ms = now_ms() - t_rel0;
+    double release_ms = bionic_now_ms() - t_rel0;
     wl_held = 0;
     if (err != 0) {
         fprintf(stderr, "headless-gxp-worker: GxpCapi_ReleaseWakelock failed (rc=%d)\n", err);
@@ -495,42 +432,37 @@ static int cmd_probe(struct gxp_api *api, long power_state, long hold_ms) {
     api->ReleaseRuntime(rt);
     rt = NULL;
 
-    double total_ms = now_ms() - t0;
+    double total_ms = bionic_now_ms() - t0;
 
-    printf("{");
-    printf("\"status\": \"ok\"");
-    printf(", \"device_mode\": ");
-    print_json_escaped(dev_mode);
-    printf(", \"device_valid\": %s", dev_valid ? "true" : "false");
-    printf(", \"is_tachyon_device\": %s", is_tachyon ? "true" : "false");
-    printf(", \"error_recovery_supported\": %s", err_recovery ? "true" : "false");
-    printf(", \"requested_power_state\": %u", req_dev_pwr);
-    printf(", \"requested_memory_power_state\": %u", req_mem_pwr);
-    printf(", \"wakelock_acquired\": true");
-    printf(", \"wakelock_released\": true");
-    printf(", \"wakelock_acquire_ms\": %.3f", acquire_ms);
-    printf(", \"wakelock_release_ms\": %.3f", release_ms);
-    printf(", \"total_elapsed_ms\": %.3f", total_ms);
-    printf(", \"active_firmware_version\": ");
-    if (fw_active[0]) {
-        print_json_escaped(fw_active);
-    } else {
-        printf("null");
+    if (dprintf(proto_fd, "{\"status\": \"ok\", \"device_mode\": ") < 0 ||
+        bionic_write_json_escaped(proto_fd, dev_mode) != 0 ||
+        dprintf(proto_fd,
+                ", \"device_valid\": %s"
+                ", \"is_tachyon_device\": %s"
+                ", \"error_recovery_supported\": %s"
+                ", \"requested_power_state\": %u"
+                ", \"requested_memory_power_state\": %u"
+                ", \"wakelock_acquired\": true"
+                ", \"wakelock_released\": true"
+                ", \"wakelock_acquire_ms\": %.3f"
+                ", \"wakelock_release_ms\": %.3f"
+                ", \"total_elapsed_ms\": %.3f"
+                ", \"active_firmware_version\": ",
+                dev_valid ? "true" : "false",
+                is_tachyon ? "true" : "false",
+                err_recovery ? "true" : "false",
+                req_dev_pwr, req_mem_pwr, acquire_ms, release_ms, total_ms) < 0 ||
+        (fw_active[0] ? bionic_write_json_escaped(proto_fd, fw_active)
+                      : bionic_write_exact(proto_fd, "null", 4)) != 0 ||
+        dprintf(proto_fd, ", \"active_runtime_status\": ") < 0 ||
+        (pwr_active[0] ? bionic_write_json_escaped(proto_fd, pwr_active)
+                       : bionic_write_exact(proto_fd, "null", 4)) != 0 ||
+        dprintf(proto_fd, ", \"active_cur_freq_raw\": ") < 0 ||
+        (freq_active[0] ? bionic_write_json_escaped(proto_fd, freq_active)
+                        : bionic_write_exact(proto_fd, "null", 4)) != 0 ||
+        bionic_write_exact(proto_fd, "}\n", 2) != 0) {
+        goto cleanup;
     }
-    printf(", \"active_runtime_status\": ");
-    if (pwr_active[0]) {
-        print_json_escaped(pwr_active);
-    } else {
-        printf("null");
-    }
-    printf(", \"active_cur_freq_raw\": ");
-    if (freq_active[0]) {
-        print_json_escaped(freq_active);
-    } else {
-        printf("null");
-    }
-    printf("}\n");
-    fflush(stdout);
     rc = 0;
 
 cleanup:
@@ -544,30 +476,37 @@ cleanup:
 
 int main(int argc, char **argv, char **envp) {
     (void)envp;
+    (void)bionic_ignore_sigpipe();
+    int proto_fd = bionic_open_proto_fd("headless-gxp-worker");
+    if (proto_fd < 0) {
+        return 1;
+    }
     if (argc < 2) {
         fprintf(stderr, "usage: headless-gxp-worker <info|probe [power_state] [hold_ms]>\n");
+        close(proto_fd);
         return 2;
     }
     struct gxp_api api;
     memset(&api, 0, sizeof(api));
     if (load_gxp(&api) != 0) {
+        close(proto_fd);
         return 1;
     }
 
     int rc = 2;
     if (strcmp(argv[1], "info") == 0) {
-        rc = cmd_info(&api);
+        rc = cmd_info(&api, proto_fd);
     } else if (strcmp(argv[1], "probe") == 0) {
         long power_state = 1; /* READY */
         long hold_ms = 50;
-        if (argc >= 3 && parse_bounded_long(argv[2], 0, 32, &power_state) != 0) {
+        if (argc >= 3 && bionic_parse_bounded_long(argv[2], 0, 32, &power_state) != 0) {
             fprintf(stderr, "headless-gxp-worker: power_state must be 0..32\n");
             rc = 2;
-        } else if (argc >= 4 && parse_bounded_long(argv[3], 0, MAX_HOLD_MS, &hold_ms) != 0) {
+        } else if (argc >= 4 && bionic_parse_bounded_long(argv[3], 0, MAX_HOLD_MS, &hold_ms) != 0) {
             fprintf(stderr, "headless-gxp-worker: hold_ms must be 0..%ld\n", MAX_HOLD_MS);
             rc = 2;
         } else {
-            rc = cmd_probe(&api, power_state, hold_ms);
+            rc = cmd_probe(&api, proto_fd, power_state, hold_ms);
         }
     } else {
         fprintf(stderr, "headless-gxp-worker: unknown command '%s'\n", argv[1]);
@@ -577,24 +516,8 @@ int main(int argc, char **argv, char **envp) {
     if (api.dl_handle) {
         dlclose(api.dl_handle);
     }
+    close(proto_fd);
     return rc;
 }
 
-struct {
-    void *preinit;
-    void *init;
-    void *fini;
-    void *reserved;
-} __bionic_structors = {0, 0, 0, 0};
-
-__asm__(
-    ".global _start\n"
-    "_start:\n"
-    "  mov x0, sp\n"
-    "  mov x1, #0\n"
-    "  adrp x2, main\n"
-    "  add x2, x2, :lo12:main\n"
-    "  adrp x3, __bionic_structors\n"
-    "  add x3, x3, :lo12:__bionic_structors\n"
-    "  b __libc_init\n"
-);
+BIONIC_DEFINE_CRT_START();

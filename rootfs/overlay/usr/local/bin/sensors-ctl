@@ -26,20 +26,32 @@ License: AGPL-3.0-only
 from __future__ import annotations
 
 import argparse
-import importlib.util
+import contextlib
 import json
 import os
 import pathlib
 import shlex
-import signal
 import subprocess
 import sys
-from typing import Any
+import tempfile
+from typing import Any, Iterator
+
+for _lib_dir in (
+    pathlib.Path(__file__).resolve().parent.parent / "lib" / "headless-phone",
+    pathlib.Path(__file__).resolve().parent.parent / "lib",
+    pathlib.Path("/usr/lib/headless-phone"),
+    pathlib.Path("/usr/local/lib"),
+):
+    if (_lib_dir / "headless_sysfs.py").is_file():
+        if str(_lib_dir) not in sys.path:
+            sys.path.insert(0, str(_lib_dir))
+        break
+
+import headless_sysfs as _hsys  # noqa: E402
+
 
 def _default_lib_dir() -> pathlib.Path:
-    fhs = pathlib.Path("/usr/lib/headless-phone/sensors")
-    legacy = pathlib.Path("/usr/local/lib/headless-sensors")
-    return fhs if fhs.is_dir() or not legacy.is_dir() else legacy
+    return _hsys.resolve_lib_dir("sensors")
 
 
 DEFAULT_LIB_DIR = _default_lib_dir()
@@ -106,44 +118,18 @@ DEFAULT_READ_GROUP = ("accel", "gyro", "mag", "baro", "light", "prox")
 
 
 def _load_bionic_helper() -> Any:
-    candidates = [
-        pathlib.Path(__file__).resolve().parent.parent / "lib" / "headless-phone" / "headless_bionic.py",
-        pathlib.Path(__file__).resolve().parent.parent / "lib" / "headless_bionic.py",
-        pathlib.Path("/usr/lib/headless-phone/headless_bionic.py"),
-        pathlib.Path("/usr/local/lib/headless_bionic.py"),
-    ]
-    for path in candidates:
-        if path.is_file():
-            spec = importlib.util.spec_from_file_location("headless_bionic", path)
-            if spec and spec.loader:
-                mod = importlib.util.module_from_spec(spec)
-                spec.loader.exec_module(mod)
-                return mod
-    raise RuntimeError("unable to locate headless_bionic.py")
+    import headless_bionic
+
+    return headless_bionic
 
 
-def _read_text(path: pathlib.Path) -> str | None:
-    try:
-        val = path.read_text(encoding="utf-8", errors="replace").strip()
-        return val if val else None
-    except OSError:
-        return None
+_read_text = _hsys.read_sysfs_text
 
 
 def _parse_hex_bitmap(text: str | None, *, word_bits: int = 64) -> int | None:
     if not text:
         return None
-    tokens = text.strip().split()
-    if not tokens:
-        return 0
-    mask = 0
-    for tok in tokens:
-        try:
-            word = int(tok, 16)
-        except ValueError:
-            return None
-        mask = (mask << word_bits) | word
-    return mask
+    return _hsys.parse_capability_bitmap(text, word_bits=word_bits)
 
 
 def discover_usf_sysfs(
@@ -314,11 +300,18 @@ def read_hinge_hall_status(
 
     sysfs_path: pathlib.Path | None = None
     driver_ctrl_entries = {"bind", "unbind", "uevent", "module"}
-
-    try:
-        if hall_driver_dir.is_dir():
-            for entry in sorted(hall_driver_dir.iterdir()):
-                if entry.name in driver_ctrl_entries:
+    scan_roots: tuple[tuple[pathlib.Path, bool], ...] = (
+        (hall_driver_dir, False),
+        (platform_dir, True),
+    )
+    for root_dir, require_hall_name in scan_roots:
+        try:
+            if not root_dir.is_dir():
+                continue
+            for entry in sorted(root_dir.iterdir()):
+                if not require_hall_name and entry.name in driver_ctrl_entries:
+                    continue
+                if require_hall_name and "hall" not in entry.name.lower():
                     continue
                 try:
                     if (entry / "state").is_file():
@@ -326,23 +319,10 @@ def read_hinge_hall_status(
                         break
                 except OSError:
                     continue
-    except OSError:
-        pass
-
-    if sysfs_path is None:
-        try:
-            if platform_dir.is_dir():
-                for entry in sorted(platform_dir.iterdir()):
-                    if "hall" not in entry.name.lower():
-                        continue
-                    try:
-                        if (entry / "state").is_file():
-                            sysfs_path = entry.resolve() if entry.is_symlink() else entry
-                            break
-                    except OSError:
-                        continue
         except OSError:
             pass
+        if sysfs_path is not None:
+            break
 
     state_val: int | None = None
     if sysfs_path is not None:
@@ -409,29 +389,26 @@ def select_sensor_handles(
     chosen: list[dict[str, Any]] = []
     seen_handles: set[int] = set()
     by_handle = {int(s["handle"]): s for s in sensors}
+
+    def _add_match(match: dict[str, Any] | None) -> bool:
+        if match is None:
+            return False
+        handle = int(match["handle"])
+        if handle not in seen_handles:
+            seen_handles.add(handle)
+            chosen.append(match)
+        return True
+
     for tok in tokens:
         if tok in SENSOR_ALIASES:
             want_type = SENSOR_ALIASES[tok]
-            match = next((s for s in sensors if int(s["type"]) == want_type), None)
-            if match and int(match["handle"]) not in seen_handles:
-                seen_handles.add(int(match["handle"]))
-                chosen.append(match)
-            continue
-        if tok.isdigit():
+            _add_match(next((s for s in sensors if int(s["type"]) == want_type), None))
+        elif tok.isdigit():
             val = int(tok)
-            if val in by_handle and val not in seen_handles:
-                seen_handles.add(val)
-                chosen.append(by_handle[val])
-                continue
-            match = next((s for s in sensors if int(s["type"]) == val), None)
-            if match and int(match["handle"]) not in seen_handles:
-                seen_handles.add(int(match["handle"]))
-                chosen.append(match)
-            continue
-        match = next((s for s in sensors if tok in str(s.get("name", "")).lower()), None)
-        if match and int(match["handle"]) not in seen_handles:
-            seen_handles.add(int(match["handle"]))
-            chosen.append(match)
+            if not _add_match(by_handle.get(val)):
+                _add_match(next((s for s in sensors if int(s["type"]) == val), None))
+        else:
+            _add_match(next((s for s in sensors if tok in str(s.get("name", "")).lower()), None))
     return chosen
 
 
@@ -511,6 +488,9 @@ def _ensure_ready(args: argparse.Namespace) -> None:
 
 
 def _fetch_sensor_list(args: argparse.Namespace, bio: Any, paths: dict[str, pathlib.Path]) -> list[dict[str, Any]]:
+    warn_fn = getattr(bio, "warn_android_compat_sysctls", None)
+    if callable(warn_fn):
+        warn_fn("sensors-ctl")
     cmd = _build_ns_worker_cmd(
         ["list"],
         bio=bio,
@@ -522,6 +502,24 @@ def _fetch_sensor_list(args: argparse.Namespace, bio: Any, paths: dict[str, path
     if proc.returncode != 0:
         raise RuntimeError(f"sensor worker list failed (rc={proc.returncode}): {proc.stderr.strip()}")
     return json.loads(proc.stdout)
+
+
+@contextlib.contextmanager
+def _sensor_selection_session(
+    args: argparse.Namespace,
+) -> Iterator[tuple[Any, pathlib.Path, dict[str, pathlib.Path], list[dict[str, Any]], dict[int, dict[str, Any]], str, int]]:
+    _ensure_ready(args)
+    bio = _load_bionic_helper()
+    runtime_dir = pathlib.Path(args.runtime_dir)
+    with bio.use_runtime(runtime_dir, auto_setup=True) as paths:
+        sensors = _fetch_sensor_list(args, bio, paths)
+        chosen = select_sensor_handles(sensors, args.sensors)
+        if not chosen:
+            raise ValueError(f"no sensors matched '{args.sensors}'")
+        by_handle = {int(s["handle"]): s for s in chosen}
+        handle_csv = ",".join(str(s["handle"]) for s in chosen)
+        period_ns = max(1_000_000, int(1_000_000_000 / max(args.rate, 0.5)))
+        yield bio, runtime_dir, paths, chosen, by_handle, handle_csv, period_ns
 
 
 def cmd_setup(args: argparse.Namespace) -> int:
@@ -627,20 +625,9 @@ def cmd_list(args: argparse.Namespace) -> int:
 
 
 def cmd_read(args: argparse.Namespace) -> int:
-    _ensure_ready(args)
-    bio = _load_bionic_helper()
-    runtime_dir = pathlib.Path(args.runtime_dir)
-    with bio.use_runtime(runtime_dir, auto_setup=True) as paths:
-        sensors = _fetch_sensor_list(args, bio, paths)
-        chosen = select_sensor_handles(sensors, args.sensors)
-        if not chosen:
-            raise ValueError(f"no sensors matched '{args.sensors}'")
-        by_handle = {int(s["handle"]): s for s in chosen}
-        handle_csv = ",".join(str(s["handle"]) for s in chosen)
-        period_ns = max(1_000_000, int(1_000_000_000 / max(args.rate, 0.5)))
+    with _sensor_selection_session(args) as (bio, runtime_dir, paths, chosen, by_handle, handle_csv, period_ns):
         target_samples = max(len(chosen) * args.samples, args.samples)
         timeout_ms = int(args.timeout * 1000)
-
         per_sensor_samples = max(1, int(args.samples))
         cmd = _build_ns_worker_cmd(
             ["read", handle_csv, str(period_ns), str(target_samples), str(timeout_ms), "0", str(per_sensor_samples)],
@@ -678,20 +665,10 @@ def cmd_read(args: argparse.Namespace) -> int:
 
 
 def cmd_stream(args: argparse.Namespace) -> int:
-    _ensure_ready(args)
-    bio = _load_bionic_helper()
-    runtime_dir = pathlib.Path(args.runtime_dir)
     interrupted = False
-    with bio.use_runtime(runtime_dir, auto_setup=True) as paths:
-        sensors = _fetch_sensor_list(args, bio, paths)
-        chosen = select_sensor_handles(sensors, args.sensors)
-        if not chosen:
-            raise ValueError(f"no sensors matched '{args.sensors}'")
-        by_handle = {int(s["handle"]): s for s in chosen}
-        handle_csv = ",".join(str(s["handle"]) for s in chosen)
-        period_ns = max(1_000_000, int(1_000_000_000 / max(args.rate, 0.5)))
+    stderr_out = ""
+    with _sensor_selection_session(args) as (bio, runtime_dir, paths, _chosen, by_handle, handle_csv, period_ns):
         timeout_ms = int(args.duration * 1000) if args.duration > 0 else 0
-
         cmd = _build_ns_worker_cmd(
             ["read", handle_csv, str(period_ns), str(args.count), str(timeout_ms)],
             bio=bio,
@@ -699,59 +676,56 @@ def cmd_stream(args: argparse.Namespace) -> int:
             runtime_dir=runtime_dir,
             lib_dir=pathlib.Path(args.lib_dir),
         )
-        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
-        prev_sigterm = None
-        if hasattr(signal, "SIGTERM"):
-            def _on_sigterm(_signum: int, _frame: object) -> None:
-                raise KeyboardInterrupt
-
-            prev_sigterm = signal.signal(signal.SIGTERM, _on_sigterm)
+        err_file = tempfile.TemporaryFile(mode="w+t", encoding="utf-8", errors="replace")
+        proc: subprocess.Popen[str] | None = None
         try:
-            assert proc.stdout is not None
-            for line in proc.stdout:
-                line = line.strip()
-                if not line:
-                    continue
-                ev = json.loads(line)
-                info = by_handle.get(int(ev["handle"]), {})
-                ev["name"] = info.get("name", "")
-                if args.json:
-                    print(json.dumps(ev), flush=True)
-                else:
-                    print(format_sample_line(ev, by_handle), flush=True)
+            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=err_file, text=True)
+            with _hsys.sigterm_as_interrupt():
+                assert proc.stdout is not None
+                for line in proc.stdout:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    ev = json.loads(line)
+                    info = by_handle.get(int(ev["handle"]), {})
+                    ev["name"] = info.get("name", "")
+                    if args.json:
+                        print(json.dumps(ev), flush=True)
+                    else:
+                        print(format_sample_line(ev, by_handle), flush=True)
         except KeyboardInterrupt:
             interrupted = True
-            if proc.poll() is None:
-                try:
-                    proc.terminate()
-                except OSError:
-                    pass
         finally:
-            if prev_sigterm is not None and hasattr(signal, "SIGTERM"):
-                signal.signal(signal.SIGTERM, prev_sigterm)
-            if proc.poll() is None:
-                try:
-                    proc.terminate()
-                except OSError:
-                    pass
-            # Close stdout before waiting so a worker blocked on a full pipe unblocks
-            # immediately via EPIPE (SIGPIPE is ignored in worker.c) and runs HAL deactivation.
-            if proc.stdout is not None:
-                try:
-                    proc.stdout.close()
-                except OSError:
-                    pass
-            if proc.poll() is None:
-                try:
-                    proc.wait(timeout=3.0)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-                    proc.wait(timeout=2.0)
-            else:
-                proc.wait()
+            if proc is not None:
+                if proc.poll() is None:
+                    try:
+                        proc.terminate()
+                    except OSError:
+                        pass
+                # Close stdout before waiting so a worker blocked on a full pipe unblocks
+                # immediately via EPIPE (SIGPIPE is ignored in worker.c) and runs HAL deactivation.
+                if proc.stdout is not None:
+                    try:
+                        proc.stdout.close()
+                    except OSError:
+                        pass
+                if proc.poll() is None:
+                    try:
+                        proc.wait(timeout=3.0)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait(timeout=2.0)
+                else:
+                    proc.wait()
+            err_file.seek(0)
+            stderr_out = err_file.read().strip()
+            err_file.close()
     if interrupted:
         return 0
-    return 0 if proc.returncode == 0 else int(proc.returncode or 1)
+    rc = 0 if proc is not None and proc.returncode == 0 else int((proc.returncode if proc is not None else 1) or 1)
+    if rc != 0 and stderr_out:
+        print(f"sensors-ctl: worker stderr: {stderr_out}", file=sys.stderr)
+    return rc
 
 
 def build_parser() -> argparse.ArgumentParser:

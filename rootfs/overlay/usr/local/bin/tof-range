@@ -25,12 +25,12 @@ License: AGPL-3.0-only
 from __future__ import annotations
 
 import argparse
+import contextlib
 import ctypes
 import json
 import math
 import os
 import pathlib
-import re
 import select
 import signal
 import stat
@@ -39,12 +39,31 @@ import subprocess
 import sys
 import time
 import zipfile
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
+
+for _lib_dir in (
+    pathlib.Path(__file__).resolve().parent.parent / "lib" / "headless-phone",
+    pathlib.Path(__file__).resolve().parent.parent / "lib",
+    pathlib.Path("/usr/lib/headless-phone"),
+    pathlib.Path("/usr/local/lib"),
+):
+    if (_lib_dir / "headless_sysfs.py").is_file():
+        if str(_lib_dir) not in sys.path:
+            sys.path.insert(0, str(_lib_dir))
+        break
+
+import headless_sysfs as _hsys  # noqa: E402
 
 try:
     import fcntl
 except ImportError:  # Non-POSIX hosts running unit tests
     fcntl = None  # type: ignore[assignment]
+
+
+def _load_bionic_helper() -> Any:
+    import headless_bionic
+
+    return headless_bionic
 
 DEFAULT_DEV_DIR = pathlib.Path("/dev")
 DEFAULT_DEV_INPUT = pathlib.Path("/dev/input")
@@ -63,17 +82,17 @@ LWIS_TOF_PREFIX = "lwis-tof-"
 BACKEND_CHOICES: tuple[str, ...] = ("auto", "stmvl53l1", "lwis-tof")
 GRID_CHOICES: tuple[str, ...] = ("8x8", "4x4")
 
-# Google LWIS ioctl ABI (#pragma pack(4) in lwis_commands.h)
-LWIS_CMD_PACKET = 0xC0104C64
-LWIS_CMD_ID_GET_DEVICE_INFO = 0x10000
-LWIS_CMD_ID_DEVICE_ENABLE = 0x10100
-LWIS_CMD_ID_DEVICE_DISABLE = 0x10200
-LWIS_CMD_ID_REG_IO = 0x30000
-LWIS_IO_ENTRY_READ = 0
+# Google LWIS ioctl ABI (shared with flashlight via headless_sysfs)
+LWIS_CMD_PACKET = _hsys.LWIS_CMD_PACKET
+LWIS_CMD_ID_GET_DEVICE_INFO = _hsys.LWIS_CMD_ID_GET_DEVICE_INFO
+LWIS_CMD_ID_DEVICE_ENABLE = _hsys.LWIS_CMD_ID_DEVICE_ENABLE
+LWIS_CMD_ID_DEVICE_DISABLE = _hsys.LWIS_CMD_ID_DEVICE_DISABLE
+LWIS_CMD_ID_REG_IO = _hsys.LWIS_CMD_ID_REG_IO
+LWIS_IO_ENTRY_READ = _hsys.LWIS_IO_ENTRY_READ
 LWIS_IO_ENTRY_READ_BATCH = 1
-LWIS_IO_ENTRY_WRITE = 2
+LWIS_IO_ENTRY_WRITE = _hsys.LWIS_IO_ENTRY_WRITE
 LWIS_IO_ENTRY_WRITE_BATCH = 3
-LWIS_IO_ENTRY_SIZE = 40  # int32 type + int32 bid + uint64 offset + 24B union payload
+LWIS_IO_ENTRY_SIZE = _hsys.LWIS_IO_ENTRY_SIZE
 LWIS_SPI_BATCH_CHUNK = 2048
 LWIS_DEVICE_TYPE_SPI = 6
 LWIS_DEVICE_TYPE_NAMES: dict[int, str] = {
@@ -159,7 +178,6 @@ ABS_HAT3X = 22
 ABS_HAT3Y = 23
 ABS_TILT_X = 26
 ABS_TILT_Y = 27
-ABS_TOOL_WIDTH = 28
 
 RANGE_STATUS_NAMES: dict[int, str] = {
     0: "valid",
@@ -475,10 +493,8 @@ def find_tof_input_device(
     if not sysfs_dir.is_dir():
         return None
     for entry in sorted(sysfs_dir.glob("event*")):
-        name_file = entry / "device" / "name"
-        try:
-            name = name_file.read_text(encoding="utf-8", errors="replace").strip()
-        except OSError:
+        name = _hsys.read_sysfs_text(entry / "device" / "name")
+        if not name:
             continue
         if "VL53L1" in name.upper() or "VL53L3" in name.upper():
             dev = dev_dir / entry.name
@@ -489,8 +505,7 @@ def find_tof_input_device(
 
 def is_lwis_loaded(lwis_sysfs: pathlib.Path | None = None) -> bool:
     """Return True if the Google LWIS driver sysfs directory (/sys/module/lwis) is present."""
-    sysfs = DEFAULT_LWIS_SYSFS if lwis_sysfs is None else lwis_sysfs
-    return sysfs.is_dir()
+    return _hsys.is_lwis_loaded(DEFAULT_LWIS_SYSFS if lwis_sysfs is None else lwis_sysfs)
 
 
 def discover_lwis_tof_devices(dev_dir: pathlib.Path | None = None) -> list[pathlib.Path]:
@@ -523,18 +538,7 @@ def _is_lwis_tof_path(path: pathlib.Path | str | None) -> bool:
 
 
 def _read_driver_name(i2c_path: pathlib.Path) -> str | None:
-    driver_link = i2c_path / "driver"
-    try:
-        if not driver_link.is_symlink():
-            return None
-        if driver_link.exists():
-            name = driver_link.resolve().name
-            if name:
-                return name
-        target = os.readlink(driver_link)
-        return pathlib.PurePosixPath(target.replace("\\", "/")).name or None
-    except OSError:
-        return None
+    return _hsys.read_driver_name(i2c_path, check_uevent=False)
 
 
 def _is_stmvl53l1_i2c_device(
@@ -548,10 +552,7 @@ def _is_stmvl53l1_i2c_device(
         return True
     name_path = i2c_path / "name"
     if name_path.is_file():
-        try:
-            name = name_path.read_text(encoding="utf-8", errors="replace").strip().lower()
-        except OSError:
-            name = ""
+        name = (_hsys.read_sysfs_text(name_path) or "").lower()
         if name:
             return any(tok in name for tok in ("vl53l1", "vl53l3", "stmvl53"))
     return allow_unnamed
@@ -625,41 +626,6 @@ def _resolve_backend(
     )
 
 
-_LOOP_DEV_RE = re.compile(r"^/dev/loop(\d+)$")
-
-
-def _decode_proc_mount_path(raw_field: str) -> str:
-    return re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), raw_field)
-
-
-def _norm_mount_path(path: str) -> str:
-    cleaned = os.path.normpath(path)
-    return cleaned if cleaned else "/"
-
-
-def _get_exact_mount_entry(
-    target: pathlib.Path,
-    *,
-    proc_mounts: pathlib.Path = pathlib.Path("/proc/mounts"),
-) -> tuple[str, str, str, str] | None:
-    if not proc_mounts.is_file():
-        return None
-    mounts_text = proc_mounts.read_text(encoding="utf-8", errors="replace")
-    candidates = {
-        _norm_mount_path(str(target)),
-        _norm_mount_path(os.path.realpath(str(target))),
-    }
-    matched: tuple[str, str, str, str] | None = None
-    for line in mounts_text.splitlines():
-        fields = line.split()
-        if len(fields) < 4:
-            continue
-        mnt = _norm_mount_path(_decode_proc_mount_path(fields[1]))
-        if mnt in candidates:
-            matched = (_decode_proc_mount_path(fields[0]), mnt, fields[2], fields[3])
-    return matched
-
-
 def verify_ro_apex_mount(
     apex_dir: pathlib.Path,
     *,
@@ -671,34 +637,17 @@ def verify_ro_apex_mount(
     if vendor_apex is None or not vendor_apex.is_file():
         return False, f"vendor APEX source missing or non-file ({vendor_apex}); refusing unverified loop mount"
     try:
-        entry = _get_exact_mount_entry(apex_dir, proc_mounts=proc_mounts)
-    except OSError as exc:
-        return False, f"cannot read {proc_mounts}: {exc}"
-    if entry is None:
-        return False, f"no mount entry found at {apex_dir}"
-    src_dev, _mnt, _fstype, opts_str = entry
-    opts = opts_str.split(",")
-    if "ro" not in opts:
-        return False, f"APEX mount at {apex_dir} is not read-only (opts={opts_str!r})"
-    m = _LOOP_DEV_RE.match(src_dev)
-    if not m:
-        return False, f"APEX mount source {src_dev!r} at {apex_dir} is not a loop device"
-    try:
         want_off, want_sz = find_apex_payload_span(vendor_apex)
-    except (OSError, RuntimeError, zipfile.BadZipFile) as exc:
+    except (OSError, RuntimeError, zipfile.BadZipFile, KeyError) as exc:
         return False, f"cannot inspect {vendor_apex}: {exc}"
-    loop_sys = sys_block_dir / f"loop{m.group(1)}" / "loop"
-    try:
-        backing = (loop_sys / "backing_file").read_text(encoding="utf-8", errors="replace").strip()
-        got_off = int((loop_sys / "offset").read_text(encoding="utf-8").strip())
-        got_sz = int((loop_sys / "sizelimit").read_text(encoding="utf-8").strip())
-    except (OSError, ValueError) as exc:
-        return False, f"cannot verify loop metadata in {loop_sys}: {exc}"
-    if _norm_mount_path(os.path.realpath(backing)) != _norm_mount_path(os.path.realpath(str(vendor_apex))):
-        return False, f"APEX loop backing_file mismatch ({backing!r} != {vendor_apex})"
-    if got_off != want_off or got_sz != want_sz:
-        return False, f"APEX loop span mismatch ({got_off}:{got_sz} != {want_off}:{want_sz})"
-    return True, "ok"
+    return _load_bionic_helper().verify_apex_loop_mount(
+        apex_dir,
+        vendor_apex,
+        want_off,
+        want_sz,
+        proc_mounts=proc_mounts,
+        sys_block_dir=sys_block_dir,
+    )
 
 
 def _umount_checked(
@@ -706,23 +655,7 @@ def _umount_checked(
     *,
     proc_mounts: pathlib.Path = pathlib.Path("/proc/mounts"),
 ) -> str | None:
-    if not target.exists():
-        return None
-    last_detail = ""
-    last_rc = 0
-    for attempt in range(2):
-        res = subprocess.run(["umount", str(target)], capture_output=True, text=True, check=False)
-        last_rc = res.returncode
-        last_detail = (res.stderr or res.stdout).strip()
-        try:
-            still_mounted = _get_exact_mount_entry(target, proc_mounts=proc_mounts) is not None
-        except OSError as exc:
-            return f"umount {target} verification failed (rc={last_rc}): {exc}"
-        if last_rc == 0 and not still_mounted:
-            return None
-        if attempt == 0:
-            time.sleep(0.05)
-    return f"umount {target} failed (rc={last_rc}): {last_detail or 'mount entry still active'}"
+    return _load_bionic_helper().umount_checked(target, proc_mounts=proc_mounts, retries=2)
 
 
 def _open_regular_file_under_root(root_dir: pathlib.Path, rel_path: pathlib.PurePosixPath) -> int:
@@ -826,25 +759,7 @@ def resolve_tarasque_firmware_source(
 
 def find_apex_payload_span(apex_path: pathlib.Path) -> tuple[int, int]:
     """Return (byte_offset, byte_size) of uncompressed apex_payload.img inside an .apex ZIP."""
-    with zipfile.ZipFile(apex_path, "r") as zf:
-        info = zf.getinfo("apex_payload.img")
-        if info.compress_type != zipfile.ZIP_STORED:
-            raise RuntimeError(
-                f"{apex_path}: apex_payload.img is compressed (method={info.compress_type}); "
-                "expected uncompressed ZIP_STORED payload"
-            )
-        with apex_path.open("rb") as f:
-            f.seek(info.header_offset)
-            hdr = f.read(30)
-            if len(hdr) < 30:
-                raise RuntimeError(f"{apex_path}: truncated local ZIP header")
-            sig, _, _, _, _, _, _, _, _, nlen, elen = struct.unpack("<IHHHHHIIIHH", hdr)
-            if sig != 0x04034B50:
-                raise RuntimeError(f"{apex_path}: invalid ZIP local header signature")
-            data_offset = info.header_offset + 30 + nlen + elen
-    if info.file_size <= 0:
-        raise RuntimeError(f"{apex_path}: empty apex_payload.img")
-    return data_offset, info.file_size
+    return _load_bionic_helper().find_apex_payload_span(apex_path)
 
 
 def extract_akupara_firmware(elf_bytes: bytes) -> dict[str, Any]:
@@ -952,19 +867,14 @@ def extract_akupara_presets(elf_bytes: bytes) -> dict[tuple[str, int], bytes]:
 
 
 def _mount_apex_readonly(apex_path: pathlib.Path, target: pathlib.Path, offset: int, size: int) -> None:
-    base_opts = ["ro", "nosuid", "nodev", "noexec", "loop", f"offset={offset}", f"sizelimit={size}"]
-    last_err = ""
-    for extra in (["norecovery"], ["noload"], []):
-        res = subprocess.run(
-            ["mount", "-o", ",".join(base_opts + extra), str(apex_path), str(target)],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        if res.returncode == 0:
-            return
-        last_err = (res.stderr or res.stdout).strip()
-    raise RuntimeError(f"failed to mount {apex_path} read-only at {target}: {last_err}")
+    _load_bionic_helper().mount_ro(
+        apex_path,
+        target,
+        loop=True,
+        offset=offset,
+        sizelimit=size,
+        noexec=True,
+    )
 
 
 def load_tarasque_firmware_bundle(
@@ -1003,20 +913,25 @@ def load_tarasque_firmware_bundle(
                 "or run 'sudo camera-ctl setup' first"
             )
         offset, size = find_apex_payload_span(source_path)
-        work_root = DEFAULT_TOF_RUN_DIR if run_dir is None else run_dir
-        work_root.mkdir(parents=True, exist_ok=True)
-        os.chmod(work_root, 0o700)
+        bio = _load_bionic_helper()
+        work_root = bio.ensure_trusted_dir(
+            DEFAULT_TOF_RUN_DIR if run_dir is None else run_dir,
+            mode=0o700,
+            parents=True,
+        )
         lock_file = work_root / ".apex.lock"
-        lock_fd = os.open(str(lock_file), os.O_CREAT | os.O_RDWR, 0o600)
-        locked = False
+        lock_fd = _hsys.acquire_file_lock(
+            lock_file,
+            blocking=True,
+            mode=0o600,
+            verify_trusted=bio.verify_trusted_path,
+            check_stat=lambda st, p: bio._check_stat_trusted(st, p, expected_uid=bio._trusted_uid()),
+        )
         mnt_dir: pathlib.Path | None = None
         mounted = False
         umount_err: str | None = None
         primary_exc = False
         try:
-            if fcntl is not None:
-                fcntl.flock(lock_fd, fcntl.LOCK_EX)
-                locked = True
             mnt_dir = work_root / f"apex.{os.getpid()}.{time.monotonic_ns()}"
             mnt_dir.mkdir(mode=0o700)
             _mount_apex_readonly(source_path, mnt_dir, offset, size)
@@ -1041,15 +956,7 @@ def load_tarasque_firmware_bundle(
                     mnt_dir.rmdir()
                 except OSError as exc:
                     umount_err = f"rmdir {mnt_dir} failed: {exc}"
-            if locked and fcntl is not None:
-                try:
-                    fcntl.flock(lock_fd, fcntl.LOCK_UN)
-                except OSError:
-                    pass
-            try:
-                os.close(lock_fd)
-            except OSError:
-                pass
+            _hsys.release_file_lock(lock_fd)
             if umount_err is not None:
                 if primary_exc:
                     print(f"[tof-range] WARNING: {umount_err}", file=sys.stderr)
@@ -1109,27 +1016,50 @@ def decode_lwis_tof_chip(device_id: int | None, revision_id: int | None) -> str 
 def _lwis_ioctl_packet(fd: int, buf: bytearray) -> int:
     if fcntl is None:
         raise RuntimeError("fcntl is unavailable on this platform")
-    fcntl.ioctl(fd, LWIS_CMD_PACKET, buf, True)
-    _cmd_id, ret_code, _next = struct.unpack_from("<IiQ", buf, 0)
-    if ret_code != 0:
-        raise OSError(f"LWIS command failed with ret_code={ret_code}")
-    return ret_code
+    return _hsys.lwis_ioctl_packet(fd, buf, ioctl_fn=fcntl.ioctl)
 
 
 def _lwis_reg_io(fd: int, ops: list[tuple[int, int, int]]) -> list[tuple[int, int]]:
-    arr = bytearray()
-    for op_type, offset, val in ops:
-        arr += struct.pack("<iiQQ16x", op_type, 0, offset, val)
-    c_arr = (ctypes.c_ubyte * len(arr)).from_buffer(arr)
-    cmd = bytearray(
-        struct.pack("<IiQIQ", LWIS_CMD_ID_REG_IO, 0, 0, len(ops), ctypes.addressof(c_arr))
+    if fcntl is None:
+        raise RuntimeError("fcntl is unavailable on this platform")
+    return _hsys.lwis_reg_io(fd, ops, ioctl_fn=fcntl.ioctl)
+
+
+def _lwis_set_device_enabled(fd: int, enabled: bool) -> None:
+    cmd_id = LWIS_CMD_ID_DEVICE_ENABLE if enabled else LWIS_CMD_ID_DEVICE_DISABLE
+    _lwis_ioctl_packet(fd, bytearray(struct.pack("<IiQ", cmd_id, 0, 0)))
+
+
+def _acquire_camera_isp_lock(lock_path: pathlib.Path, *, timeout_s: float) -> int:
+    """Acquire exclusive camera ISP flock with bounded retry; raises TimeoutError/RuntimeError/OSError."""
+    if not lock_path.parent.is_dir():
+        raise RuntimeError(
+            f"camera ISP lock parent missing ({lock_path.parent}); refusing uncoordinated LWIS ToF access"
+        )
+    lock_fd = os.open(
+        str(lock_path),
+        os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0),
+        0o600,
     )
-    _lwis_ioctl_packet(fd, cmd)
-    results: list[tuple[int, int]] = []
-    for idx in range(len(ops)):
-        _t, _bid, offset, val = struct.unpack_from("<iiQQ", arr, idx * LWIS_IO_ENTRY_SIZE)
-        results.append((offset, val))
-    return results
+    deadline = time.monotonic() + max(0.0, timeout_s)
+    try:
+        while True:
+            try:
+                assert fcntl is not None
+                fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return lock_fd
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(
+                        f"camera ISP lock ({lock_path}) held by another process for >{timeout_s:.1f}s"
+                    ) from None
+                time.sleep(0.05)
+    except BaseException:
+        try:
+            os.close(lock_fd)
+        except OSError:
+            pass
+        raise
 
 
 def _lwis_spi_write_u8(fd: int, reg: int, val: int) -> None:
@@ -1156,6 +1086,16 @@ def _validate_spi_span(reg: int, length: int, *, word_aligned: bool = False) -> 
         )
 
 
+def _lwis_spi_batch_chunk(fd: int, op_type: int, reg: int, chunk: bytearray) -> None:
+    c_buf = (ctypes.c_ubyte * len(chunk)).from_buffer(chunk)
+    arr = bytearray(
+        struct.pack("<iiQQQ8x", op_type, 0, reg, len(chunk), ctypes.addressof(c_buf))
+    )
+    c_arr = (ctypes.c_ubyte * len(arr)).from_buffer(arr)
+    cmd = bytearray(struct.pack("<IiQIQ", LWIS_CMD_ID_REG_IO, 0, 0, 1, ctypes.addressof(c_arr)))
+    _lwis_ioctl_packet(fd, cmd)
+
+
 def _lwis_spi_write_batch(fd: int, reg: int, payload: bytes) -> None:
     _validate_spi_span(reg, len(payload))
     if not payload:
@@ -1163,17 +1103,9 @@ def _lwis_spi_write_batch(fd: int, reg: int, payload: bytes) -> None:
     if len(payload) == 1:
         _lwis_spi_write_u8(fd, reg, payload[0])
         return
-    off = 0
-    while off < len(payload):
+    for off in range(0, len(payload), LWIS_SPI_BATCH_CHUNK):
         chunk = bytearray(payload[off : off + LWIS_SPI_BATCH_CHUNK])
-        c_buf = (ctypes.c_ubyte * len(chunk)).from_buffer(chunk)
-        arr = bytearray(
-            struct.pack("<iiQQQ8x", LWIS_IO_ENTRY_WRITE_BATCH, 0, reg + off, len(chunk), ctypes.addressof(c_buf))
-        )
-        c_arr = (ctypes.c_ubyte * len(arr)).from_buffer(arr)
-        cmd = bytearray(struct.pack("<IiQIQ", LWIS_CMD_ID_REG_IO, 0, 0, 1, ctypes.addressof(c_arr)))
-        _lwis_ioctl_packet(fd, cmd)
-        off += len(chunk)
+        _lwis_spi_batch_chunk(fd, LWIS_IO_ENTRY_WRITE_BATCH, reg + off, chunk)
 
 
 def _lwis_spi_read_batch(fd: int, reg: int, length: int) -> bytes:
@@ -1183,19 +1115,11 @@ def _lwis_spi_read_batch(fd: int, reg: int, length: int) -> bytes:
     if length == 1:
         return bytes([_lwis_spi_read_u8(fd, reg)])
     out = bytearray(length)
-    off = 0
-    while off < length:
+    for off in range(0, length, LWIS_SPI_BATCH_CHUNK):
         n = min(LWIS_SPI_BATCH_CHUNK, length - off)
         chunk = bytearray(n)
-        c_buf = (ctypes.c_ubyte * n).from_buffer(chunk)
-        arr = bytearray(
-            struct.pack("<iiQQQ8x", LWIS_IO_ENTRY_READ_BATCH, 0, reg + off, n, ctypes.addressof(c_buf))
-        )
-        c_arr = (ctypes.c_ubyte * len(arr)).from_buffer(arr)
-        cmd = bytearray(struct.pack("<IiQIQ", LWIS_CMD_ID_REG_IO, 0, 0, 1, ctypes.addressof(c_arr)))
-        _lwis_ioctl_packet(fd, cmd)
+        _lwis_spi_batch_chunk(fd, LWIS_IO_ENTRY_READ_BATCH, reg + off, chunk)
         out[off : off + n] = chunk
-        off += n
     return bytes(out)
 
 
@@ -1255,44 +1179,14 @@ def probe_lwis_tof(
         result["lwis_name"] = lwis_name
 
         if probe_spi and dev_type == LWIS_DEVICE_TYPE_SPI:
-            isp_busy = False
-            lock_err: str | None = None
-            if not eff_lock_path.parent.is_dir():
-                lock_err = f"camera ISP lock parent missing ({eff_lock_path.parent}); refusing uncoordinated SPI probe"
-            else:
-                try:
-                    lock_fd = os.open(
-                        str(eff_lock_path),
-                        os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0),
-                        0o600,
-                    )
-                    deadline = time.monotonic() + 0.5
-                    while True:
-                        try:
-                            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                            lock_acquired = True
-                            break
-                        except BlockingIOError:
-                            if time.monotonic() >= deadline:
-                                isp_busy = True
-                                break
-                            time.sleep(0.05)
-                except OSError as exc:
-                    lock_err = f"failed acquiring camera ISP lock ({eff_lock_path}): {exc}"
-                    if lock_fd is not None:
-                        try:
-                            os.close(lock_fd)
-                        except OSError:
-                            pass
-                        lock_fd = None
-
-            if isp_busy:
+            try:
+                lock_fd = _acquire_camera_isp_lock(eff_lock_path, timeout_s=0.5)
+            except TimeoutError:
                 result["error"] = f"camera ISP busy ({eff_lock_path} held); skipped SPI power-up probe"
-            elif lock_err is not None or not lock_acquired:
-                result["error"] = lock_err or f"failed acquiring camera ISP lock ({eff_lock_path})"
+            except (OSError, RuntimeError) as exc:
+                result["error"] = str(exc)
             else:
-                en_buf = bytearray(struct.pack("<IiQ", LWIS_CMD_ID_DEVICE_ENABLE, 0, 0))
-                _lwis_ioctl_packet(fd, en_buf)
+                _lwis_set_device_enabled(fd, True)
                 enabled = True
                 io_res = _lwis_reg_io(
                     fd,
@@ -1316,8 +1210,7 @@ def probe_lwis_tof(
     finally:
         if enabled and fd is not None:
             try:
-                dis_buf = bytearray(struct.pack("<IiQ", LWIS_CMD_ID_DEVICE_DISABLE, 0, 0))
-                _lwis_ioctl_packet(fd, dis_buf)
+                _lwis_set_device_enabled(fd, False)
             except OSError:
                 pass
         if fd is not None:
@@ -1325,16 +1218,7 @@ def probe_lwis_tof(
                 os.close(fd)
             except OSError:
                 pass
-        if lock_fd is not None:
-            if lock_acquired:
-                try:
-                    fcntl.flock(lock_fd, fcntl.LOCK_UN)
-                except OSError:
-                    pass
-            try:
-                os.close(lock_fd)
-            except OSError:
-                pass
+        _hsys.release_file_lock(lock_fd)
     return result
 
 
@@ -1440,6 +1324,12 @@ class LWISToFSession:
         c0_off, c0_sz, c0_page, _c0_addr = fw_info["chunk0"]
         pa_off, pa_sz, pa_page, pa_addr = fw_info["patch_a"]
         pb_off, pb_sz, pb_page, pb_addr = fw_info["patch_b"]
+        fw_body = fw_data[c0_off : c0_off + c0_sz]
+        max_fw_bytes = sum(0x5000 if pg == 0x0B else 0x8000 for pg in range(c0_page, 0x0C))
+        if len(fw_body) > max_fw_bytes:
+            raise ValueError(
+                f"VL53L8 firmware body ({len(fw_body)} bytes) exceeds volatile SRAM capacity ({max_fw_bytes} bytes)"
+            )
 
         _lwis_spi_write_u8(self._fd, ST_TOF_REG_PAGE_SELECT, 0x00)
         chip_id = _lwis_spi_read_u8(self._fd, ST_TOF_REG_DEVICE_ID)
@@ -1476,8 +1366,7 @@ class LWISToFSession:
         ):
             _lwis_spi_write_u8(self._fd, reg, val)
 
-        # Stream main firmware image into volatile RAM pages 0x09..0x0B
-        fw_body = fw_data[c0_off : c0_off + c0_sz]
+        # Stream main firmware image into volatile RAM pages 0x09..0x0B (max 0x15000 bytes)
         pos = 0
         page = c0_page
         while pos < len(fw_body) and page <= 0x0B:
@@ -1536,31 +1425,11 @@ class LWISToFSession:
             self._bundle = bundle
 
         try:
-            if not self.lock_path.parent.is_dir():
-                raise RuntimeError(
-                    f"camera ISP lock parent missing ({self.lock_path.parent}); refusing uncoordinated LWIS ToF session"
-                )
-            self._lock_fd = os.open(
-                str(self.lock_path),
-                os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0),
-                0o600,
-            )
-            deadline = time.monotonic() + max(0.0, self.lock_timeout_s)
-            while True:
-                try:
-                    fcntl.flock(self._lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    self._lock_acquired = True
-                    break
-                except BlockingIOError:
-                    if time.monotonic() >= deadline:
-                        raise TimeoutError(
-                            f"camera ISP lock ({self.lock_path}) held by another process for >{self.lock_timeout_s:.1f}s"
-                        ) from None
-                    time.sleep(0.05)
+            self._lock_fd = _acquire_camera_isp_lock(self.lock_path, timeout_s=self.lock_timeout_s)
+            self._lock_acquired = True
 
             self._fd = os.open(str(self.device), os.O_RDWR)
-            en_buf = bytearray(struct.pack("<IiQ", LWIS_CMD_ID_DEVICE_ENABLE, 0, 0))
-            _lwis_ioctl_packet(self._fd, en_buf)
+            _lwis_set_device_enabled(self._fd, True)
             self._enabled = True
 
             self._upload_firmware_and_boot(bundle["firmware"])
@@ -1611,8 +1480,7 @@ class LWISToFSession:
                 except OSError:
                     pass
                 try:
-                    dis_buf = bytearray(struct.pack("<IiQ", LWIS_CMD_ID_DEVICE_DISABLE, 0, 0))
-                    _lwis_ioctl_packet(self._fd, dis_buf)
+                    _lwis_set_device_enabled(self._fd, False)
                 except OSError:
                     pass
                 self._enabled = False
@@ -1622,16 +1490,8 @@ class LWISToFSession:
                 pass
             self._fd = None
         if self._lock_fd is not None:
-            if self._lock_acquired and fcntl is not None:
-                try:
-                    fcntl.flock(self._lock_fd, fcntl.LOCK_UN)
-                except OSError:
-                    pass
-                self._lock_acquired = False
-            try:
-                os.close(self._lock_fd)
-            except OSError:
-                pass
+            _hsys.release_file_lock(self._lock_fd)
+            self._lock_acquired = False
             self._lock_fd = None
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
@@ -1813,6 +1673,34 @@ class ToFSession:
                     abs_values.clear()
 
 
+def _resolve_device_path(
+    backend: str,
+    device_override: pathlib.Path | str | None,
+    lwis_devs: list[pathlib.Path] | None = None,
+) -> pathlib.Path | None:
+    if device_override is not None and str(device_override) != "":
+        return pathlib.Path(device_override)
+    if backend == "lwis-tof":
+        devs = discover_lwis_tof_devices() if lwis_devs is None else lwis_devs
+        return devs[0] if devs else None
+    return DEFAULT_RANGING_DEV
+
+
+@contextlib.contextmanager
+def _stop_signal_flag() -> Iterator[Callable[[], bool]]:
+    stop = False
+
+    def _handle_sig(_signum: int, _frame: Any) -> None:
+        nonlocal stop
+        stop = True
+
+    prev_int = signal.signal(signal.SIGINT, _handle_sig)
+    prev_term = signal.signal(signal.SIGTERM, _handle_sig)
+    try:
+        yield lambda: stop
+    finally:
+        signal.signal(signal.SIGINT, prev_int)
+        signal.signal(signal.SIGTERM, prev_term)
 def collect_status(
     *,
     backend_override: str = "auto",
@@ -1844,12 +1732,7 @@ def collect_status(
     lwis_loaded = is_lwis_loaded(lwis_sysfs)
 
     if backend == "lwis-tof":
-        if device_override is not None and str(device_override) != "":
-            lwis_dev: pathlib.Path | None = pathlib.Path(device_override)
-        elif lwis_devs:
-            lwis_dev = lwis_devs[0]
-        else:
-            lwis_dev = None
+        lwis_dev = _resolve_device_path("lwis-tof", device_override, lwis_devs)
         sensor_name = lwis_tof_sensor_name(lwis_dev)
         device_present = bool(lwis_dev is not None and lwis_dev.exists())
         fw_source = resolve_tarasque_firmware_source(
@@ -1880,11 +1763,8 @@ def collect_status(
             "explanation": _lwis_tof_explanation(sensor_name, firmware_available=firmware_available),
         }
 
-    ranging_dev = (
-        pathlib.Path(device_override)
-        if (device_override is not None and str(device_override) != "")
-        else DEFAULT_RANGING_DEV
-    )
+    ranging_dev = _resolve_device_path("stmvl53l1", device_override)
+    assert ranging_dev is not None
     idev_dir = DEFAULT_I2C_DEVICES_DIR if i2c_devices_dir is None else i2c_devices_dir
     i2c_path = idev_dir / i2c_dev
     bound_driver = _read_driver_name(i2c_path)
@@ -1934,23 +1814,15 @@ def _open_ranging_session(args: argparse.Namespace) -> ToFSession | LWISToFSessi
             "run 'tof-range status' or pass --backend stmvl53l1 / --backend lwis-tof)"
         )
     if backend == "lwis-tof":
-        lwis_devs = discover_lwis_tof_devices()
-        lwis_dev = (
-            pathlib.Path(args.device)
-            if (args.device is not None and str(args.device) != "")
-            else (lwis_devs[0] if lwis_devs else None)
-        )
+        lwis_dev = _resolve_device_path("lwis-tof", args.device)
         if lwis_dev is None or not lwis_dev.exists():
             raise FileNotFoundError(
                 f"LWIS ToF device not found ({lwis_dev or '/dev/lwis-tof-*'}); run 'tof-range status'"
             )
         return LWISToFSession(lwis_dev, grid=getattr(args, "grid", "8x8"))
 
-    ranging_dev = (
-        pathlib.Path(args.device)
-        if (args.device is not None and str(args.device) != "")
-        else DEFAULT_RANGING_DEV
-    )
+    ranging_dev = _resolve_device_path("stmvl53l1", args.device)
+    assert ranging_dev is not None
     if not ranging_dev.exists() and args.auto_bind:
         ensure_bound(args.i2c_dev, ranging_dev)
     if not ranging_dev.exists():
@@ -2027,18 +1899,14 @@ def cmd_bind(args: argparse.Namespace) -> int:
         i2c_dev=args.i2c_dev,
     )
     if backend == "lwis-tof":
-        lwis_devs = discover_lwis_tof_devices()
-        lwis_dev = (
-            pathlib.Path(args.device)
-            if (args.device is not None and str(args.device) != "")
-            else (lwis_devs[0] if lwis_devs else None)
-        )
+        lwis_dev = _resolve_device_path("lwis-tof", args.device)
         sensor_name = lwis_tof_sensor_name(lwis_dev) or "lwis-tof"
         raise RuntimeError(
             f"I2C stmvl53l1 binding is not applicable to backend 'lwis-tof' ({sensor_name}); "
             "LWIS SPI ToF devices are device-tree probed by lwis.ko. Run 'tof-range read' or 'tof-range status'."
         )
-    ranging_dev = pathlib.Path(args.device) if (args.device is not None and str(args.device) != "") else DEFAULT_RANGING_DEV
+    ranging_dev = _resolve_device_path("stmvl53l1", args.device)
+    assert ranging_dev is not None
     ok = ensure_bound(args.i2c_dev, ranging_dev)
     input_dev = find_tof_input_device()
     if args.json:
@@ -2054,27 +1922,15 @@ def cmd_read(args: argparse.Namespace) -> int:
     if args.samples < 1:
         raise ValueError(f"--samples must be >= 1, got {args.samples}")
     session = _open_ranging_session(args)
-    stop = False
-
-    def _handle_sig(_signum: int, _frame: Any) -> None:
-        nonlocal stop
-        stop = True
-
-    prev_int = signal.signal(signal.SIGINT, _handle_sig)
-    prev_term = signal.signal(signal.SIGTERM, _handle_sig)
     frames: list[dict[str, Any]] = []
-    try:
-        with session as sess:
-            for _ in range(args.samples):
-                if stop:
-                    break
-                frame = sess.read_frame(timeout_s=args.timeout, stop_fn=lambda: stop)
-                if frame is None:
-                    break
-                frames.append(frame)
-    finally:
-        signal.signal(signal.SIGINT, prev_int)
-        signal.signal(signal.SIGTERM, prev_term)
+    with _stop_signal_flag() as should_stop, session as sess:
+        for _ in range(args.samples):
+            if should_stop():
+                break
+            frame = sess.read_frame(timeout_s=args.timeout, stop_fn=should_stop)
+            if frame is None:
+                break
+            frames.append(frame)
 
     valid_dists = [
         f["distance_mm"]
@@ -2117,48 +1973,41 @@ def cmd_read(args: argparse.Namespace) -> int:
 def cmd_stream(args: argparse.Namespace) -> int:
     if not math.isfinite(args.duration) or args.duration < 0:
         raise ValueError(f"--duration must be finite and >= 0, got {args.duration}")
+    if args.count < 0:
+        raise ValueError(f"--count must be >= 0, got {args.count}")
     session = _open_ranging_session(args)
-    stop = False
-
-    def _handle_sig(_signum: int, _frame: Any) -> None:
-        nonlocal stop
-        stop = True
-
-    prev_int = signal.signal(signal.SIGINT, _handle_sig)
-    prev_term = signal.signal(signal.SIGTERM, _handle_sig)
-
     deadline = time.monotonic() + args.duration if args.duration > 0 else None
     count = 0
-    try:
-        with session as sess:
-            while not stop:
-                if deadline is not None and time.monotonic() >= deadline:
+    with _stop_signal_flag() as should_stop, session as sess:
+        while not should_stop():
+            read_timeout = 1.0
+            if deadline is not None:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
                     break
-                if args.count > 0 and count >= args.count:
-                    break
-                frame = sess.read_frame(timeout_s=1.0, stop_fn=lambda: stop)
-                if frame is None:
-                    continue
-                count += 1
-                if args.json:
-                    print(json.dumps(frame), flush=True)
+                read_timeout = min(1.0, max(0.05, rem))
+            if args.count > 0 and count >= args.count:
+                break
+            frame = sess.read_frame(timeout_s=read_timeout, stop_fn=should_stop)
+            if frame is None:
+                continue
+            count += 1
+            if args.json:
+                print(json.dumps(frame), flush=True)
+            else:
+                if frame["objects"]:
+                    parts = [
+                        f"obj{o['index']}={o['distance_mm']}mm(±{o['sigma_mm']}mm,{o['signal_mcps']:.2f}MCPS,{o['status_name']})"
+                        for o in frame["objects"]
+                    ]
+                    extra = (
+                        f" zones={frame['valid_zones']}/{frame['zone_count']}"
+                        if frame.get("zone_count") is not None
+                        else ""
+                    )
+                    print(f"[{count:04d}] {' | '.join(parts)} amb={frame['ambient_mcps']:.2f}MCPS{extra}", flush=True)
                 else:
-                    if frame["objects"]:
-                        parts = [
-                            f"obj{o['index']}={o['distance_mm']}mm(±{o['sigma_mm']}mm,{o['signal_mcps']:.2f}MCPS,{o['status_name']})"
-                            for o in frame["objects"]
-                        ]
-                        extra = (
-                            f" zones={frame['valid_zones']}/{frame['zone_count']}"
-                            if frame.get("zone_count") is not None
-                            else ""
-                        )
-                        print(f"[{count:04d}] {' | '.join(parts)} amb={frame['ambient_mcps']:.2f}MCPS{extra}", flush=True)
-                    else:
-                        print(f"[{count:04d}] no_target amb={frame['ambient_mcps']:.2f}MCPS", flush=True)
-    finally:
-        signal.signal(signal.SIGINT, prev_int)
-        signal.signal(signal.SIGTERM, prev_term)
+                    print(f"[{count:04d}] no_target amb={frame['ambient_mcps']:.2f}MCPS", flush=True)
     return 0
 
 
@@ -2226,7 +2075,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         return int(args.func(args))
-    except (OSError, ValueError, RuntimeError, TimeoutError) as exc:
+    except (OSError, ValueError, RuntimeError, TimeoutError, zipfile.BadZipFile, KeyError) as exc:
         print(f"tof-range: ERROR: {exc}", file=sys.stderr)
         return 1
 

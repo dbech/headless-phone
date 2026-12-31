@@ -25,7 +25,6 @@ from __future__ import annotations
 import argparse
 import base64
 import hashlib
-import importlib.util
 import json
 import math
 import os
@@ -177,13 +176,14 @@ def _pack_frigate_nms_rows(
     max_detections: int,
 ) -> bytes:
     """Run per-class greedy IoU NMS and pack into Frigate's (20, 6) float32 wire format."""
+    limit = min(max_detections, MAX_FRIGATE_DETECTIONS)
     cands.sort(key=lambda item: item[1], reverse=True)
     kept: list[tuple[int, float, tuple[float, float, float, float]]] = []
     for cid, sc, box in cands:
         if any(k[0] == cid and _compute_iou_py(k[2], box) > iou_threshold for k in kept):
             continue
         kept.append((cid, sc, box))
-        if len(kept) >= max_detections:
+        if len(kept) >= limit:
             break
 
     rows = bytearray(FRIGATE_OUTPUT_BYTES)
@@ -593,8 +593,8 @@ class SsdDecoder:
         self.score_scale = float(s_meta.get("scale", 1.0))
         self.score_zp = int(s_meta.get("zero_point", 0))
 
-        self.box_elem_bytes = self._dtype_size(self.box_dtype)
-        self.score_elem_bytes = self._dtype_size(self.score_dtype)
+        self.box_elem_bytes = _dtype_size(self.box_dtype)
+        self.score_elem_bytes = _dtype_size(self.score_dtype)
         self.box_bytes_len = self.num_anchors * 4 * self.box_elem_bytes
         self.score_bytes_len = self.num_anchors * self.num_classes * self.score_elem_bytes
 
@@ -602,31 +602,19 @@ class SsdDecoder:
         in_shape = inp.get("shape") or [1, 320, 320, 3]
         self.input_shape = [int(d) for d in in_shape]
         self.input_dtype = str(inp.get("dtype", "uint8"))
-        elem_sz = self._dtype_size(self.input_dtype)
-        prod = 1
-        for d in self.input_shape:
-            prod *= d
-        self.input_bytes_len = prod * elem_sz
+        self.input_bytes_len = _shape_num_elements(self.input_shape) * _dtype_size(self.input_dtype)
 
         self._anc_bytes = anc_bytes
         if np is not None:
             self._anchors_np = np.frombuffer(anc_bytes, dtype=np.float32).reshape((self.num_anchors, 4)).copy()
             self._anchors_py: tuple[float, ...] | None = None
-            self._box_np_dtype = self._to_np_dtype(self.box_dtype)
-            self._score_np_dtype = self._to_np_dtype(self.score_dtype)
+            self._box_np_dtype = _to_np_dtype(self.box_dtype)
+            self._score_np_dtype = _to_np_dtype(self.score_dtype)
         else:
             self._anchors_np = None
             self._anchors_py = struct.unpack(f"<{self.num_anchors * 4}f", anc_bytes)
             self._box_np_dtype = None
             self._score_np_dtype = None
-
-    @staticmethod
-    def _dtype_size(dtype: str) -> int:
-        return _dtype_size(dtype)
-
-    @staticmethod
-    def _to_np_dtype(dtype: str) -> Any:
-        return _to_np_dtype(dtype)
 
     def expected_outputs(self) -> list[tuple[str, int]]:
         """Return canonical (name, byte_size) specs expected from `tpu-ctl serve`."""
@@ -661,7 +649,6 @@ class SsdDecoder:
 
     def _decode_numpy(self, boxes_raw: bytes, scores_raw: bytes) -> bytes:
         assert np is not None and self._anchors_np is not None
-        out = np.zeros((self.max_detections, 6), dtype=np.float32)
 
         scores_q = np.frombuffer(scores_raw, dtype=self._score_np_dtype).reshape(
             (self.num_anchors, self.num_classes)
@@ -683,7 +670,7 @@ class SsdDecoder:
 
         keep_idx = np.flatnonzero(best_scores >= self.score_threshold)
         if keep_idx.size == 0:
-            return out.tobytes()
+            return _ZERO_DETECTIONS_BYTES
 
         boxes_q = np.frombuffer(boxes_raw, dtype=self._box_np_dtype).reshape((self.num_anchors, 4))
         sel_boxes = boxes_q[keep_idx].astype(np.float32)
@@ -704,49 +691,24 @@ class SsdDecoder:
         ymax = np.clip(yc + bh * 0.5, 0.0, 1.0)
         xmax = np.clip(xc + bw * 0.5, 0.0, 1.0)
 
-        order = np.argsort(-sel_scores)
-        kept: list[tuple[int, float, float, float, float, float]] = []
-        for idx in order:
-            cid = int(sel_cls[idx])
-            sc = float(sel_scores[idx])
-            box = (float(ymin[idx]), float(xmin[idx]), float(ymax[idx]), float(xmax[idx]))
-            suppressed = False
-            for k in kept:
-                if k[0] == cid and _compute_iou_py((k[2], k[3], k[4], k[5]), box) > self.iou_threshold:
-                    suppressed = True
-                    break
-            if suppressed:
-                continue
-            kept.append((cid, sc, box[0], box[1], box[2], box[3]))
-            if len(kept) >= self.max_detections:
-                break
-
-        for row_i, item in enumerate(kept):
-            out[row_i, 0] = float(item[0])
-            out[row_i, 1] = float(item[1])
-            out[row_i, 2] = float(item[2])
-            out[row_i, 3] = float(item[3])
-            out[row_i, 4] = float(item[4])
-            out[row_i, 5] = float(item[5])
-        return out.tobytes()
+        cands = [
+            (
+                int(sel_cls[idx]),
+                float(sel_scores[idx]),
+                (float(ymin[idx]), float(xmin[idx]), float(ymax[idx]), float(xmax[idx])),
+            )
+            for idx in range(keep_idx.size)
+        ]
+        return _pack_frigate_nms_rows(
+            cands, iou_threshold=self.iou_threshold, max_detections=self.max_detections
+        )
 
     def _decode_python(self, boxes_raw: bytes, scores_raw: bytes) -> bytes:
         if self._anchors_py is None:
             self._anchors_py = struct.unpack(f"<{self.num_anchors * 4}f", self._anc_bytes)
         anchors_py = self._anchors_py
-        if self.box_dtype == "uint8":
-            boxes = [(b - self.box_zp) * self.box_scale for b in boxes_raw]
-        elif self.box_dtype == "int8":
-            boxes = [(v - self.box_zp) * self.box_scale for (v,) in struct.iter_unpack("<b", boxes_raw)]
-        else:
-            boxes = [v for (v,) in struct.iter_unpack("<f", boxes_raw)]
-
-        if self.score_dtype == "uint8":
-            scores = [(b - self.score_zp) * self.score_scale for b in scores_raw]
-        elif self.score_dtype == "int8":
-            scores = [(v - self.score_zp) * self.score_scale for (v,) in struct.iter_unpack("<b", scores_raw)]
-        else:
-            scores = [v for (v,) in struct.iter_unpack("<f", scores_raw)]
+        boxes = _dequant_list_py(boxes_raw, self.box_dtype, self.box_scale, self.box_zp)
+        scores = _dequant_list_py(scores_raw, self.score_dtype, self.score_scale, self.score_zp)
 
         start_cls = 1 if self.has_bg else 0
         cands: list[tuple[int, float, tuple[float, float, float, float]]] = []
@@ -776,21 +738,9 @@ class SsdDecoder:
             cls_id = best_c - 1 if self.has_bg else best_c
             cands.append((cls_id, best_s, box))
 
-        cands.sort(key=lambda item: item[1], reverse=True)
-        kept: list[tuple[int, float, tuple[float, float, float, float]]] = []
-        for cid, sc, box in cands:
-            if any(k[0] == cid and _compute_iou_py(k[2], box) > self.iou_threshold for k in kept):
-                continue
-            kept.append((cid, sc, box))
-            if len(kept) >= self.max_detections:
-                break
-
-        rows = bytearray(FRIGATE_OUTPUT_BYTES)
-        for row_i, (cid, sc, box) in enumerate(kept):
-            struct.pack_into(
-                "<6f", rows, row_i * 24, float(cid), float(sc), box[0], box[1], box[2], box[3]
-            )
-        return bytes(rows)
+        return _pack_frigate_nms_rows(
+            cands, iou_threshold=self.iou_threshold, max_detections=self.max_detections
+        )
 
 
 class YoloDecoder:
@@ -885,14 +835,7 @@ class YoloDecoder:
             if self.reg_max > 0:
                 self._dfl_bins_np = np.arange(self.reg_max, dtype=np.float32)
         else:
-            self._anchors_py = []
-            for st in self.strides:
-                fh, fw = self.height // st, self.width // st
-                st_f = float(st)
-                for y in range(fh):
-                    ay = y + 0.5
-                    for x in range(fw):
-                        self._anchors_py.append((x + 0.5, ay, st_f))
+            self._get_anchors_py()
 
     def _get_anchors_py(self) -> list[tuple[float, float, float]]:
         if self._anchors_py is None:
@@ -1361,6 +1304,21 @@ def _read_exact(stream: Any, nbytes: int) -> bytes:
     return bytes(buf)
 
 
+def _write_all(stream: Any, data: bytes) -> None:
+    """Write all bytes to an unbuffered pipe (handling partial write(2) returns cleanly)."""
+    total = 0
+    n = len(data)
+    view = memoryview(data)
+    while total < n:
+        written = stream.write(data if total == 0 else view[total:])
+        if not isinstance(written, int):
+            break
+        if written <= 0:
+            raise BrokenPipeError(f"short/zero write to TPU worker pipe ({total}/{n} bytes)")
+        total += written
+    stream.flush()
+
+
 class TpuServeClient:
     """Manages a persistent `tpu-ctl serve <model.dgc>` worker process."""
 
@@ -1380,8 +1338,6 @@ class TpuServeClient:
         self.input_bytes_len = decoder.input_bytes_len
         self.output_sizes: list[int] = []
         self.output_map: list[int] = []
-        self.box_out_idx = 0
-        self.score_out_idx = 1
 
     @staticmethod
     def _match_outputs(
@@ -1438,6 +1394,40 @@ class TpuServeClient:
 
         return rt_sizes, [int(i) for i in mapping if i is not None]
 
+    @staticmethod
+    def _cleanup_proc(proc: subprocess.Popen[bytes], *, graceful_eof: bool = False) -> None:
+        try:
+            if proc.stdin:
+                try:
+                    proc.stdin.close()
+                except OSError:
+                    pass
+            if graceful_eof:
+                try:
+                    proc.wait(timeout=3)
+                    return
+                except subprocess.TimeoutExpired:
+                    pass
+            if proc.poll() is None:
+                try:
+                    proc.terminate()
+                except OSError:
+                    pass
+                try:
+                    proc.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    try:
+                        proc.kill()
+                        proc.wait(timeout=3)
+                    except (OSError, subprocess.TimeoutExpired):
+                        pass
+        finally:
+            if proc.stdout:
+                try:
+                    proc.stdout.close()
+                except OSError:
+                    pass
+
     def start(self) -> dict[str, Any]:
         self.stop()
         cmd = [
@@ -1455,45 +1445,42 @@ class TpuServeClient:
             stderr=None,  # inherit stderr for journald/console diagnostics
             bufsize=0,
         )
-        assert proc.stdout is not None
-        ready_line = proc.stdout.readline()
-        if not ready_line:
-            rc = proc.wait(timeout=5)
-            raise RuntimeError(f"tpu-ctl serve exited before ready (rc={rc})")
         try:
-            header = json.loads(ready_line.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-            proc.terminate()
-            proc.wait(timeout=5)
-            raise RuntimeError(f"invalid readiness header from tpu-ctl serve: {ready_line!r}") from exc
-        if header.get("status") != "ready":
-            proc.terminate()
-            proc.wait(timeout=5)
-            raise RuntimeError(f"unexpected readiness status from tpu-ctl serve: {header!r}")
+            assert proc.stdout is not None
+            ready_line = proc.stdout.readline()
+            if not ready_line:
+                rc = proc.wait(timeout=5)
+                raise RuntimeError(f"tpu-ctl serve exited before ready (rc={rc})")
+            try:
+                header = json.loads(ready_line.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                raise RuntimeError(f"invalid readiness header from tpu-ctl serve: {ready_line!r}") from exc
+            if not isinstance(header, dict) or header.get("status") != "ready":
+                raise RuntimeError(f"unexpected readiness status from tpu-ctl serve: {header!r}")
 
-        inputs = header.get("inputs") or []
-        outputs = header.get("outputs") or []
-        if len(inputs) != 1:
-            proc.terminate()
-            proc.wait(timeout=5)
-            raise RuntimeError(f"expected 1 TPU input, got in={len(inputs)} out={len(outputs)}")
+            inputs = header.get("inputs") or []
+            outputs = header.get("outputs") or []
+            if not isinstance(inputs, list) or not isinstance(outputs, list) or len(inputs) != 1:
+                raise RuntimeError(f"expected 1 TPU input, got in={len(inputs) if isinstance(inputs, list) else inputs!r} out={len(outputs) if isinstance(outputs, list) else outputs!r}")
+            if not isinstance(inputs[0], dict):
+                raise RuntimeError(f"malformed TPU input descriptor: {inputs[0]!r}")
 
-        self.input_bytes_len = int(inputs[0].get("bytes", inputs[0].get("size_bytes", 0)))
-        if self.input_bytes_len != self.decoder.input_bytes_len:
-            proc.terminate()
-            proc.wait(timeout=5)
-            raise RuntimeError(
-                f"TPU input size {self.input_bytes_len} != decoder expected {self.decoder.input_bytes_len}"
-            )
-        try:
-            self.output_sizes, self.output_map = self._match_outputs(outputs, self.decoder.expected_outputs())
-        except RuntimeError:
-            proc.terminate()
-            proc.wait(timeout=5)
+            try:
+                in_bytes_len = int(inputs[0].get("bytes", inputs[0].get("size_bytes", 0)))
+            except (TypeError, ValueError) as exc:
+                raise RuntimeError(f"invalid TPU input byte size: {inputs[0]!r}") from exc
+            if in_bytes_len != self.decoder.input_bytes_len:
+                raise RuntimeError(
+                    f"TPU input size {in_bytes_len} != decoder expected {self.decoder.input_bytes_len}"
+                )
+            output_sizes, output_map = self._match_outputs(outputs, self.decoder.expected_outputs())
+        except BaseException:
+            self._cleanup_proc(proc, graceful_eof=False)
             raise
-        if len(self.output_map) >= 2:
-            self.box_out_idx, self.score_out_idx = self.output_map[0], self.output_map[1]
 
+        self.input_bytes_len = in_bytes_len
+        self.output_sizes = output_sizes
+        self.output_map = output_map
         self._proc = proc
         return header
 
@@ -1502,20 +1489,7 @@ class TpuServeClient:
         self._proc = None
         if proc is None:
             return
-        try:
-            if proc.stdin:
-                proc.stdin.close()
-        except OSError:
-            pass
-        try:
-            proc.wait(timeout=3)
-        except subprocess.TimeoutExpired:
-            proc.terminate()
-            try:
-                proc.wait(timeout=3)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait(timeout=3)
+        self._cleanup_proc(proc, graceful_eof=True)
 
     def infer(self, tensor_bytes: bytes) -> tuple[bytes, ...]:
         """Run one synchronous inference on the Tensor Edge TPU (/dev/abrolhos or /dev/buenos) and return canonical raw output tensors."""
@@ -1527,15 +1501,13 @@ class TpuServeClient:
             self.start()
         assert self._proc is not None and self._proc.stdin is not None and self._proc.stdout is not None
         try:
-            self._proc.stdin.write(tensor_bytes)
-            self._proc.stdin.flush()
+            _write_all(self._proc.stdin, tensor_bytes)
             outs = [_read_exact(self._proc.stdout, sz) for sz in self.output_sizes]
         except (BrokenPipeError, EOFError, OSError):
             # Single transparent restart if worker died mid-stream.
             self.start()
             assert self._proc is not None and self._proc.stdin is not None and self._proc.stdout is not None
-            self._proc.stdin.write(tensor_bytes)
-            self._proc.stdin.flush()
+            _write_all(self._proc.stdin, tensor_bytes)
             outs = [_read_exact(self._proc.stdout, sz) for sz in self.output_sizes]
         return tuple(outs[idx] for idx in self.output_map)
 
@@ -1565,6 +1537,20 @@ def compile_model_on_device(
     alias_dgc = cache_dir / f"{pathlib.Path(safe_name).stem}.dgc"
     alias_meta = cache_dir / f"{pathlib.Path(safe_name).stem}.json"
 
+    def _run_tpu_step(step: str, step_args: list[str], timeout_s: float) -> None:
+        try:
+            res = subprocess.run(
+                [sys.executable, str(tpu_cli), step, *step_args],
+                capture_output=True,
+                text=True,
+                timeout=timeout_s,
+                check=False,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise RuntimeError(f"tpu-ctl {step} timed out after {timeout_s}s") from exc
+        if res.returncode != 0:
+            raise RuntimeError(f"tpu-ctl {step} failed: {(res.stderr or res.stdout).strip()}")
+
     if not (dgc_path.is_file() and meta_path.is_file()):
         with tempfile.TemporaryDirectory(prefix=".compile-", dir=str(cache_dir)) as td:
             td_path = pathlib.Path(td)
@@ -1575,51 +1561,22 @@ def compile_model_on_device(
             tmp_dgc = td_path / "model.dgc"
             raw_path.write_bytes(tflite_bytes)
 
-            try:
-                r_insp = subprocess.run(
-                    [sys.executable, str(tpu_cli), "inspect", str(raw_path), "--meta", str(inspect_meta_path)],
-                    capture_output=True,
-                    text=True,
-                    timeout=inspect_timeout_s,
-                    check=False,
-                )
-            except subprocess.TimeoutExpired as exc:
-                raise RuntimeError(f"tpu-ctl inspect timed out after {inspect_timeout_s}s") from exc
-            if r_insp.returncode != 0:
-                raise RuntimeError(f"tpu-ctl inspect failed: {(r_insp.stderr or r_insp.stdout).strip()}")
+            _run_tpu_step("inspect", [str(raw_path), "--meta", str(inspect_meta_path)], inspect_timeout_s)
 
             inspect_meta = json.loads(inspect_meta_path.read_text(encoding="utf-8"))
             if inspect_meta.get("has_ssd_postprocess"):
-                try:
-                    r_strip = subprocess.run(
-                        [sys.executable, str(tpu_cli), "strip-ssd", str(raw_path), str(stripped_path), "--meta", str(tmp_meta)],
-                        capture_output=True,
-                        text=True,
-                        timeout=strip_timeout_s,
-                        check=False,
-                    )
-                except subprocess.TimeoutExpired as exc:
-                    raise RuntimeError(f"tpu-ctl strip-ssd timed out after {strip_timeout_s}s") from exc
-                if r_strip.returncode != 0:
-                    raise RuntimeError(f"tpu-ctl strip-ssd failed: {(r_strip.stderr or r_strip.stdout).strip()}")
+                _run_tpu_step(
+                    "strip-ssd",
+                    [str(raw_path), str(stripped_path), "--meta", str(tmp_meta)],
+                    strip_timeout_s,
+                )
                 compile_src = stripped_path
             else:
                 yolo_meta = build_yolo_meta_from_inspect(inspect_meta)
                 tmp_meta.write_text(json.dumps(yolo_meta, indent=2) + "\n", encoding="utf-8")
                 compile_src = raw_path
 
-            try:
-                r_comp = subprocess.run(
-                    [sys.executable, str(tpu_cli), "compile", str(compile_src), str(tmp_dgc)],
-                    capture_output=True,
-                    text=True,
-                    timeout=compile_timeout_s,
-                    check=False,
-                )
-            except subprocess.TimeoutExpired as exc:
-                raise RuntimeError(f"tpu-ctl compile timed out after {compile_timeout_s}s") from exc
-            if r_comp.returncode != 0:
-                raise RuntimeError(f"tpu-ctl compile failed: {(r_comp.stderr or r_comp.stdout).strip()}")
+            _run_tpu_step("compile", [str(compile_src), str(tmp_dgc)], compile_timeout_s)
 
             os.replace(tmp_dgc, dgc_path)
             os.replace(tmp_meta, meta_path)
@@ -1631,9 +1588,6 @@ def compile_model_on_device(
         os.replace(tmp_link, link_path)
 
     return dgc_path, meta_path
-
-
-compile_ssd_model_on_device = compile_model_on_device
 
 
 class FrigateZmqBridge:
@@ -1899,47 +1853,52 @@ def serve_forever(args: argparse.Namespace) -> int:
         if sock_path.exists() or sock_path.is_symlink():
             sock_path.unlink()
 
-    bridge = FrigateZmqBridge(
-        cache_dir=args.cache_dir,
-        model_path=args.model,
-        meta_path=args.meta,
-        tpu_cli=args.tpu_cli,
-        power_state=args.power_state,
-        score_threshold=args.score_threshold,
-        iou_threshold=args.iou_threshold,
-    )
-
-    ctx = zmq.Context()
-    sock = ctx.socket(zmq.REP)
-    sock.setsockopt(zmq.LINGER, 0)
-    # Enforce hard ingress message cap in libzmq before allocating Python buffers.
-    sock.setsockopt(zmq.MAXMSGSIZE, MAX_MODEL_UPLOAD_BYTES)
-    sock.bind(args.endpoint)
-
-    if sock_path is not None and sock_path.exists():
-        mode = int(str(args.socket_mode), 8)
-        os.chmod(sock_path, mode)
-
-    stop = False
-
-    def _on_signal(signum: int, _frame: Any) -> None:
-        nonlocal stop
-        stop = True
-
-    signal.signal(signal.SIGINT, _on_signal)
-    signal.signal(signal.SIGTERM, _on_signal)
-
-    decoder_backend = "numpy" if np is not None else "python"
-    print(
-        f"[tpu-zmq-bridge] listening on {args.endpoint} (decoder={decoder_backend}, power_state={args.power_state})",
-        file=sys.stderr,
-        flush=True,
-    )
-
-    poller = zmq.Poller()
-    poller.register(sock, zmq.POLLIN)
-
+    bridge: FrigateZmqBridge | None = None
+    ctx: Any = None
+    sock: Any = None
+    prev_sigint: Any = None
+    prev_sigterm: Any = None
     try:
+        bridge = FrigateZmqBridge(
+            cache_dir=args.cache_dir,
+            model_path=args.model,
+            meta_path=args.meta,
+            tpu_cli=args.tpu_cli,
+            power_state=args.power_state,
+            score_threshold=args.score_threshold,
+            iou_threshold=args.iou_threshold,
+        )
+
+        ctx = zmq.Context()
+        sock = ctx.socket(zmq.REP)
+        sock.setsockopt(zmq.LINGER, 0)
+        # Enforce hard ingress message cap in libzmq before allocating Python buffers.
+        sock.setsockopt(zmq.MAXMSGSIZE, MAX_MODEL_UPLOAD_BYTES)
+        sock.bind(args.endpoint)
+
+        if sock_path is not None and sock_path.exists():
+            mode = int(str(args.socket_mode), 8)
+            os.chmod(sock_path, mode)
+
+        stop = False
+
+        def _on_signal(signum: int, _frame: Any) -> None:
+            nonlocal stop
+            stop = True
+
+        prev_sigint = signal.signal(signal.SIGINT, _on_signal)
+        prev_sigterm = signal.signal(signal.SIGTERM, _on_signal)
+
+        decoder_backend = "numpy" if np is not None else "python"
+        print(
+            f"[tpu-zmq-bridge] listening on {args.endpoint} (decoder={decoder_backend}, power_state={args.power_state})",
+            file=sys.stderr,
+            flush=True,
+        )
+
+        poller = zmq.Poller()
+        poller.register(sock, zmq.POLLIN)
+
         while not stop:
             events = dict(poller.poll(timeout=500))
             if sock not in events:
@@ -1948,9 +1907,16 @@ def serve_forever(args: argparse.Namespace) -> int:
             reply = bridge.handle_frames(frames)
             sock.send_multipart(reply)
     finally:
-        bridge.close()
-        sock.close(linger=0)
-        ctx.term()
+        if prev_sigint is not None:
+            signal.signal(signal.SIGINT, prev_sigint)
+        if prev_sigterm is not None:
+            signal.signal(signal.SIGTERM, prev_sigterm)
+        if bridge is not None:
+            bridge.close()
+        if sock is not None:
+            sock.close(linger=0)
+        if ctx is not None:
+            ctx.term()
         if sock_path is not None:
             try:
                 sock_path.unlink()

@@ -19,6 +19,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { normalizeFastbootProducts } from "./fastboot-products.mjs";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -220,7 +221,6 @@ const LITERAL_FLAG_KEYS = new Set([
   "FASTBOOT_PRODUCTS",
   "REQUIRED_DTB_SYMBOLS",
 ]);
-const FASTBOOT_PRODUCT_TOKEN_RE = /^[A-Za-z0-9._+-]{1,64}$/;
 const DTB_SYMBOL_TOKEN_RE = /^[A-Za-z_][A-Za-z0-9_.-]{0,63}$/;
 const ABL_SHA256_RE = /^[0-9a-f]{64}$/;
 
@@ -399,58 +399,13 @@ function parseIntStrict(raw, label, fallback) {
   return parsed;
 }
 
-function assertValidProductToken(value, label) {
-  if (typeof value !== "string") {
-    throw new Error(`Invalid ${label} entry: expected non-empty string, got ${typeof value}`);
-  }
-  const trimmed = value.trim();
-  if (!trimmed || !FASTBOOT_PRODUCT_TOKEN_RE.test(trimmed)) {
-    throw new Error(`Invalid ${label} token: ${JSON.stringify(value)}`);
-  }
-  return trimmed;
-}
-
 /**
  * Parse whitespace/comma-separated FASTBOOT_PRODUCTS from device.env (or a string array),
  * always including `codename` first and deduplicating with exact case matching (mirroring
  * `tools/flash.py`'s exact-case product allowlist). Rejects null/non-string/invalid tokens.
  */
 export function parseFastbootProducts(raw, codename) {
-  const normalizedCodename = assertValidProductToken(codename, "codename");
-  let tokens = [];
-
-  if (raw === undefined) {
-    tokens = [];
-  } else if (typeof raw === "string") {
-    const trimmedRaw = raw.trim();
-    if (trimmedRaw.length > 0) {
-      tokens = trimmedRaw
-        .split(/[\s,]+/)
-        .map((s) => s.trim())
-        .filter(Boolean)
-        .map((t) => assertValidProductToken(t, "FASTBOOT_PRODUCTS"));
-      if (tokens.length === 0) {
-        throw new Error(`Invalid FASTBOOT_PRODUCTS value (no valid tokens): ${JSON.stringify(raw)}`);
-      }
-    }
-  } else if (Array.isArray(raw)) {
-    if (raw.length === 0) {
-      throw new Error("Invalid FASTBOOT_PRODUCTS array: cannot be empty");
-    }
-    tokens = raw.map((entry) => assertValidProductToken(entry, "FASTBOOT_PRODUCTS"));
-  } else {
-    throw new Error(`Invalid FASTBOOT_PRODUCTS value: expected string or string[], got ${raw === null ? "null" : typeof raw}`);
-  }
-
-  const seen = new Set();
-  const result = [];
-  for (const token of [normalizedCodename, ...tokens]) {
-    if (!seen.has(token)) {
-      seen.add(token);
-      result.push(token);
-    }
-  }
-  return result;
+  return normalizeFastbootProducts(raw, codename, { label: "FASTBOOT_PRODUCTS" });
 }
 
 function isValidIsoDate(str) {
@@ -616,49 +571,36 @@ function validateHardwareBindings(
 function validateBootChainHashes(record, profile) {
   const { codename, isAb, bootctrlBackend, allowedAblSha256, allowedXblSha256 } = profile;
   const errors = [];
-  const ablHashesEnv = Array.isArray(allowedAblSha256) ? allowedAblSha256 : [];
-  ablHashesEnv.forEach((h, idx) => {
-    if (typeof h !== "string" || !ABL_SHA256_RE.test(h)) {
-      errors.push(`${codename}: BOOTCTRL_ALLOW_ABL_SHA256[${idx}] must be a 64-char lowercase hex SHA-256`);
+  const validateEnvHashes = (rawList, envName) => {
+    const list = Array.isArray(rawList) ? rawList : [];
+    list.forEach((h, idx) => {
+      if (typeof h !== "string" || !ABL_SHA256_RE.test(h)) {
+        errors.push(`${codename}: ${envName}[${idx}] must be a 64-char lowercase hex SHA-256`);
+      }
+    });
+    return list;
+  };
+  const validateRecordHashes = (rawList, fieldName) => {
+    const out = [];
+    if (rawList === undefined) return out;
+    if (!Array.isArray(rawList)) {
+      errors.push(`${codename}: hardware-verification.json ${fieldName} must be an array of 64-char lowercase hex SHA-256 strings`);
+      return out;
     }
-  });
+    rawList.forEach((item, idx) => {
+      if (typeof item !== "string" || !ABL_SHA256_RE.test(item.trim())) {
+        errors.push(`${codename}: hardware-verification.json ${fieldName}[${idx}] must be a 64-char lowercase hex SHA-256`);
+      } else {
+        out.push(item.trim());
+      }
+    });
+    return out;
+  };
 
-  const xblHashesEnv = Array.isArray(allowedXblSha256) ? allowedXblSha256 : [];
-  xblHashesEnv.forEach((h, idx) => {
-    if (typeof h !== "string" || !ABL_SHA256_RE.test(h)) {
-      errors.push(`${codename}: BOOTCTRL_ALLOW_XBL_SHA256[${idx}] must be a 64-char lowercase hex SHA-256`);
-    }
-  });
-
-  const testedAblHashes = [];
-  if (record.abl_sha256 !== undefined) {
-    if (!Array.isArray(record.abl_sha256)) {
-      errors.push(`${codename}: hardware-verification.json abl_sha256 must be an array of 64-char lowercase hex SHA-256 strings`);
-    } else {
-      record.abl_sha256.forEach((item, idx) => {
-        if (typeof item !== "string" || !ABL_SHA256_RE.test(item.trim())) {
-          errors.push(`${codename}: hardware-verification.json abl_sha256[${idx}] must be a 64-char lowercase hex SHA-256`);
-        } else {
-          testedAblHashes.push(item.trim());
-        }
-      });
-    }
-  }
-
-  const testedXblHashes = [];
-  if (record.xbl_sha256 !== undefined) {
-    if (!Array.isArray(record.xbl_sha256)) {
-      errors.push(`${codename}: hardware-verification.json xbl_sha256 must be an array of 64-char lowercase hex SHA-256 strings`);
-    } else {
-      record.xbl_sha256.forEach((item, idx) => {
-        if (typeof item !== "string" || !ABL_SHA256_RE.test(item.trim())) {
-          errors.push(`${codename}: hardware-verification.json xbl_sha256[${idx}] must be a 64-char lowercase hex SHA-256`);
-        } else {
-          testedXblHashes.push(item.trim());
-        }
-      });
-    }
-  }
+  const ablHashesEnv = validateEnvHashes(allowedAblSha256, "BOOTCTRL_ALLOW_ABL_SHA256");
+  const xblHashesEnv = validateEnvHashes(allowedXblSha256, "BOOTCTRL_ALLOW_XBL_SHA256");
+  const testedAblHashes = validateRecordHashes(record.abl_sha256, "abl_sha256");
+  const testedXblHashes = validateRecordHashes(record.xbl_sha256, "xbl_sha256");
 
   const arraysEqual = (a, b) => a.length === b.length && a.every((v, i) => v === b[i]);
 
@@ -792,6 +734,10 @@ const DEFAULT_USB_METADATA = {
     "Connect it to this computer with a USB-C data cable.",
   ],
   fastbootReturnHint: "Hold Volume Down while it restarts to get back to Fastboot Mode.",
+  unlockHint: "Enable OEM unlocking in Android Developer Options and run `fastboot flashing unlock` first.",
+  windowsDriverLabel: "Google USB Driver",
+  manualRebootHint: "Select Start on the bootloader screen to boot",
+  stockOsLabel: "stock Android",
 };
 
 /**
@@ -811,6 +757,7 @@ export const DEVICE_METADATA = {
     supportsKdeDesktop: false,
     supportsKismet: true,
     ...DEFAULT_USB_METADATA,
+    stockOsLabel: "stock Android/GrapheneOS",
     cameras: [
       { id: "ultrawide,telephoto", label: "Rear Ultrawide + 4× Telephoto (0.3 + 0.4)", dual: true },
       { id: "rear,front", label: "Rear + Front (0 + 1)", dual: true },
@@ -840,6 +787,10 @@ export const DEVICE_METADATA = {
     ],
     fastbootReturnHint:
       "Power off the phone, then hold Volume Up while plugging in USB-C to get back to Fastboot Mode.",
+    unlockHint: "Unlock the bootloader with Sony's unlock code (`fastboot oem unlock 0x<KEY>`) first.",
+    windowsDriverLabel: "Sony Xperia USB driver",
+    manualRebootHint: "Reboot or power-cycle the phone to boot",
+    stockOsLabel: "stock Android",
     cameras: [],
   },
   flame: {
@@ -864,6 +815,7 @@ export const DEVICE_METADATA = {
     supportsKdeDesktop: false,
     supportsKismet: false,
     ...DEFAULT_USB_METADATA,
+    stockOsLabel: "stock Android/GrapheneOS",
     cameras: [
       { id: "rear,front", label: "Rear + Front (0 + 1)", dual: true },
       { id: "wide,ultrawide", label: "Rear Wide + Ultrawide (0.2 + 0.3)", dual: true },
@@ -882,6 +834,7 @@ export const DEVICE_METADATA = {
     supportsKdeDesktop: false,
     supportsKismet: true,
     ...DEFAULT_USB_METADATA,
+    stockOsLabel: "stock Android/GrapheneOS",
     cameras: [
       { id: "ultrawide,telephoto", label: "Rear Ultrawide + 5× Telephoto (0.3 + 0.4)", dual: true },
       { id: "rear,front", label: "Rear + Front (0 + 1)", dual: true },
@@ -914,6 +867,11 @@ export const DEVICE_METADATA = {
       "Connect it to this computer with a USB-C data cable.",
     ],
     fastbootReturnHint: "Hold Volume Down + Power while it restarts to get back to Fastboot Mode.",
+    unlockHint:
+      "Enable OEM unlocking in Android Developer Options and unlock the bootloader via Xiaomi Mi Unlock first.",
+    windowsDriverLabel: "Xiaomi / Google USB driver",
+    manualRebootHint: "Reboot or power-cycle the tablet to boot",
+    stockOsLabel: "stock Android",
     cameras: [],
   },
 };
@@ -971,6 +929,13 @@ export function validateArchVerificationRecord(record, profile) {
   return validateDistroVerificationRecord(record, profile, "arch");
 }
 
+function parseCsvList(raw) {
+  return (raw || "")
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
 export function buildDeviceProfile(dirName, parsed, options = {}) {
   const { devDir = null, enforceGate = false, repoRoot = REPO_ROOT, distroRegistry = null } = options || {};
   const registry =
@@ -991,21 +956,9 @@ export function buildDeviceProfile(dirName, parsed, options = {}) {
     throw new Error(`Device codename mismatch in devices/${dirName}/device.env: '${codename}' !== '${dirName}'`);
   }
 
-  const allowRaw = parsed.BOOTCTRL_ALLOW_BOOTLOADERS || "";
-  const allowedBootloaders = allowRaw
-    .split(",")
-    .map((s) => s.trim())
-    .filter(Boolean);
-  const allowAblRaw = parsed.BOOTCTRL_ALLOW_ABL_SHA256 || "";
-  const allowedAblSha256 = allowAblRaw
-    .split(",")
-    .map((s) => s.trim())
-    .filter(Boolean);
-  const allowXblRaw = parsed.BOOTCTRL_ALLOW_XBL_SHA256 || "";
-  const allowedXblSha256 = allowXblRaw
-    .split(",")
-    .map((s) => s.trim())
-    .filter(Boolean);
+  const allowedBootloaders = parseCsvList(parsed.BOOTCTRL_ALLOW_BOOTLOADERS);
+  const allowedAblSha256 = parseCsvList(parsed.BOOTCTRL_ALLOW_ABL_SHA256);
+  const allowedXblSha256 = parseCsvList(parsed.BOOTCTRL_ALLOW_XBL_SHA256);
   const fastbootProducts = parseFastbootProducts(parsed.FASTBOOT_PRODUCTS, codename);
   const bootHeaderVersion = parseIntStrict(parsed.BOOT_HEADER_VERSION, `${codename}.BOOT_HEADER_VERSION`, 4);
   if (enforceGate && ![2, 3, 4].includes(bootHeaderVersion)) {
@@ -1170,20 +1123,16 @@ export function buildDeviceProfile(dirName, parsed, options = {}) {
           `Experimental device '${codename}' must keep BOOTCTRL_BACKEND="none" until verified on real hardware (got ${JSON.stringify(bootctrlBackend)})`
         );
       }
-      if (allowedBootloaders.length > 0) {
-        throw new Error(
-          `Experimental device '${codename}' must keep BOOTCTRL_ALLOW_BOOTLOADERS empty until verified on real hardware`
-        );
-      }
-      if (allowedAblSha256.length > 0) {
-        throw new Error(
-          `Experimental device '${codename}' must keep BOOTCTRL_ALLOW_ABL_SHA256 empty until verified on real hardware`
-        );
-      }
-      if (allowedXblSha256.length > 0) {
-        throw new Error(
-          `Experimental device '${codename}' must keep BOOTCTRL_ALLOW_XBL_SHA256 empty until verified on real hardware`
-        );
+      for (const [envName, list] of [
+        ["BOOTCTRL_ALLOW_BOOTLOADERS", allowedBootloaders],
+        ["BOOTCTRL_ALLOW_ABL_SHA256", allowedAblSha256],
+        ["BOOTCTRL_ALLOW_XBL_SHA256", allowedXblSha256],
+      ]) {
+        if (list.length > 0) {
+          throw new Error(
+            `Experimental device '${codename}' must keep ${envName} empty until verified on real hardware`
+          );
+        }
       }
       if (record?.verified_on_real_hardware === true) {
         throw new Error(`${hwVerPath} declares verified_on_real_hardware=true while DEVICE_VERIFICATION_STATUS="experimental"`);
@@ -1276,6 +1225,10 @@ export function buildDeviceProfile(dirName, parsed, options = {}) {
     fastbootInterfaceLabel: extra.fastbootInterfaceLabel,
     fastbootEntrySteps: extra.fastbootEntrySteps,
     fastbootReturnHint: extra.fastbootReturnHint,
+    unlockHint: extra.unlockHint ?? DEFAULT_USB_METADATA.unlockHint,
+    windowsDriverLabel: extra.windowsDriverLabel ?? DEFAULT_USB_METADATA.windowsDriverLabel,
+    manualRebootHint: extra.manualRebootHint ?? DEFAULT_USB_METADATA.manualRebootHint,
+    stockOsLabel: extra.stockOsLabel ?? DEFAULT_USB_METADATA.stockOsLabel,
     cameras: extra.cameras,
   };
 }

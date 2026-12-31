@@ -133,6 +133,33 @@ class PackShimTest(unittest.TestCase):
                 proc, out = self.pack(**{name: bad})
                 self.assertEqual((proc.returncode, out), (1, b""))
 
+    def test_start_s_remasks_daif_before_branching_to_kernel(self) -> None:
+        start_s = HANDOFF.with_name("start.S").read_text(encoding="utf-8")
+        branch_idx = start_s.index("br\tx27")
+        clr_idx = start_s.index("msr\tdaifclr, #4")
+        tail = start_s[clr_idx:branch_idx]
+        self.assertIn("msr\tdaifset, #0xf", tail)
+
+        cc = shutil.which("aarch64-linux-gnu-gcc")
+        ld = shutil.which("aarch64-linux-gnu-ld")
+        objcopy = shutil.which("aarch64-linux-gnu-objcopy")
+        if cc and ld and objcopy:
+            with tempfile.TemporaryDirectory() as td:
+                tp = Path(td)
+                subprocess.run([cc, "-c", "-o", tp / "start.o", HANDOFF.with_name("start.S")], check=True)
+                subprocess.run(
+                    [
+                        cc, "-Os", "-Wall", "-Werror", "-ffreestanding", "-fno-builtin",
+                        "-fno-stack-protector", "-fno-pic", "-mcmodel=tiny", "-mgeneral-regs-only",
+                        "-mstrict-align", "-fno-tree-loop-distribute-patterns",
+                        "-fno-asynchronous-unwind-tables", "-c", "-o", tp / "handoff.o", HANDOFF,
+                    ],
+                    check=True,
+                )
+                subprocess.run([ld, "-T", HANDOFF.with_name("shim.ld"), "-o", tp / "shim.elf", tp / "start.o", tp / "handoff.o"], check=True)
+                subprocess.run([objcopy, "-O", "binary", tp / "shim.elf", tp / "shim.bin"], check=True)
+                self.assertLessEqual((tp / "shim.bin").stat().st_size, 0x2000)
+
 
 if __name__ == "__main__":
     unittest.main()

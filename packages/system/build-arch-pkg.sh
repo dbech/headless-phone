@@ -16,10 +16,11 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 OVERLAY_DIR="${REPO_ROOT}/rootfs/overlay"
 ARCH_OVERLAY_DIR="${REPO_ROOT}/rootfs/arch/overlay"
-MIGRATE_DIR="${REPO_ROOT}/packages/migrate"
 
 # shellcheck source=/dev/null
 source "${REPO_ROOT}/packages/VERSIONS.env"
+# shellcheck source=../_pkg_common.sh
+source "${REPO_ROOT}/packages/_pkg_common.sh"
 
 VERSION=""
 PKGREL=""
@@ -55,18 +56,8 @@ if [[ -z "${VERSION}" ]]; then
   exit 2
 fi
 
-VER_ARGS=(sanitize-version "${VERSION}")
-if [[ -n "${PKGREL}" ]]; then
-  VER_ARGS+=(--pkgrel "${PKGREL}")
-fi
-read -r PKGVER RESOLVED_PKGREL < <(python3 "${REPO_ROOT}/packages/_arch_pkg.py" "${VER_ARGS[@]}")
-
-export SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-$(git -C "${REPO_ROOT}" log -1 --format=%ct 2>/dev/null || date +%s)}"
-export TZ="UTC"
-export LC_ALL="C"
-
-WORK_DIR="$(mktemp -d /tmp/headless-system-arch-XXXXXX)"
-trap 'rm -rf "${WORK_DIR}"' EXIT
+pkg_sanitize_arch_version "${REPO_ROOT}" "${VERSION}" "${PKGREL}"
+pkg_init_env "${REPO_ROOT}" "headless-system-arch"
 
 PKG_ROOT="${WORK_DIR}/pkg"
 install -d -m 0755 \
@@ -90,96 +81,8 @@ install -d -m 0755 \
   "${PKG_ROOT}/etc/ssh/sshd_config.d" \
   "${PKG_ROOT}/etc/cloud/cloud.cfg.d"
 
-# 1. User CLIs + system daemons & boot-ctl -> /usr/bin/ (NEVER /usr/sbin/ on Arch!)
-PACKAGED_BINS=()
-for f in "${OVERLAY_DIR}/usr/local/bin/"*; do
-  [[ -f "${f}" ]] || continue
-  base="$(basename "${f}")"
-  install -m 0755 "${f}" "${PKG_ROOT}/usr/bin/${base}"
-  PACKAGED_BINS+=("${base}")
-done
-
-PACKAGED_DAEMONS=()
-for f in "${OVERLAY_DIR}/usr/local/sbin/"*; do
-  [[ -f "${f}" ]] || continue
-  base="$(basename "${f}")"
-  case "${base}" in
-    os-upgrade|apt-repo-sync|pacman-repo-sync) continue ;;
-  esac
-  install -m 0755 "${f}" "${PKG_ROOT}/usr/bin/${base}"
-  PACKAGED_DAEMONS+=("${base}")
-done
-install -m 0755 "${MIGRATE_DIR}/headless-migrate-pacman" "${PKG_ROOT}/usr/bin/headless-migrate-pacman"
-PACKAGED_DAEMONS+=("headless-migrate-pacman")
-
-# 2. Shared Python libraries -> /usr/lib/headless-phone/
-PACKAGED_LIBS=()
-for f in "${OVERLAY_DIR}/usr/local/lib/"headless_*.py; do
-  [[ -f "${f}" ]] || continue
-  base="$(basename "${f}")"
-  install -m 0644 "${f}" "${PKG_ROOT}/usr/lib/headless-phone/${base}"
-  PACKAGED_LIBS+=("${base}")
-done
-install -m 0644 "${MIGRATE_DIR}/headless_pacman_migrate.py" \
-  "${PKG_ROOT}/usr/lib/headless-phone/headless_pacman_migrate.py"
-PACKAGED_LIBS+=("headless_pacman_migrate.py")
-
-# 3. Systemd units & drop-ins -> /usr/lib/systemd/system/ (rewriting /usr/local/{bin,sbin}/ & /usr/sbin/ -> /usr/bin/)
-while IFS= read -r -d '' unit_src; do
-  rel="${unit_src#"${OVERLAY_DIR}/etc/systemd/system/"}"
-  case "${rel}" in
-    apt-repo-sync.service|ssh.service.d/*|systemd-journald.service.d/*|systemd-networkd-wait-online.service.d/*) continue ;;
-  esac
-  dst="${PKG_ROOT}/usr/lib/systemd/system/${rel}"
-  install -d -m 0755 "$(dirname "${dst}")"
-  sed -e 's|/usr/local/sbin/|/usr/bin/|g' \
-      -e 's|/usr/local/bin/|/usr/bin/|g' \
-      -e 's|/usr/sbin/|/usr/bin/|g' \
-      "${unit_src}" > "${dst}"
-  chmod 0644 "${dst}"
-done < <(find "${OVERLAY_DIR}/etc/systemd/system" -type f -print0 | LC_ALL=C sort -z)
-
-while IFS= read -r -d '' unit_src; do
-  rel="${unit_src#"${ARCH_OVERLAY_DIR}/etc/systemd/system/"}"
-  case "${rel}" in
-    pacman-repo-sync.service) continue ;;
-  esac
-  dst="${PKG_ROOT}/usr/lib/systemd/system/${rel}"
-  install -d -m 0755 "$(dirname "${dst}")"
-  sed -e 's|/usr/local/sbin/|/usr/bin/|g' \
-      -e 's|/usr/local/bin/|/usr/bin/|g' \
-      -e 's|/usr/sbin/|/usr/bin/|g' \
-      "${unit_src}" > "${dst}"
-  chmod 0644 "${dst}"
-done < <(find "${ARCH_OVERLAY_DIR}/etc/systemd/system" -type f -print0 | LC_ALL=C sort -z)
-
-# Fail closed if any packaged systemd unit still references /usr/local/ or /usr/sbin/.
-if grep -rnE '/usr/local/|/usr/sbin/' "${PKG_ROOT}/usr/lib/systemd/system/"; then
-  echo "ERROR: packaged Arch systemd unit still references /usr/local/ or /usr/sbin/" >&2
-  exit 1
-fi
-
-# 4. Systemd manager config, journald/logind drop-ins, udev .link files, udev rules, sysctl, tmpfiles, modules-load -> /usr/lib/
-install -m 0644 "${OVERLAY_DIR}/etc/systemd/system.conf.d/10-watchdog.conf" \
-  "${PKG_ROOT}/usr/lib/systemd/system.conf.d/10-watchdog.conf"
-install -m 0644 "${OVERLAY_DIR}/etc/headless-phone/journald/90-headless-phone.conf" \
-  "${PKG_ROOT}/usr/lib/systemd/journald.conf.d/90-headless-phone.conf"
-install -m 0644 "${OVERLAY_DIR}/etc/headless-phone/logind/90-headless-phone.conf" \
-  "${PKG_ROOT}/usr/lib/systemd/logind.conf.d/90-headless-phone.conf"
-for f in "${OVERLAY_DIR}/etc/systemd/network/"*.link; do
-  [[ -f "${f}" ]] || continue
-  install -m 0644 "${f}" "${PKG_ROOT}/usr/lib/systemd/network/$(basename "${f}")"
-done
-for f in "${OVERLAY_DIR}/etc/udev/rules.d/"*; do
-  [[ -f "${f}" ]] || continue
-  install -m 0644 "${f}" "${PKG_ROOT}/usr/lib/udev/rules.d/$(basename "${f}")"
-done
-install -m 0644 "${OVERLAY_DIR}/etc/sysctl.d/90-headless-phone.conf" \
-  "${PKG_ROOT}/usr/lib/sysctl.d/90-headless-phone.conf"
-install -m 0644 "${OVERLAY_DIR}/etc/tmpfiles.d/90-headless-run.conf" \
-  "${PKG_ROOT}/usr/lib/tmpfiles.d/90-headless-run.conf"
-install -m 0644 "${OVERLAY_DIR}/etc/modules-load.d/headless-phone.conf" \
-  "${PKG_ROOT}/usr/lib/modules-load.d/headless-phone.conf"
+# 1-4. Shared CLIs, daemons (/usr/bin), Python libs, systemd units, and /usr/lib rules.
+pkg_stage_system_common arch "${REPO_ROOT}" "${PKG_ROOT}"
 
 # 5. ALPM PreTransaction kernel removal guard + Pacman keyring
 cat > "${PKG_ROOT}/usr/share/libalpm/hooks/10-headless-phone-kernel-guard.hook" <<'EOF'
@@ -225,23 +128,17 @@ install -m 0644 "${ARCH_OVERLAY_DIR}/etc/cloud/cloud.cfg.d/90-headless-phone-arc
   "${PKG_ROOT}/etc/cloud/cloud.cfg.d/90-headless-phone-arch.cfg"
 install -m 0644 "${OVERLAY_DIR}/etc/ssh/sshd_config.d/90-headless-phone.conf" \
   "${PKG_ROOT}/etc/ssh/sshd_config.d/90-headless-phone.conf"
-
-if [[ -f "${REPO_ROOT}/LICENSE" ]]; then
-  install -m 0644 "${REPO_ROOT}/LICENSE" \
-    "${PKG_ROOT}/usr/share/licenses/headless-phone-system/LICENSE"
-else
-  printf 'License: AGPL-3.0-only (https://github.com/dbech/headless-phone)\n' \
-    > "${PKG_ROOT}/usr/share/licenses/headless-phone-system/LICENSE"
-  chmod 0644 "${PKG_ROOT}/usr/share/licenses/headless-phone-system/LICENSE"
-fi
+install -m 0644 "${REPO_ROOT}/LICENSE" \
+  "${PKG_ROOT}/usr/share/licenses/headless-phone-system/LICENSE"
 
 # 7. Pacman .INSTALL scriptlet
 BIN_LIST="$(printf '%s\n' "${PACKAGED_BINS[@]}" | LC_ALL=C sort -u | tr '\n' ' ' | sed 's/[[:space:]]*$//')"
-DAEMON_LIST="$(printf '%s\n' "${PACKAGED_DAEMONS[@]}" | LC_ALL=C sort -u | tr '\n' ' ' | sed 's/[[:space:]]*$//')"
+DAEMON_LIST="$(printf '%s\n' "${PACKAGED_SBINS[@]}" | LC_ALL=C sort -u | tr '\n' ' ' | sed 's/[[:space:]]*$//')"
 LIB_LIST="$(printf '%s\n' "${PACKAGED_LIBS[@]}" | LC_ALL=C sort -u | tr '\n' ' ' | sed 's/[[:space:]]*$//')"
 
 INSTALL_SCRIPT="${WORK_DIR}/headless-phone-system.install"
-cat > "${INSTALL_SCRIPT}" <<EOF
+{
+  cat <<'EOF'
 _is_live_systemd() {
   [ -d /run/systemd/system ] || return 1
   if command -v systemd-detect-virt >/dev/null 2>&1 && systemd-detect-virt --chroot >/dev/null 2>&1; then
@@ -255,29 +152,15 @@ _configure_common() {
     /usr/bin/python3 /usr/lib/headless-phone/headless_pacman_migrate.py --phase postinst-system
   fi
 
-  if [ "\${HEADLESS_SKIP_KEYRING_POPULATE:-0}" != "1" ] && command -v pacman-key >/dev/null 2>&1; then
-    if [ -d /etc/pacman.d/gnupg ] && { [ -f /etc/pacman.d/gnupg/pubring.gpg ] || [ -f /etc/pacman.d/gnupg/pubring.kbx ]; }; then
-      pacman-key --populate headless-phone >/dev/null 2>&1 || true
-    fi
+  if [ "${HEADLESS_SKIP_KEYRING_POPULATE:-0}" != "1" ] && command -v pacman-key >/dev/null 2>&1 && \
+     [ -d /etc/pacman.d/gnupg ] && { [ -f /etc/pacman.d/gnupg/pubring.gpg ] || [ -f /etc/pacman.d/gnupg/pubring.kbx ]; }; then
+    pacman-key --populate headless-phone >/dev/null || echo "WARNING: pacman-key --populate headless-phone failed" >&2
   fi
 
   if command -v systemctl >/dev/null 2>&1 && _is_live_systemd; then
-    systemctl daemon-reload || true
-    if command -v udevadm >/dev/null 2>&1; then
-      udevadm control --reload || true
-    fi
-    if [ -x /usr/bin/sysctl ]; then
-      /usr/bin/sysctl --system >/dev/null 2>&1 || true
-    elif [ -x /usr/lib/systemd/systemd-sysctl ]; then
-      /usr/lib/systemd/systemd-sysctl >/dev/null 2>&1 || true
-    fi
-    # Restart only safe non-transport daemons (never sshd, NetworkManager, docker, usb-role, mount-vendor).
-    # systemd-journald uses FDSTORE so try-restart safely reloads journald.conf.d limits.
-    for svc in systemd-journald.service charge-limit.service brownout-guard.service; do
-      if systemctl is-active --quiet "\$svc" 2>/dev/null; then
-        systemctl try-restart "\$svc" || true
-      fi
-    done
+EOF
+  pkg_emit_system_live_reload /usr/bin/sysctl "    "
+  cat <<'EOF'
   fi
 }
 
@@ -285,19 +168,19 @@ post_install() {
   # Wire Include = /etc/pacman.d/headless-phone.conf once on initial install
   # (post_upgrade intentionally respects user removal from /etc/pacman.conf).
   if [ -f /etc/pacman.conf ] && [ ! -L /etc/pacman.conf ]; then
-    if ! grep -Eq '^[[:space:]]*(\[headless-phone\]|Include[[:space:]]*=[[:space:]]*/etc/pacman\.d/headless-phone\.conf)([[:space:]]|\$)' /etc/pacman.conf; then
+    if ! grep -Eq '^[[:space:]]*(\[headless-phone\]|Include[[:space:]]*=[[:space:]]*/etc/pacman\.d/headless-phone\.conf)([[:space:]]|$)' /etc/pacman.conf; then
       printf '\n# headless-phone signed package repository\nInclude = /etc/pacman.d/headless-phone.conf\n' >> /etc/pacman.conf
     fi
   fi
   # Apply default service enablement only on initial install (preserve operator choices on upgrades).
   if command -v systemctl >/dev/null 2>&1; then
-    systemctl enable \\
-      firstboot-setup.service \\
-      mount-vendor.service \\
-      mark-boot-ok.service \\
-      usb-role.service \\
-      charge-limit.service \\
-      brownout-guard.service \\
+    systemctl enable \
+      firstboot-setup.service \
+      mount-vendor.service \
+      mark-boot-ok.service \
+      usb-role.service \
+      charge-limit.service \
+      brownout-guard.service \
       pacman-init.service >/dev/null 2>&1 || true
     systemctl mask systemd-backlight@.service >/dev/null 2>&1 || true
   fi
@@ -309,25 +192,10 @@ post_upgrade() {
 }
 
 post_remove() {
-  for name in ${BIN_LIST}; do
-    p="/usr/local/bin/\${name}"
-    if [ -L "\$p" ] && [ "\$(readlink "\$p")" = "/usr/bin/\${name}" ]; then
-      rm -f "\$p"
-    fi
-  done
-  for name in ${DAEMON_LIST}; do
-    p="/usr/local/sbin/\${name}"
-    if [ -L "\$p" ] && [ "\$(readlink "\$p")" = "/usr/bin/\${name}" ]; then
-      rm -f "\$p"
-    fi
-  done
-  for name in ${LIB_LIST}; do
-    p="/usr/local/lib/\${name}"
-    if [ -L "\$p" ] && [ "\$(readlink "\$p")" = "/usr/lib/headless-phone/\${name}" ]; then
-      rm -f "\$p"
-    fi
-  done
-  if [ -L /usr/local/bin/cloud-init ] && [ "\$(readlink /usr/local/bin/cloud-init)" = "/usr/bin/cloud-init-lite" ]; then
+EOF
+  pkg_emit_system_compat_cleanup /usr/bin "${BIN_LIST}" "${DAEMON_LIST}" "${LIB_LIST}" "  "
+  cat <<'EOF'
+  if [ -L /usr/local/bin/cloud-init ] && [ "$(readlink /usr/local/bin/cloud-init)" = "/usr/bin/cloud-init-lite" ]; then
     rm -f /usr/local/bin/cloud-init
   fi
   if _is_live_systemd && command -v systemctl >/dev/null 2>&1; then
@@ -335,6 +203,7 @@ post_remove() {
   fi
 }
 EOF
+} > "${INSTALL_SCRIPT}"
 chmod 0644 "${INSTALL_SCRIPT}"
 
 PKG_PATH="$(python3 "${REPO_ROOT}/packages/_arch_pkg.py" pack \

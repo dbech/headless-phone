@@ -25,85 +25,21 @@
  * License: AGPL-3.0-only
  */
 
-#include <limits.h>
-#include <stddef.h>
-#include <stdint.h>
+#include "tpu_devpath.h"
 
-#define RTLD_NOW          2
-#define O_RDONLY          0
-#define O_WRONLY          1
-#define O_CREAT           0100
-#define O_TRUNC           01000
-#define SEEK_SET          0
-#define SEEK_END          2
-#define F_OK              0
-#define CLOCK_MONOTONIC   1
-#define EINTR             4
-#define EAGAIN            11
-#define O_NONBLOCK        04000
-#define F_GETFL           3
-#define F_SETFL           4
-#define F_DUPFD_CLOEXEC   1030
-#define SYS_memfd_create  279
-#define PROP_VALUE_MAX    92 /* Bionic <sys/system_properties.h> value buffer size incl. NUL */
 #define MAX_TENSORS       16
 #define DEFAULT_CHIP_TYPE_ABROLHOS 5  /* Abrolhos / Google Tensor G1 (GS101) */
 #define DEFAULT_CHIP_TYPE_BUENOS   24 /* Buenos / Google Tensor G5 (Laguna lga) */
 #define DEFAULT_CHIP_TYPE          DEFAULT_CHIP_TYPE_ABROLHOS
 #define DEFAULT_PSTATE             6  /* High DVFS state (~3.7 ms GS101 / ~2.5 ms Buenos) */
-#define POLLIN                     0x0001
-#define POLLOUT                    0x0004
-#define POLLERR                    0x0008
-#define POLLHUP                    0x0010
-#define POLLNVAL                   0x0020
 #define SERVE_WAKELOCK_IDLE_MS     2000
 #define SERVE_WRITE_TIMEOUT_MS     10000
 #define SERVE_PIPE_CHUNK           4096
-
-struct timespec {
-    long tv_sec;
-    long tv_nsec;
-};
-
-struct pollfd {
-    int fd;
-    short events;
-    short revents;
-};
 
 typedef struct {
     int code;
     const char *msg;
 } status_t;
-
-extern void *dlopen(const char *filename, int flag);
-extern void *dlsym(void *handle, const char *symbol);
-extern const char *dlerror(void);
-extern int fprintf(void *stream, const char *fmt, ...);
-extern int dprintf(int fd, const char *fmt, ...);
-extern int fflush(void *stream);
-extern int strcmp(const char *a, const char *b);
-extern size_t strlen(const char *s);
-extern void *memcpy(void *dst, const void *src, size_t n);
-extern void *memset(void *dst, int c, size_t n);
-extern int atoi(const char *s);
-extern int open(const char *path, int flags, ...);
-extern int access(const char *path, int mode);
-extern int close(int fd);
-extern int dup2(int oldfd, int newfd);
-extern int fcntl(int fd, int cmd, ...);
-extern long lseek(int fd, long offset, int whence);
-extern long read(int fd, void *buf, size_t count);
-extern long write(int fd, const void *buf, size_t count);
-extern int ftruncate(int fd, long length);
-extern long syscall(long number, ...);
-extern int *__errno(void);
-extern void *malloc(size_t sz);
-extern void free(void *p);
-extern char *getenv(const char *name);
-extern int clock_gettime(int clk_id, struct timespec *tp);
-extern int poll(struct pollfd *fds, unsigned long nfds, int timeout);
-extern void *stderr;
 
 /* -------------------------------------------------------------------------
  * Minimal Android property & ashmem shims exported to vendor libraries
@@ -124,24 +60,6 @@ static const char *lookup_prop(const char *name) {
         return "raven";
     }
     return NULL;
-}
-
-static const char *edgetpu_dev_path(void) {
-    const char *env = getenv("HEADLESS_TPU_DEVNODE");
-    if (env && env[0]) {
-        return env;
-    }
-    static const char *const candidates[] = {
-        "/dev/edgetpu-soc",
-        "/dev/buenos",
-        "/dev/abrolhos",
-    };
-    for (size_t i = 0; i < sizeof(candidates) / sizeof(candidates[0]); i++) {
-        if (access(candidates[i], F_OK) == 0) {
-            return candidates[i];
-        }
-    }
-    return "/dev/abrolhos";
 }
 
 static int default_chip_type(void) {
@@ -174,158 +92,12 @@ static int default_chip_type(void) {
     return DEFAULT_CHIP_TYPE;
 }
 
-int __system_property_get(const char *name, char *value) {
-    const char *v = lookup_prop(name);
-    if (v && value) {
-        size_t len = strlen(v);
-        if (len >= PROP_VALUE_MAX) {
-            len = PROP_VALUE_MAX - 1;
-        }
-        memcpy(value, v, len);
-        value[len] = '\0';
-        return (int)len;
-    }
-    if (value) value[0] = '\0';
-    return 0;
-}
-
-const void *__system_property_find(const char *name) {
-    return (const void *)lookup_prop(name);
-}
-
-void __system_property_read_callback(
-    const void *pi,
-    void (*cb)(void *cookie, const char *name, const char *value, unsigned serial),
-    void *cookie
-) {
-    if (pi && cb) {
-        cb(cookie, "prop", (const char *)pi, 1);
-    }
-}
-
-/* Android ashmem replacement backed by native Linux memfd_create(2). */
-int ASharedMemory_create(const char *name, size_t size) {
-    int fd = (int)syscall(SYS_memfd_create, name ? name : "edgetpu", 0U);
-    if (fd >= 0 && size > 0) {
-        if (ftruncate(fd, (long)size) != 0) {
-            close(fd);
-            return -1;
-        }
-    }
-    return fd;
-}
-
-int ASharedMemory_setProt(int fd, int prot) {
-    (void)fd;
-    (void)prot;
-    return 0;
-}
-
-size_t ASharedMemory_getSize(int fd) {
-    long cur = lseek(fd, 0, SEEK_END);
-    if (cur < 0) return 0;
-    lseek(fd, 0, SEEK_SET);
-    return (size_t)cur;
-}
-
-/* -------------------------------------------------------------------------
- * Bionic CRT entry point (allows linking with -nostdlib against bionic)
- * ------------------------------------------------------------------------- */
-
-typedef struct {
-    void (**preinit)(void);
-    void (**init)(void);
-    void (**fini)(void);
-} structors_array_t;
-
-static void (*null_arr[2])(void) = { (void (*)(void))-1, (void (*)(void))0 };
-const structors_array_t __bionic_structors = { null_arr, null_arr, null_arr };
-
-extern void __libc_init(
-    void *raw_args,
-    void (*onexit)(void),
-    int (*slingshot)(int, char **, char **),
-    const structors_array_t *structors
-);
+BIONIC_DEFINE_SYSTEM_PROPS(lookup_prop)
+BIONIC_DEFINE_ASHMEM("edgetpu")
 
 /* -------------------------------------------------------------------------
  * Utility helpers
  * ------------------------------------------------------------------------- */
-
-static double now_ms(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec / 1e6;
-}
-
-/* Returns: 1 = read exact count, 0 = clean EOF before any byte, -1 = error/short EOF */
-static int read_exact(int fd, void *buf, size_t count) {
-    unsigned char *p = (unsigned char *)buf;
-    size_t got = 0;
-    while (got < count) {
-        long n = read(fd, p + got, count - got);
-        if (n < 0) {
-            if (*__errno() == EINTR) continue;
-            return -1;
-        }
-        if (n == 0) return (got == 0) ? 0 : -1;
-        got += (size_t)n;
-    }
-    return 1;
-}
-
-static int write_exact(int fd, const void *buf, size_t count) {
-    const unsigned char *p = (const unsigned char *)buf;
-    size_t sent = 0;
-    while (sent < count) {
-        long n = write(fd, p + sent, count - sent);
-        if (n < 0) {
-            if (*__errno() == EINTR) continue;
-            return -1;
-        }
-        if (n == 0) return -1;
-        sent += (size_t)n;
-    }
-    return 0;
-}
-
-static int open_proto_fd(void) {
-    int pfd = fcntl(1, F_DUPFD_CLOEXEC, 3);
-    if (pfd < 0) {
-        fprintf(stderr, "[headless-tpu-worker] failed to duplicate protocol stdout fd\n");
-        return -1;
-    }
-    if (dup2(2, 1) < 0) {
-        fprintf(stderr, "[headless-tpu-worker] failed to redirect stdout to stderr\n");
-        close(pfd);
-        return -1;
-    }
-    return pfd;
-}
-
-static unsigned char *read_file_all(const char *path, size_t *out_len) {
-    int fd = open(path, O_RDONLY);
-    if (fd < 0) return NULL;
-    long sz = lseek(fd, 0, SEEK_END);
-    if (sz <= 0) {
-        close(fd);
-        return NULL;
-    }
-    lseek(fd, 0, SEEK_SET);
-    unsigned char *buf = (unsigned char *)malloc((size_t)sz);
-    if (!buf) {
-        close(fd);
-        return NULL;
-    }
-    if (read_exact(fd, buf, (size_t)sz) != 1) {
-        free(buf);
-        close(fd);
-        return NULL;
-    }
-    close(fd);
-    *out_len = (size_t)sz;
-    return buf;
-}
 
 static int is_dgc_binary(const unsigned char *buf, size_t len) {
     return (len >= 8 && buf[4] == 'D' && buf[5] == 'G' && buf[6] == 'C' && buf[7] == '0');
@@ -351,23 +123,6 @@ static size_t pb_write_string(unsigned char *dst, size_t cap, size_t pos,
     if (pos == 0 || pos + slen > cap) return 0;
     memcpy(dst + pos, s, slen);
     return pos + slen;
-}
-
-static int write_json_escaped(int fd, const char *s) {
-    if (write_exact(fd, "\"", 1) != 0) return -1;
-    if (s) {
-        for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
-            if (*p == '"' || *p == '\\') {
-                char esc[2] = { '\\', (char)*p };
-                if (write_exact(fd, esc, 2) != 0) return -1;
-            } else if (*p < 0x20) {
-                if (dprintf(fd, "\\u%04x", (unsigned)*p) < 0) return -1;
-            } else {
-                if (write_exact(fd, p, 1) != 0) return -1;
-            }
-        }
-    }
-    return write_exact(fd, "\"", 1);
 }
 
 /* -------------------------------------------------------------------------
@@ -429,12 +184,12 @@ static unsigned char *compile_tflite(
     }
     lseek(in_fd, 0, SEEK_SET);
 
-    double t0 = now_ms();
+    double t0 = bionic_now_ms();
     int out_fd = -1;
     size_t compiled_bytes = 0;
     char *status_str = NULL;
     int rc = compile_fn(in_fd, (size_t)in_sz, opts, pos, &out_fd, &compiled_bytes, &status_str);
-    double dt = now_ms() - t0;
+    double dt = bionic_now_ms() - t0;
     close(in_fd);
     if (out_compile_ms) *out_compile_ms = dt;
 
@@ -453,7 +208,7 @@ static unsigned char *compile_tflite(
         return NULL;
     }
     lseek(out_fd, 0, SEEK_SET);
-    if (read_exact(out_fd, buf, compiled_bytes) != 1) {
+    if (bionic_read_exact(out_fd, buf, compiled_bytes) != 1) {
         fprintf(stderr, "[headless-tpu-worker] short read from compiled model memfd\n");
         free(buf);
         close(out_fd);
@@ -474,8 +229,9 @@ static unsigned char *load_or_compile_dgc(
 ) {
     if (out_compile_ms) *out_compile_ms = 0.0;
     size_t raw_len = 0;
-    unsigned char *raw = read_file_all(model_path, &raw_len);
-    if (!raw) {
+    unsigned char *raw = (unsigned char *)bionic_read_whole_file(model_path, 0, &raw_len);
+    if (!raw || raw_len == 0) {
+        free(raw);
         fprintf(stderr, "[headless-tpu-worker] failed to read model file: %s\n", model_path);
         return NULL;
     }
@@ -501,7 +257,6 @@ typedef struct {
 } tensor_slot_t;
 
 typedef struct {
-    void *lib;
     void *edev;
     void *vdev;
     void *graph;
@@ -569,7 +324,7 @@ static int read_exact_idle_wl(tpu_ctx_t *ctx, int fd, void *buf, size_t count) {
     size_t got = 0;
     while (got < count) {
         if (ctx && ctx->wl_acquired) {
-            struct pollfd pfd;
+            struct bionic_pollfd pfd;
             pfd.fd = fd;
             pfd.events = POLLIN;
             pfd.revents = 0;
@@ -615,9 +370,9 @@ static int write_exact_idle_wl(tpu_ctx_t *ctx, int fd, const void *buf, size_t c
         set_nonblock = 1;
     }
     int rc = 0;
-    double stall_start_ms = now_ms();
+    double stall_start_ms = bionic_now_ms();
     while (sent < count) {
-        double elapsed = now_ms() - stall_start_ms;
+        double elapsed = bionic_now_ms() - stall_start_ms;
         if (ctx && ctx->wl_acquired && elapsed >= (double)SERVE_WAKELOCK_IDLE_MS) {
             tpu_release_wakelock(ctx);
         }
@@ -635,7 +390,7 @@ static int write_exact_idle_wl(tpu_ctx_t *ctx, int fd, const void *buf, size_t c
             if (rem_wl < wait_d) wait_d = rem_wl;
         }
         int wait_ms = (wait_d < 1.0) ? 1 : (int)wait_d;
-        struct pollfd pfd;
+        struct bionic_pollfd pfd;
         pfd.fd = fd;
         pfd.events = POLLOUT;
         pfd.revents = 0;
@@ -670,7 +425,7 @@ static int write_exact_idle_wl(tpu_ctx_t *ctx, int fd, const void *buf, size_t c
             break;
         }
         sent += (size_t)n;
-        stall_start_ms = now_ms();
+        stall_start_ms = bionic_now_ms();
     }
     if (set_nonblock) {
         (void)fcntl(fd, F_SETFL, orig_flags);
@@ -707,23 +462,21 @@ static void tpu_acquire_wakelock(tpu_ctx_t *ctx, int power_state) {
     }
 }
 
+static void tpu_free_tensor_slots(tpu_ctx_t *ctx, tensor_slot_t *slots, int count) {
+    for (int i = 0; i < count; i++) {
+        if (slots[i].buf) {
+            if (ctx->unmap_dev) ctx->unmap_dev(slots[i].buf);
+            if (ctx->free_buf) ctx->free_buf(slots[i].buf);
+        }
+        free(slots[i].name);
+    }
+}
+
 static void tpu_close(tpu_ctx_t *ctx) {
     if (!ctx) return;
     tpu_release_wakelock(ctx);
-    for (int i = 0; i < ctx->num_inputs; i++) {
-        if (ctx->inputs[i].buf) {
-            if (ctx->unmap_dev) ctx->unmap_dev(ctx->inputs[i].buf);
-            if (ctx->free_buf) ctx->free_buf(ctx->inputs[i].buf);
-        }
-        if (ctx->inputs[i].name) free(ctx->inputs[i].name);
-    }
-    for (int i = 0; i < ctx->num_outputs; i++) {
-        if (ctx->outputs[i].buf) {
-            if (ctx->unmap_dev) ctx->unmap_dev(ctx->outputs[i].buf);
-            if (ctx->free_buf) ctx->free_buf(ctx->outputs[i].buf);
-        }
-        if (ctx->outputs[i].name) free(ctx->outputs[i].name);
-    }
+    tpu_free_tensor_slots(ctx, ctx->inputs, ctx->num_inputs);
+    tpu_free_tensor_slots(ctx, ctx->outputs, ctx->num_outputs);
     if (ctx->vdev && ctx->graph && ctx->unreg_graph) {
         ctx->unreg_graph(ctx->vdev, ctx->graph);
     }
@@ -748,7 +501,6 @@ static int tpu_open(tpu_ctx_t *ctx, const unsigned char *dgc, size_t dgc_len) {
         fprintf(stderr, "[headless-tpu-worker] dlopen libedgetpu_util.so failed: %s\n", dlerror());
         return -1;
     }
-    ctx->lib = h;
 
     status_t (*create_vd)(int, unsigned char, int, int, const char **, int, void **) =
         dlsym(h, "DarwinnDelegate_CreateVirtualDevice");
@@ -872,97 +624,64 @@ static int tpu_open(tpu_ctx_t *ctx, const unsigned char *dgc, size_t dgc_len) {
         return -1;
     }
 
-    for (int i = 0; i < ni; i++) {
-        void *ti = NULL;
-        st = get_in(ctx->graph, i, &ti);
-        if (st.code != 0 || !ti) {
-            if (free_sopts) free_sopts(mopts);
-            tpu_close(ctx);
-            return -1;
-        }
-        char *nm = t_name ? t_name(ti) : NULL;
-        ctx->inputs[i].name = dup_cstr(nm);
-        if (nm && t_free_name) t_free_name(nm);
-        ctx->inputs[i].size_bytes = t_size(ti);
-        if (ctx->inputs[i].size_bytes == 0) {
-            fprintf(stderr, "[headless-tpu-worker] input tensor %d has zero byte size\n", i);
-            if (free_sopts) free_sopts(mopts);
-            tpu_close(ctx);
-            return -1;
-        }
-        ctx->inputs[i].dtype = t_dtype ? t_dtype(ti) : -1;
-        int nd = 0;
-        int *sh = t_shape ? t_shape(ti, &nd) : NULL;
-        if (sh && nd > 0) {
-            ctx->inputs[i].ndims = nd > 8 ? 8 : nd;
-            for (int k = 0; k < ctx->inputs[i].ndims; k++) ctx->inputs[i].dims[k] = sh[k];
-        } else {
-            ctx->inputs[i].ndims = 0;
-        }
-        if (sh && t_free_shape) t_free_shape(sh);
+    struct {
+        tensor_slot_t *slots;
+        int count;
+        status_t (*get_tensor)(void *, int, void **);
+        const char *label;
+        const char *short_label;
+    } groups[2] = {
+        { ctx->inputs, ni, get_in, "input", "in" },
+        { ctx->outputs, no, get_out, "output", "out" },
+    };
+    for (int g = 0; g < 2; g++) {
+        for (int i = 0; i < groups[g].count; i++) {
+            tensor_slot_t *slot = &groups[g].slots[i];
+            void *ti = NULL;
+            st = groups[g].get_tensor(ctx->graph, i, &ti);
+            if (st.code != 0 || !ti) {
+                if (free_sopts) free_sopts(mopts);
+                tpu_close(ctx);
+                return -1;
+            }
+            char *nm = t_name ? t_name(ti) : NULL;
+            slot->name = dup_cstr(nm);
+            if (nm && t_free_name) t_free_name(nm);
+            slot->size_bytes = t_size(ti);
+            if (slot->size_bytes == 0) {
+                fprintf(stderr, "[headless-tpu-worker] %s tensor %d has zero byte size\n",
+                        groups[g].label, i);
+                if (free_sopts) free_sopts(mopts);
+                tpu_close(ctx);
+                return -1;
+            }
+            slot->dtype = t_dtype ? t_dtype(ti) : -1;
+            int nd = 0;
+            int *sh = t_shape ? t_shape(ti, &nd) : NULL;
+            if (sh && nd > 0) {
+                slot->ndims = nd > 8 ? 8 : nd;
+                for (int k = 0; k < slot->ndims; k++) slot->dims[k] = sh[k];
+            } else {
+                slot->ndims = 0;
+            }
+            if (sh && t_free_shape) t_free_shape(sh);
 
-        st = alloc_buf3(bf, ti, mopts[0], &ctx->inputs[i].buf);
-        if (st.code != 0 || !ctx->inputs[i].buf) {
-            fprintf(stderr, "[headless-tpu-worker] AllocateBuffer3(in[%d]) failed (%d): %s\n",
-                    i, st.code, st.msg ? st.msg : "");
-            if (free_sopts) free_sopts(mopts);
-            tpu_close(ctx);
-            return -1;
-        }
-        st = map_dev(ctx->inputs[i].buf);
-        if (st.code != 0) {
-            fprintf(stderr, "[headless-tpu-worker] MapToDevice(in[%d]) failed (%d): %s\n",
-                    i, st.code, st.msg ? st.msg : "");
-            if (free_sopts) free_sopts(mopts);
-            tpu_close(ctx);
-            return -1;
-        }
-    }
-
-    for (int i = 0; i < no; i++) {
-        void *to = NULL;
-        st = get_out(ctx->graph, i, &to);
-        if (st.code != 0 || !to) {
-            if (free_sopts) free_sopts(mopts);
-            tpu_close(ctx);
-            return -1;
-        }
-        char *nm = t_name ? t_name(to) : NULL;
-        ctx->outputs[i].name = dup_cstr(nm);
-        if (nm && t_free_name) t_free_name(nm);
-        ctx->outputs[i].size_bytes = t_size(to);
-        if (ctx->outputs[i].size_bytes == 0) {
-            fprintf(stderr, "[headless-tpu-worker] output tensor %d has zero byte size\n", i);
-            if (free_sopts) free_sopts(mopts);
-            tpu_close(ctx);
-            return -1;
-        }
-        ctx->outputs[i].dtype = t_dtype ? t_dtype(to) : -1;
-        int nd = 0;
-        int *sh = t_shape ? t_shape(to, &nd) : NULL;
-        if (sh && nd > 0) {
-            ctx->outputs[i].ndims = nd > 8 ? 8 : nd;
-            for (int k = 0; k < ctx->outputs[i].ndims; k++) ctx->outputs[i].dims[k] = sh[k];
-        } else {
-            ctx->outputs[i].ndims = 0;
-        }
-        if (sh && t_free_shape) t_free_shape(sh);
-
-        st = alloc_buf3(bf, to, mopts[0], &ctx->outputs[i].buf);
-        if (st.code != 0 || !ctx->outputs[i].buf) {
-            fprintf(stderr, "[headless-tpu-worker] AllocateBuffer3(out[%d]) failed (%d): %s\n",
-                    i, st.code, st.msg ? st.msg : "");
-            if (free_sopts) free_sopts(mopts);
-            tpu_close(ctx);
-            return -1;
-        }
-        st = map_dev(ctx->outputs[i].buf);
-        if (st.code != 0) {
-            fprintf(stderr, "[headless-tpu-worker] MapToDevice(out[%d]) failed (%d): %s\n",
-                    i, st.code, st.msg ? st.msg : "");
-            if (free_sopts) free_sopts(mopts);
-            tpu_close(ctx);
-            return -1;
+            st = alloc_buf3(bf, ti, mopts[0], &slot->buf);
+            if (st.code != 0 || !slot->buf) {
+                fprintf(stderr, "[headless-tpu-worker] AllocateBuffer3(%s[%d]) failed (%d): %s\n",
+                        groups[g].short_label, i, st.code, st.msg ? st.msg : "");
+                if (free_sopts) free_sopts(mopts);
+                tpu_close(ctx);
+                return -1;
+            }
+            st = map_dev(slot->buf);
+            if (st.code != 0) {
+                fprintf(stderr, "[headless-tpu-worker] MapToDevice(%s[%d]) failed (%d): %s\n",
+                        groups[g].short_label, i, st.code, st.msg ? st.msg : "");
+                if (free_sopts) free_sopts(mopts);
+                tpu_close(ctx);
+                return -1;
+            }
         }
     }
 
@@ -1031,25 +750,68 @@ static int tpu_run_once(tpu_ctx_t *ctx, int power_state, int64_t *out_tpu_ns) {
 }
 
 static int write_tensors_json(int fd, const tensor_slot_t *slots, int count) {
-    if (write_exact(fd, "[", 1) != 0) return -1;
+    if (bionic_write_exact(fd, "[", 1) != 0) return -1;
     for (int i = 0; i < count; i++) {
-        if (i > 0 && write_exact(fd, ",", 1) != 0) return -1;
-        if (write_exact(fd, "{\"name\":", 8) != 0) return -1;
-        if (write_json_escaped(fd, slots[i].name) != 0) return -1;
+        if (i > 0 && bionic_write_exact(fd, ",", 1) != 0) return -1;
+        if (bionic_write_exact(fd, "{\"name\":", 8) != 0) return -1;
+        if (bionic_write_json_escaped(fd, slots[i].name) != 0) return -1;
         if (dprintf(fd, ",\"bytes\":%zu,\"dtype\":%d,\"shape\":[", slots[i].size_bytes, slots[i].dtype) < 0) {
             return -1;
         }
         for (int k = 0; k < slots[i].ndims; k++) {
             if (dprintf(fd, "%s%d", k ? "," : "", slots[i].dims[k]) < 0) return -1;
         }
-        if (write_exact(fd, "]}", 2) != 0) return -1;
+        if (bionic_write_exact(fd, "]}", 2) != 0) return -1;
     }
-    return write_exact(fd, "]", 1);
+    return bionic_write_exact(fd, "]", 1);
 }
 
 /* -------------------------------------------------------------------------
  * Subcommands
  * ------------------------------------------------------------------------- */
+
+#define TPU_OPT_POWER_STATE (1U << 0)
+#define TPU_OPT_INFER       (1U << 1)
+
+typedef struct {
+    const char *cache_dir;
+    const char *token;
+    const char *input_path;
+    const char *out_prefix;
+    int chip_type;
+    int power_state;
+    int iters;
+    int warmup;
+} tpu_opts_t;
+
+static int parse_tpu_opts(int argc, char **argv, int start_idx, unsigned allow_flags, tpu_opts_t *o) {
+    o->cache_dir = "/tmp/headless-tpu-cache";
+    o->token = "headless_model";
+    o->input_path = NULL;
+    o->out_prefix = NULL;
+    o->chip_type = default_chip_type();
+    o->power_state = DEFAULT_PSTATE;
+    o->iters = 1;
+    o->warmup = 0;
+
+    for (int i = start_idx; i < argc; i++) {
+        if (strcmp(argv[i], "--cache-dir") == 0 && i + 1 < argc) o->cache_dir = argv[++i];
+        else if (strcmp(argv[i], "--token") == 0 && i + 1 < argc) o->token = argv[++i];
+        else if (strcmp(argv[i], "--chip-type") == 0 && i + 1 < argc) o->chip_type = atoi(argv[++i]);
+        else if ((allow_flags & TPU_OPT_POWER_STATE) && strcmp(argv[i], "--power-state") == 0 && i + 1 < argc) o->power_state = atoi(argv[++i]);
+        else if ((allow_flags & TPU_OPT_INFER) && strcmp(argv[i], "--input") == 0 && i + 1 < argc) o->input_path = argv[++i];
+        else if ((allow_flags & TPU_OPT_INFER) && strcmp(argv[i], "--output-prefix") == 0 && i + 1 < argc) o->out_prefix = argv[++i];
+        else if ((allow_flags & TPU_OPT_INFER) && strcmp(argv[i], "--iters") == 0 && i + 1 < argc) o->iters = atoi(argv[++i]);
+        else if ((allow_flags & TPU_OPT_INFER) && strcmp(argv[i], "--warmup") == 0 && i + 1 < argc) o->warmup = atoi(argv[++i]);
+        else {
+            fprintf(stderr, "[headless-tpu-worker] unknown option: %s\n", argv[i]);
+            return -1;
+        }
+    }
+    if (o->iters < 1) o->iters = 1;
+    if (o->warmup < 0) o->warmup = 0;
+    return 0;
+}
 
 static int cmd_compile(int argc, char **argv) {
     if (argc < 4) {
@@ -1058,33 +820,22 @@ static int cmd_compile(int argc, char **argv) {
     }
     const char *in_path = argv[2];
     const char *out_path = argv[3];
-    const char *cache_dir = "/tmp/headless-tpu-cache";
-    const char *token = "headless_model";
-    int chip_type = default_chip_type();
+    tpu_opts_t o;
+    if (parse_tpu_opts(argc, argv, 4, 0, &o) != 0) return 2;
 
-    for (int i = 4; i < argc; i++) {
-        if (strcmp(argv[i], "--cache-dir") == 0 && i + 1 < argc) cache_dir = argv[++i];
-        else if (strcmp(argv[i], "--token") == 0 && i + 1 < argc) token = argv[++i];
-        else if (strcmp(argv[i], "--chip-type") == 0 && i + 1 < argc) chip_type = atoi(argv[++i]);
-        else {
-            fprintf(stderr, "[headless-tpu-worker] unknown option: %s\n", argv[i]);
-            return 2;
-        }
-    }
-
-    int proto_fd = open_proto_fd();
+    int proto_fd = bionic_open_proto_fd("[headless-tpu-worker]");
     if (proto_fd < 0) return 1;
 
     size_t dgc_len = 0;
     double compile_ms = 0.0;
-    unsigned char *dgc = compile_tflite(in_path, cache_dir, token, chip_type, &dgc_len, &compile_ms);
+    unsigned char *dgc = compile_tflite(in_path, o.cache_dir, o.token, o.chip_type, &dgc_len, &compile_ms);
     if (!dgc) {
         close(proto_fd);
         return 1;
     }
 
     int wfd = open(out_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-    if (wfd < 0 || write_exact(wfd, dgc, dgc_len) != 0) {
+    if (wfd < 0 || bionic_write_exact(wfd, dgc, dgc_len) != 0) {
         fprintf(stderr, "[headless-tpu-worker] failed to write %s\n", out_path);
         if (wfd >= 0) close(wfd);
         free(dgc);
@@ -1095,7 +846,7 @@ static int cmd_compile(int argc, char **argv) {
     free(dgc);
 
     int rc = (dprintf(proto_fd, "{\"status\":\"ok\",\"out_bytes\":%zu,\"compile_ms\":%.2f,\"chip_type\":%d}\n",
-                      dgc_len, compile_ms, chip_type) < 0) ? 1 : 0;
+                      dgc_len, compile_ms, o.chip_type) < 0) ? 1 : 0;
     close(proto_fd);
     return rc;
 }
@@ -1106,38 +857,15 @@ static int cmd_infer(int argc, char **argv) {
         return 2;
     }
     const char *model_path = argv[2];
-    const char *input_path = NULL;
-    const char *out_prefix = NULL;
-    const char *cache_dir = "/tmp/headless-tpu-cache";
-    const char *token = "headless_model";
-    int power_state = DEFAULT_PSTATE;
-    int iters = 1;
-    int warmup = 0;
-    int chip_type = default_chip_type();
+    tpu_opts_t o;
+    if (parse_tpu_opts(argc, argv, 3, TPU_OPT_POWER_STATE | TPU_OPT_INFER, &o) != 0) return 2;
 
-    for (int i = 3; i < argc; i++) {
-        if (strcmp(argv[i], "--input") == 0 && i + 1 < argc) input_path = argv[++i];
-        else if (strcmp(argv[i], "--output-prefix") == 0 && i + 1 < argc) out_prefix = argv[++i];
-        else if (strcmp(argv[i], "--power-state") == 0 && i + 1 < argc) power_state = atoi(argv[++i]);
-        else if (strcmp(argv[i], "--iters") == 0 && i + 1 < argc) iters = atoi(argv[++i]);
-        else if (strcmp(argv[i], "--warmup") == 0 && i + 1 < argc) warmup = atoi(argv[++i]);
-        else if (strcmp(argv[i], "--cache-dir") == 0 && i + 1 < argc) cache_dir = argv[++i];
-        else if (strcmp(argv[i], "--token") == 0 && i + 1 < argc) token = argv[++i];
-        else if (strcmp(argv[i], "--chip-type") == 0 && i + 1 < argc) chip_type = atoi(argv[++i]);
-        else {
-            fprintf(stderr, "[headless-tpu-worker] unknown option: %s\n", argv[i]);
-            return 2;
-        }
-    }
-    if (iters < 1) iters = 1;
-    if (warmup < 0) warmup = 0;
-
-    int proto_fd = open_proto_fd();
+    int proto_fd = bionic_open_proto_fd("[headless-tpu-worker]");
     if (proto_fd < 0) return 1;
 
     size_t dgc_len = 0;
     double compile_ms = 0.0;
-    unsigned char *dgc = load_or_compile_dgc(model_path, cache_dir, token, chip_type, &dgc_len, &compile_ms);
+    unsigned char *dgc = load_or_compile_dgc(model_path, o.cache_dir, o.token, o.chip_type, &dgc_len, &compile_ms);
     if (!dgc) {
         close(proto_fd);
         return 1;
@@ -1161,18 +889,18 @@ static int cmd_infer(int argc, char **argv) {
             goto cleanup;
         }
         memset(p, 0, ctx.inputs[i].size_bytes);
-        if (i == 0 && input_path) {
-            int ifd = open(input_path, O_RDONLY);
+        if (i == 0 && o.input_path) {
+            int ifd = open(o.input_path, O_RDONLY);
             if (ifd < 0) {
-                fprintf(stderr, "[headless-tpu-worker] failed to open input: %s\n", input_path);
+                fprintf(stderr, "[headless-tpu-worker] failed to open input: %s\n", o.input_path);
                 ctx.unmap_host(ctx.inputs[i].buf);
                 goto cleanup;
             }
-            int rrc = read_exact(ifd, p, ctx.inputs[i].size_bytes);
+            int rrc = bionic_read_exact(ifd, p, ctx.inputs[i].size_bytes);
             close(ifd);
             if (rrc != 1) {
                 fprintf(stderr, "[headless-tpu-worker] input %s shorter than expected %zu bytes\n",
-                        input_path, ctx.inputs[i].size_bytes);
+                        o.input_path, ctx.inputs[i].size_bytes);
                 ctx.unmap_host(ctx.inputs[i].buf);
                 goto cleanup;
             }
@@ -1181,23 +909,23 @@ static int cmd_infer(int argc, char **argv) {
         if (ctx.flush_buf) ctx.flush_buf(ctx.inputs[i].buf);
     }
 
-    tpu_acquire_wakelock(&ctx, power_state);
+    tpu_acquire_wakelock(&ctx, o.power_state);
 
-    for (int w = 0; w < warmup; w++) {
-        if (tpu_run_once(&ctx, power_state, NULL) != 0) goto cleanup;
+    for (int w = 0; w < o.warmup; w++) {
+        if (tpu_run_once(&ctx, o.power_state, NULL) != 0) goto cleanup;
     }
 
     int64_t total_tpu_ns = 0;
-    double t_start = now_ms();
-    for (int it = 0; it < iters; it++) {
+    double t_start = bionic_now_ms();
+    for (int it = 0; it < o.iters; it++) {
         int64_t tns = 0;
-        if (tpu_run_once(&ctx, power_state, &tns) != 0) goto cleanup;
+        if (tpu_run_once(&ctx, o.power_state, &tns) != 0) goto cleanup;
         total_tpu_ns += tns;
     }
-    double t_wall = now_ms() - t_start;
+    double t_wall = bionic_now_ms() - t_start;
 
-    if (out_prefix) {
-        size_t plen = strlen(out_prefix);
+    if (o.out_prefix) {
+        size_t plen = strlen(o.out_prefix);
         char path[512];
         if (plen + 16 >= sizeof(path)) {
             fprintf(stderr, "[headless-tpu-worker] --output-prefix path too long (%zu bytes)\n", plen);
@@ -1210,14 +938,14 @@ static int cmd_infer(int argc, char **argv) {
                 fprintf(stderr, "[headless-tpu-worker] MapToHost(out[%d]) failed\n", i);
                 goto cleanup;
             }
-            memcpy(path, out_prefix, plen);
+            memcpy(path, o.out_prefix, plen);
             size_t k = plen;
             path[k++] = '_';
             if (i >= 10) path[k++] = (char)('0' + (i / 10));
             path[k++] = (char)('0' + (i % 10));
             path[k++] = '.'; path[k++] = 'b'; path[k++] = 'i'; path[k++] = 'n'; path[k] = '\0';
             int wfd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-            if (wfd < 0 || write_exact(wfd, p, ctx.outputs[i].size_bytes) != 0) {
+            if (wfd < 0 || bionic_write_exact(wfd, p, ctx.outputs[i].size_bytes) != 0) {
                 fprintf(stderr, "[headless-tpu-worker] failed to write %s\n", path);
                 if (wfd >= 0) close(wfd);
                 ctx.unmap_host(ctx.outputs[i].buf);
@@ -1228,19 +956,19 @@ static int cmd_infer(int argc, char **argv) {
         }
     }
 
-    double wall_per_inf = t_wall / (double)iters;
-    double fps = (t_wall > 0.0) ? ((double)iters * 1000.0 / t_wall) : 0.0;
-    double tpu_ms = (double)total_tpu_ns / (double)iters / 1e6;
+    double wall_per_inf = t_wall / (double)o.iters;
+    double fps = (t_wall > 0.0) ? ((double)o.iters * 1000.0 / t_wall) : 0.0;
+    double tpu_ms = (double)total_tpu_ns / (double)o.iters / 1e6;
 
     if (dprintf(proto_fd,
                 "{\"status\":\"ok\",\"power_state\":%d,\"iters\":%d,\"warmup\":%d,"
                 "\"dgc_bytes\":%zu,\"compile_ms\":%.2f,\"wall_ms_per_inf\":%.3f,"
                 "\"fps\":%.2f,\"tpu_work_ms\":%.3f,\"inputs\":",
-                power_state, iters, warmup, dgc_len, compile_ms, wall_per_inf, fps, tpu_ms) < 0 ||
+                o.power_state, o.iters, o.warmup, dgc_len, compile_ms, wall_per_inf, fps, tpu_ms) < 0 ||
         write_tensors_json(proto_fd, ctx.inputs, ctx.num_inputs) != 0 ||
-        write_exact(proto_fd, ",\"outputs\":", 11) != 0 ||
+        bionic_write_exact(proto_fd, ",\"outputs\":", 11) != 0 ||
         write_tensors_json(proto_fd, ctx.outputs, ctx.num_outputs) != 0 ||
-        write_exact(proto_fd, "}\n", 2) != 0) {
+        bionic_write_exact(proto_fd, "}\n", 2) != 0) {
         fprintf(stderr, "[headless-tpu-worker] failed writing infer JSON result\n");
         goto cleanup;
     }
@@ -1259,28 +987,15 @@ static int cmd_serve(int argc, char **argv) {
         return 2;
     }
     const char *model_path = argv[2];
-    const char *cache_dir = "/tmp/headless-tpu-cache";
-    const char *token = "headless_model";
-    int power_state = DEFAULT_PSTATE;
-    int chip_type = default_chip_type();
+    tpu_opts_t o;
+    if (parse_tpu_opts(argc, argv, 3, TPU_OPT_POWER_STATE, &o) != 0) return 2;
 
-    for (int i = 3; i < argc; i++) {
-        if (strcmp(argv[i], "--power-state") == 0 && i + 1 < argc) power_state = atoi(argv[++i]);
-        else if (strcmp(argv[i], "--cache-dir") == 0 && i + 1 < argc) cache_dir = argv[++i];
-        else if (strcmp(argv[i], "--token") == 0 && i + 1 < argc) token = argv[++i];
-        else if (strcmp(argv[i], "--chip-type") == 0 && i + 1 < argc) chip_type = atoi(argv[++i]);
-        else {
-            fprintf(stderr, "[headless-tpu-worker] unknown option: %s\n", argv[i]);
-            return 2;
-        }
-    }
-
-    int proto_fd = open_proto_fd();
+    int proto_fd = bionic_open_proto_fd("[headless-tpu-worker]");
     if (proto_fd < 0) return 1;
 
     size_t dgc_len = 0;
     double compile_ms = 0.0;
-    unsigned char *dgc = load_or_compile_dgc(model_path, cache_dir, token, chip_type, &dgc_len, &compile_ms);
+    unsigned char *dgc = load_or_compile_dgc(model_path, o.cache_dir, o.token, o.chip_type, &dgc_len, &compile_ms);
     if (!dgc) {
         close(proto_fd);
         return 1;
@@ -1298,11 +1013,11 @@ static int cmd_serve(int argc, char **argv) {
 
     /* Emit single-line JSON readiness header before entering binary frame loop. */
     if (dprintf(proto_fd, "{\"status\":\"ready\",\"power_state\":%d,\"dgc_bytes\":%zu,\"compile_ms\":%.2f,\"inputs\":",
-                power_state, dgc_len, compile_ms) < 0 ||
+                o.power_state, dgc_len, compile_ms) < 0 ||
         write_tensors_json(proto_fd, ctx.inputs, ctx.num_inputs) != 0 ||
-        write_exact(proto_fd, ",\"outputs\":", 11) != 0 ||
+        bionic_write_exact(proto_fd, ",\"outputs\":", 11) != 0 ||
         write_tensors_json(proto_fd, ctx.outputs, ctx.num_outputs) != 0 ||
-        write_exact(proto_fd, "}\n", 2) != 0) {
+        bionic_write_exact(proto_fd, "}\n", 2) != 0) {
         fprintf(stderr, "[headless-tpu-worker] failed writing serve readiness header\n");
         goto cleanup;
     }
@@ -1335,9 +1050,9 @@ static int cmd_serve(int argc, char **argv) {
         if (eof) break;
 
         if (!ctx.wl_acquired) {
-            tpu_acquire_wakelock(&ctx, power_state);
+            tpu_acquire_wakelock(&ctx, o.power_state);
         }
-        if (tpu_run_once(&ctx, power_state, NULL) != 0) {
+        if (tpu_run_once(&ctx, o.power_state, NULL) != 0) {
             exit_code = 1;
             break;
         }
@@ -1370,6 +1085,7 @@ cleanup:
 }
 
 int main(int argc, char **argv) {
+    (void)bionic_ignore_sigpipe();
     if (argc < 2) {
         fprintf(stderr, "Usage: headless-tpu-worker <compile|infer|serve> ...\n");
         return 2;
@@ -1381,14 +1097,4 @@ int main(int argc, char **argv) {
     return 2;
 }
 
-__asm__(
-    ".global _start\n"
-    "_start:\n"
-    "  mov x0, sp\n"
-    "  mov x1, #0\n"
-    "  adrp x2, main\n"
-    "  add x2, x2, :lo12:main\n"
-    "  adrp x3, __bionic_structors\n"
-    "  add x3, x3, :lo12:__bionic_structors\n"
-    "  b __libc_init\n"
-);
+BIONIC_DEFINE_CRT_START();

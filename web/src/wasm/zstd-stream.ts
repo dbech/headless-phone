@@ -2,7 +2,7 @@
  * Streaming Zstandard decoder backed by zstd-stream.wasm (Meta libzstd 1.5.7, capped at 32 MiB window).
  */
 
-import { createMinimalWasiImports } from "./wasi-stubs";
+import { instantiateWasiReactor } from "./wasi-stubs";
 
 interface ZstdWasmExports {
   memory: WebAssembly.Memory;
@@ -14,7 +14,6 @@ interface ZstdWasmExports {
   zstd_decompress_step(inPtr: number, inLen: number, outPtr: number, outCap: number): number;
   zstd_get_last_in_consumed(): number;
   zstd_get_last_out_produced(): number;
-  zstd_get_last_hint(): number;
   zstd_free(): void;
 }
 
@@ -43,33 +42,7 @@ export class ZstdStreamDecoder {
   }
 
   static async create(wasmSource: BufferSource | WebAssembly.Module | string): Promise<ZstdStreamDecoder> {
-    let memRef: WebAssembly.Memory | null = null;
-    const imports: WebAssembly.Imports = {
-      wasi_snapshot_preview1: createMinimalWasiImports(() => {
-        if (!memRef) throw new Error("WASM memory accessed before instantiation");
-        return memRef;
-      }),
-    };
-
-    let instance: WebAssembly.Instance;
-    if (typeof wasmSource === "string") {
-      const resp = await fetch(wasmSource);
-      if (!resp.ok) {
-        throw new Error(`Failed to fetch zstd-stream.wasm (HTTP ${resp.status})`);
-      }
-      const bytes = await resp.arrayBuffer();
-      const instantiated = await WebAssembly.instantiate(bytes, imports);
-      instance = instantiated.instance;
-    } else if (wasmSource instanceof WebAssembly.Module) {
-      instance = await WebAssembly.instantiate(wasmSource, imports);
-    } else {
-      const instantiated = await WebAssembly.instantiate(wasmSource, imports);
-      instance = instantiated.instance;
-    }
-
-    const exports = instance.exports as unknown as ZstdWasmExports;
-    memRef = exports.memory;
-    exports._initialize?.();
+    const exports = await instantiateWasiReactor<ZstdWasmExports>(wasmSource, "zstd-stream.wasm");
     return new ZstdStreamDecoder(exports);
   }
 

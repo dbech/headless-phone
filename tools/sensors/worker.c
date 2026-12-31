@@ -25,45 +25,16 @@
  * License: AGPL-3.0-only
  */
 
-#include <stddef.h>
-#include <stdint.h>
+#include "../_bionic_common.h"
 
-extern void __libc_init(void *raw_args, void (*onexit)(void),
-                        int (*slingshot)(int, char **, char **), void *structors);
-extern void *dlopen(const char *filename, int flag);
-extern void *dlsym(void *handle, const char *symbol);
-extern const char *dlerror(void);
-extern int dup(int oldfd);
-extern int dup2(int oldfd, int newfd);
-extern int dprintf(int fd, const char *fmt, ...);
-extern int fprintf(void *stream, const char *fmt, ...);
-extern int fflush(void *stream);
-extern int strcmp(const char *s1, const char *s2);
-extern long strtol(const char *nptr, char **endptr, int base);
-extern int usleep(unsigned int usec);
-extern int clock_gettime(int clk_id, void *tp);
-extern void _exit(int status);
-extern void *stderr;
-
-/* Bionic LP64 (arm64) struct sigaction layout: sa_flags is at offset 0. */
-struct sigaction_b {
-    int sa_flags;
-    int _pad;
-    void (*sa_handler)(int);
-    uint64_t sa_mask;
-    void (*sa_restorer)(void);
-};
-extern int sigaction(int signum, const struct sigaction_b *act, struct sigaction_b *oldact);
-
-struct timespec_b {
-    long tv_sec;
-    long tv_nsec;
-};
-
-static int64_t now_ms(void) {
-    struct timespec_b ts;
-    clock_gettime(1 /* CLOCK_MONOTONIC */, &ts);
-    return (int64_t)ts.tv_sec * 1000LL + (int64_t)(ts.tv_nsec / 1000000L);
+/* Replace IEEE-754 NaN/Inf with 0.0f so emitted NDJSON stays valid RFC 8259 JSON. */
+static float sanitize_json_float(float v) {
+    uint32_t bits = 0;
+    __builtin_memcpy(&bits, &v, sizeof(bits));
+    if ((bits & 0x7f800000u) == 0x7f800000u) {
+        return 0.0f;
+    }
+    return v;
 }
 
 /* AOSP hidl_string (16 bytes) */
@@ -137,18 +108,6 @@ static void on_signal(int sig) {
     __atomic_store_n(&g_stop, 1, __ATOMIC_RELEASE);
 }
 
-static void write_json_str(int fd, const char *s) {
-    dprintf(fd, "\"");
-    for (const unsigned char *p = (const unsigned char *)s; p && *p; p++) {
-        if (*p == '"' || *p == '\\') {
-            dprintf(fd, "\\%c", *p);
-        } else if (*p >= 0x20 && *p < 0x7f) {
-            dprintf(fd, "%c", *p);
-        }
-    }
-    dprintf(fd, "\"");
-}
-
 static int all_active_targets_met(void) {
     if (!__atomic_load_n(&g_activate_done, __ATOMIC_ACQUIRE)) {
         return 0;
@@ -197,7 +156,9 @@ static void post_events_cb(void *self, const struct cpp_event_vec *vec, int wake
             "{\"timestamp_ns\":%lld,\"handle\":%d,\"type\":%d,\"wakeup\":%d,"
             "\"values\":[%.6f,%.6f,%.6f,%.6f,%.6f,%.6f]}\n",
             (long long)e->timestamp, e->sensorHandle, e->sensorType, wakeup ? 1 : 0,
-            e->data[0], e->data[1], e->data[2], e->data[3], e->data[4], e->data[5]
+            sanitize_json_float(e->data[0]), sanitize_json_float(e->data[1]),
+            sanitize_json_float(e->data[2]), sanitize_json_float(e->data[3]),
+            sanitize_json_float(e->data[4]), sanitize_json_float(e->data[5])
         );
         __sync_lock_release(&g_write_lock);
         if (written < 0) {
@@ -262,35 +223,25 @@ static int target_for_handle(const struct hidl_sensor_info *list, int n, int han
 
 int main(int argc, char **argv, char **envp) {
     (void)envp;
-    g_out_fd = dup(1);
-    if (g_out_fd < 0) g_out_fd = 1;
-    else dup2(2, 1); /* keep stdout strictly pure JSON */
+    g_out_fd = bionic_open_proto_fd("headless-sensors-worker");
+    if (g_out_fd < 0) _exit(1);
 
     if (argc < 2) {
         fprintf(stderr, "usage: headless-sensors-worker <list|read> ...\n");
         _exit(2);
     }
 
-    struct sigaction_b sa;
-    sa.sa_flags = 0;
-    sa._pad = 0;
+    bionic_sigaction_t sa;
+    memset(&sa, 0, sizeof(sa));
     sa.sa_handler = on_signal;
-    sa.sa_mask = 0;
-    sa.sa_restorer = NULL;
-    struct sigaction_b sa_pipe;
-    sa_pipe.sa_flags = 0;
-    sa_pipe._pad = 0;
-    sa_pipe.sa_handler = (void (*)(int))1; /* SIG_IGN */
-    sa_pipe.sa_mask = 0;
-    sa_pipe.sa_restorer = NULL;
-    if (sigaction(2 /* SIGINT */, &sa, NULL) != 0 ||
-        sigaction(15 /* SIGTERM */, &sa, NULL) != 0 ||
-        sigaction(13 /* SIGPIPE */, &sa_pipe, NULL) != 0) {
+    if (sigaction(SIGINT, &sa, NULL) != 0 ||
+        sigaction(SIGTERM, &sa, NULL) != 0 ||
+        bionic_ignore_sigpipe() != 0) {
         fprintf(stderr, "headless-sensors-worker: sigaction registration failed\n");
         _exit(1);
     }
 
-    void *lib = dlopen("/vendor/lib64/sensors.usf.so", 2 /* RTLD_NOW */);
+    void *lib = dlopen("/vendor/lib64/sensors.usf.so", RTLD_NOW);
     if (!lib) {
         fprintf(stderr, "headless-sensors-worker: dlopen(/vendor/lib64/sensors.usf.so) failed: %s\n", dlerror());
         _exit(1);
@@ -336,15 +287,17 @@ int main(int argc, char **argv, char **envp) {
         for (int i = 0; i < n; i++) {
             dprintf(g_out_fd, "  {\"handle\":%d,\"type\":%d,\"name\":",
                     list[i].sensorHandle, list[i].type);
-            write_json_str(g_out_fd, list[i].name.mBuffer ? list[i].name.mBuffer : "");
+            (void)bionic_write_json_escaped(g_out_fd, list[i].name.mBuffer ? list[i].name.mBuffer : "");
             dprintf(g_out_fd, ",\"vendor\":");
-            write_json_str(g_out_fd, list[i].vendor.mBuffer ? list[i].vendor.mBuffer : "");
+            (void)bionic_write_json_escaped(g_out_fd, list[i].vendor.mBuffer ? list[i].vendor.mBuffer : "");
             dprintf(g_out_fd, ",\"type_string\":");
-            write_json_str(g_out_fd, list[i].typeAsString.mBuffer ? list[i].typeAsString.mBuffer : "");
+            (void)bionic_write_json_escaped(g_out_fd, list[i].typeAsString.mBuffer ? list[i].typeAsString.mBuffer : "");
             dprintf(
                 g_out_fd,
                 ",\"max_range\":%.4f,\"resolution\":%.6f,\"power_ma\":%.4f,\"min_delay_us\":%d,\"max_delay_us\":%d}%s\n",
-                list[i].maxRange, list[i].resolution, list[i].power,
+                sanitize_json_float(list[i].maxRange),
+                sanitize_json_float(list[i].resolution),
+                sanitize_json_float(list[i].power),
                 list[i].minDelay, list[i].maxDelay, (i + 1 < n) ? "," : ""
             );
         }
@@ -406,9 +359,9 @@ int main(int argc, char **argv, char **envp) {
             }
         }
 
-        int64_t deadline = (timeout_ms > 0) ? (now_ms() + timeout_ms) : 0;
+        int64_t deadline = (timeout_ms > 0) ? (bionic_now_ms_i64() + timeout_ms) : 0;
         while (!__atomic_load_n(&g_stop, __ATOMIC_ACQUIRE)) {
-            if (deadline > 0 && now_ms() >= deadline) {
+            if (deadline > 0 && bionic_now_ms_i64() >= deadline) {
                 break;
             }
             usleep(20000);
@@ -423,24 +376,6 @@ int main(int argc, char **argv, char **envp) {
 
     fprintf(stderr, "headless-sensors-worker: unknown command '%s'\n", argv[1]);
     _exit(2);
-    return 0;
 }
 
-struct {
-    void *preinit;
-    void *init;
-    void *fini;
-    void *reserved;
-} __bionic_structors = {0, 0, 0, 0};
-
-__asm__(
-    ".global _start\n"
-    "_start:\n"
-    "  mov x0, sp\n"
-    "  mov x1, #0\n"
-    "  adrp x2, main\n"
-    "  add x2, x2, :lo12:main\n"
-    "  adrp x3, __bionic_structors\n"
-    "  add x3, x3, :lo12:__bionic_structors\n"
-    "  b __libc_init\n"
-);
+BIONIC_DEFINE_CRT_START();

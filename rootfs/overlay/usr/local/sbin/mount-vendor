@@ -582,7 +582,7 @@ def _safe_dir_source(root: pathlib.Path, path: pathlib.Path) -> pathlib.Path | N
         return None
 
 
-def _atomic_write_bytes(dst: pathlib.Path, data: bytes, mode: int = 0o644) -> None:
+def _atomic_replace_with(dst: pathlib.Path, write_fn: Any, mode: int = 0o644) -> None:
     dst.parent.mkdir(parents=True, exist_ok=True)
     if dst.is_dir() and not dst.is_symlink():
         raise IsADirectoryError(f"refusing to replace directory {dst}")
@@ -595,36 +595,25 @@ def _atomic_write_bytes(dst: pathlib.Path, data: bytes, mode: int = 0o644) -> No
             delete=False,
         ) as fp:
             tmp_path = pathlib.Path(fp.name)
-            fp.write(data)
+            write_fn(fp)
         os.chmod(tmp_path, mode)
         os.replace(tmp_path, dst)
     except Exception:
         if tmp_path is not None:
             tmp_path.unlink(missing_ok=True)
         raise
+
+
+def _atomic_write_bytes(dst: pathlib.Path, data: bytes, mode: int = 0o644) -> None:
+    _atomic_replace_with(dst, lambda fp: fp.write(data), mode=mode)
 
 
 def _atomic_copy_file(src: pathlib.Path, dst: pathlib.Path, mode: int = 0o644) -> None:
-    dst.parent.mkdir(parents=True, exist_ok=True)
-    if dst.is_dir() and not dst.is_symlink():
-        raise IsADirectoryError(f"refusing to replace directory {dst}")
-    tmp_path: pathlib.Path | None = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            prefix=f".{dst.name}.",
-            suffix=".tmp",
-            dir=dst.parent,
-            delete=False,
-        ) as out_fp:
-            tmp_path = pathlib.Path(out_fp.name)
-            with src.open("rb") as in_fp:
-                shutil.copyfileobj(in_fp, out_fp, 1024 * 1024)
-        os.chmod(tmp_path, mode)
-        os.replace(tmp_path, dst)
-    except Exception:
-        if tmp_path is not None:
-            tmp_path.unlink(missing_ok=True)
-        raise
+    def _copy(out_fp: Any) -> None:
+        with src.open("rb") as in_fp:
+            shutil.copyfileobj(in_fp, out_fp, 1024 * 1024)
+
+    _atomic_replace_with(dst, _copy, mode=mode)
 
 
 def extract_ath11k_bdf(board2_path: pathlib.Path, board_name: str, out_path: pathlib.Path) -> int:
@@ -1219,6 +1208,43 @@ def _reconcile_external_fw_links(
         print(f"[mount-vendor] WARN: failed to update managed links state {managed_links_path}: {exc}", file=sys.stderr)
 
 
+def _purge_stale_qcom_target(
+    target_dir: pathlib.Path,
+    fw_subdir: pathlib.Path,
+    *,
+    owned_mirror_links: dict[str, str],
+    managed_roots: tuple[pathlib.Path, ...],
+    stamp_path: pathlib.Path,
+    keep_names: set[str],
+    abort_on_stamp_err: bool = False,
+) -> bool:
+    """Remove stale mirror symlinks, stage stamp, and cached staged files under `target_dir`."""
+    _cleanup_mirror_symlinks(
+        fw_subdir,
+        owned_links=owned_mirror_links,
+        managed_roots=managed_roots,
+    )
+    stamp_cleared = True
+    if target_dir.is_dir() and not target_dir.is_symlink():
+        if stamp_path.is_symlink() or stamp_path.exists():
+            try:
+                stamp_path.unlink()
+            except OSError as exc:
+                stamp_cleared = False
+                verb = "invalidate old" if abort_on_stamp_err else "clear"
+                print(f"[mount-vendor] WARN: failed to {verb} stage stamp {stamp_path}: {exc}", file=sys.stderr)
+        if stamp_cleared or not abort_on_stamp_err:
+            for stale in list(target_dir.iterdir()):
+                if stale.name in keep_names:
+                    continue
+                try:
+                    if stale.is_symlink() or stale.is_file():
+                        stale.unlink()
+                except OSError as exc:
+                    print(f"[mount-vendor] WARN: failed to remove stale staged file {stale}: {exc}", file=sys.stderr)
+    return stamp_cleared
+
+
 def purge_qcom_staged_firmware(
     *,
     subdir: str,
@@ -1248,26 +1274,14 @@ def purge_qcom_staged_firmware(
     prev_managed_links = _read_managed_links(managed_links_path)
     is_venus6_soc = subdir_clean in QCOM_VENUS6_SUBDIRS or subdir_clean.startswith(QCOM_VENUS6_SUBDIR_PREFIXES)
 
-    _cleanup_mirror_symlinks(
+    _purge_stale_qcom_target(
+        target_dir,
         firmware_root / subdir_clean,
-        owned_links=_load_mirror_manifest(mirror_manifest_path),
+        owned_mirror_links=_load_mirror_manifest(mirror_manifest_path),
         managed_roots=managed_roots,
+        stamp_path=stamp_path,
+        keep_names={managed_links_path.name, ath10k_manifest_path.name},
     )
-
-    if target_dir.is_dir() and not target_dir.is_symlink():
-        if stamp_path.is_symlink() or stamp_path.exists():
-            try:
-                stamp_path.unlink()
-            except OSError as exc:
-                print(f"[mount-vendor] WARN: failed to clear stage stamp {stamp_path}: {exc}", file=sys.stderr)
-        for stale in list(target_dir.iterdir()):
-            if stale in (managed_links_path, ath10k_manifest_path):
-                continue
-            try:
-                if stale.is_symlink() or stale.is_file():
-                    stale.unlink()
-            except OSError as exc:
-                print(f"[mount-vendor] WARN: failed to remove stale staged file {stale}: {exc}", file=sys.stderr)
 
     _reconcile_external_fw_links(
         staged_external_links={},
@@ -1325,10 +1339,7 @@ def stage_qcom_firmware(
     is_venus6_soc = subdir_clean in QCOM_VENUS6_SUBDIRS or subdir_clean.startswith(QCOM_VENUS6_SUBDIR_PREFIXES)
     # /vendor stays a managed root even when /vendor/firmware is missing, so links into it
     # that an earlier boot created are still recognised and cleaned up.
-    managed_roots_list: list[pathlib.Path] = [target_dir, mount_base, vendor_mount]
-    if modem_mnt is not None:
-        managed_roots_list.append(modem_mnt)
-    managed_roots: tuple[pathlib.Path, ...] = tuple(managed_roots_list)
+    managed_roots: tuple[pathlib.Path, ...] = (target_dir, mount_base, vendor_mount)
 
     subdir_leaf = subdir_clean.rsplit("/", 1)[-1]
     bdf_name = f"bdwlan-{subdir_leaf}.bin"
@@ -1381,6 +1392,14 @@ def stage_qcom_firmware(
             except OSError:
                 pass
 
+    def _matches_ath10k_manifest(p: pathlib.Path, meta: dict[str, str]) -> bool:
+        kind = meta.get("type")
+        if kind == "symlink":
+            return p.is_symlink() and os.readlink(p) == meta.get("target")
+        if kind == "file":
+            return not p.is_symlink() and p.is_file() and _sha256_file(p) == meta.get("sha256")
+        return False
+
     def _is_ath10k_owned_or_absent(name: str) -> bool:
         """Return True if ath10k_dir/name does not exist or still matches our manifest."""
         p = ath10k_dir / name
@@ -1390,13 +1409,9 @@ def stage_qcom_firmware(
         if not meta:
             return False
         try:
-            if meta.get("type") == "symlink":
-                return p.is_symlink() and os.readlink(p) == meta.get("target")
-            if meta.get("type") == "file":
-                return not p.is_symlink() and p.is_file() and _sha256_file(p) == meta.get("sha256")
+            return _matches_ath10k_manifest(p, meta)
         except OSError:
             return False
-        return False
 
     def _unlink_ath10k_if_owned(name: str, meta: dict[str, str]) -> bool:
         """Unlink a WCN3990 artifact ONLY if it still matches what mount-vendor staged.
@@ -1407,15 +1422,8 @@ def stage_qcom_firmware(
         p = ath10k_dir / name
         if not p.exists() and not p.is_symlink():
             return True
-        kind = meta.get("type")
         try:
-            if kind == "symlink":
-                if not p.is_symlink() or os.readlink(p) != meta.get("target"):
-                    return False
-            elif kind == "file":
-                if p.is_symlink() or not p.is_file() or _sha256_file(p) != meta.get("sha256"):
-                    return False
-            else:
+            if not _matches_ath10k_manifest(p, meta):
                 return False
             p.unlink()
             return True
@@ -1435,12 +1443,8 @@ def stage_qcom_firmware(
                 # Keep tracking only if the same owned file failed to unlink; if the
                 # operator replaced it with their own file, drop ownership cleanly.
                 p = ath10k_dir / name
-                still_ours = False
                 try:
-                    if meta.get("type") == "symlink":
-                        still_ours = p.is_symlink() and os.readlink(p) == meta.get("target")
-                    elif meta.get("type") == "file":
-                        still_ours = not p.is_symlink() and p.is_file() and _sha256_file(p) == meta.get("sha256")
+                    still_ours = _matches_ath10k_manifest(p, meta)
                 except OSError:
                     still_ours = True
                 if still_ours:
@@ -1518,30 +1522,18 @@ def stage_qcom_firmware(
     stamp_cleared = True
     if not cache_valid:
         # Clean stale mirror symlinks under /lib/firmware/<subdir>/ even when modem_mnt is None
-        # (e.g., active-slot modem mount failed) so previous-slot symlinks never linger.
-        _cleanup_mirror_symlinks(
+        # and invalidate any prior stamp BEFORE mutating or purging cached firmware files so a
+        # partial staging failure (e.g. A -> B fail -> A) can never let the old stamp match.
+        stamp_cleared = _purge_stale_qcom_target(
+            target_dir,
             fw_subdir,
-            owned_links=prev_mirror_links,
+            owned_mirror_links=prev_mirror_links,
             managed_roots=managed_roots,
+            stamp_path=stamp_path,
+            keep_names={managed_links_path.name, mirror_manifest_path.name, ath10k_manifest_path.name},
+            abort_on_stamp_err=True,
         )
-        # Invalidate any prior stamp BEFORE mutating or purging cached firmware files so a
-        # partial staging failure (e.g. A -> B fail -> A) can never let the old stamp match
-        # and reuse partially-staged files from another slot.
-        if stamp_path.is_symlink() or stamp_path.exists():
-            try:
-                stamp_path.unlink()
-            except OSError as exc:
-                stamp_cleared = False
-                print(f"[mount-vendor] WARN: failed to invalidate old stage stamp {stamp_path}: {exc}", file=sys.stderr)
         if stamp_cleared:
-            for stale in list(target_dir.iterdir()):
-                if stale.name in (managed_links_path.name, mirror_manifest_path.name, ath10k_manifest_path.name):
-                    continue
-                try:
-                    if stale.is_symlink() or stale.is_file():
-                        stale.unlink()
-                except OSError as exc:
-                    print(f"[mount-vendor] WARN: failed to remove stale staged file {stale}: {exc}", file=sys.stderr)
             _cleanup_ath10k_managed()
 
     wcn3990_bdf = _safe_regular_source(vendor_mount, ven_fw / bdf_name) if ven_fw_ok else None
@@ -1910,21 +1902,21 @@ def stage_qcom_firmware(
                     except OSError:
                         return False
 
-                if has_native:
-                    # Remove only our managed fallback symlink under /lib/firmware/updates so the
-                    # native topology (plain, .xz, or .zst) takes precedence without touching user overrides.
+                def _remove_managed_fallback(reason: str) -> None:
                     if _is_managed_fallback(updates_dst):
                         try:
                             updates_dst.unlink()
-                            print(
-                                f"[mount-vendor] removed fallback AudioReach symlink {updates_dst}; "
-                                f"using native {dst_rel}"
-                            )
+                            print(f"[mount-vendor] removed fallback AudioReach symlink {updates_dst}; {reason}")
                         except OSError as exc:
                             print(
                                 f"[mount-vendor] WARN: failed to remove fallback symlink {updates_dst}: {exc}",
                                 file=sys.stderr,
                             )
+
+                if has_native:
+                    # Remove only our managed fallback symlink under /lib/firmware/updates so the
+                    # native topology (plain, .xz, or .zst) takes precedence without touching user overrides.
+                    _remove_managed_fallback(f"using native {dst_rel}")
                 elif fallback_src is not None:
                     # Preserve any existing non-managed override (regular file, custom symlink, or
                     # compressed .xz/.zst topology) already installed under /lib/firmware/updates.
@@ -1935,18 +1927,7 @@ def stage_qcom_firmware(
                     if has_user_override:
                         # Remove our uncompressed managed fallback symlink if a compressed user
                         # override (.xz/.zst) was added later, since Linux prefers uncompressed files.
-                        if _is_managed_fallback(updates_dst):
-                            try:
-                                updates_dst.unlink()
-                                print(
-                                    f"[mount-vendor] removed fallback AudioReach symlink {updates_dst}; "
-                                    f"using user override under {updates_root}"
-                                )
-                            except OSError as exc:
-                                print(
-                                    f"[mount-vendor] WARN: failed to remove fallback symlink {updates_dst}: {exc}",
-                                    file=sys.stderr,
-                                )
+                        _remove_managed_fallback(f"using user override under {updates_root}")
                     else:
                         _symlink_fw(fallback_src, updates_dst)
 
@@ -2093,21 +2074,17 @@ def configure_qcom_bt_addr() -> None:
     try:
         # Wait briefly for hci_qca UART rampatch download to finish so hci0 appears in either
         # the configured or unconfigured MGMT index list.
-        needs_addr = False
         while True:
             st_cfg, b_cfg = _bt_mgmt_cmd(sock, MGMT_OP_READ_INDEX_LIST, HCI_DEV_NONE)
             if st_cfg == 0 and 0 in _parse_mgmt_index_list(b_cfg):
                 return
             st_unc, b_unc = _bt_mgmt_cmd(sock, MGMT_OP_READ_UNCONF_INDEX_LIST, HCI_DEV_NONE)
             if st_unc == 0 and 0 in _parse_mgmt_index_list(b_unc):
-                needs_addr = True
                 break
             if time.monotonic() >= deadline:
                 return
             time.sleep(0.25)
 
-        if not needs_addr:
-            return
         seed = _read_bt_addr_seed()
         if not seed:
             print("[mount-vendor] WARN: no unique machine-id or serial found; skipping hci0 BD_ADDR setup", file=sys.stderr)
@@ -2366,6 +2343,7 @@ def main(argv: list[str] | None = None) -> int:
         )
 
     failed = 0
+    hci_uart_loaded = False
     if vendor_mods and not args.no_modprobe:
         if qcom_subdir and "ath10k_snoc" in vendor_mods:
             configure_qcom_wifi_mac()
@@ -2376,7 +2354,9 @@ def main(argv: list[str] | None = None) -> int:
                 failed += 1
             else:
                 print(f"[mount-vendor] loaded vendor firmware module {mod}")
-        if not failed and qcom_subdir and "hci_uart" in vendor_mods:
+                if mod == "hci_uart":
+                    hci_uart_loaded = True
+        if hci_uart_loaded and qcom_subdir:
             configure_qcom_bt_addr()
         if "stmvl53l1" in vendor_mods:
             reprobe_deferred_stmvl53l1()

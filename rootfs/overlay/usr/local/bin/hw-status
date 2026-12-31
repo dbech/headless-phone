@@ -16,39 +16,33 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import pathlib
-import re
-import struct
 import sys
 from typing import Any
 
-_TRAILING_NUM_RE = re.compile(r"(\d+)$")
-_BITS_PER_LONG = (struct.calcsize("L") * 8) if os.name == "posix" else 64
+for _lib_dir in (
+    pathlib.Path(__file__).resolve().parent.parent / "lib" / "headless-phone",
+    pathlib.Path(__file__).resolve().parent.parent / "lib",
+    pathlib.Path("/usr/lib/headless-phone"),
+    pathlib.Path("/usr/local/lib"),
+):
+    if (_lib_dir / "headless_sysfs.py").is_file():
+        if str(_lib_dir) not in sys.path:
+            sys.path.insert(0, str(_lib_dir))
+        break
+
+import headless_sysfs as _hsys
+
 _EV_KEY = 0x01
 _EV_SW = 0x05
 _EV_FF = 0x15
 _SW_LID = 0x00
 
-
-def _num_sort_key(path: pathlib.Path) -> tuple[int, str]:
-    m = _TRAILING_NUM_RE.search(path.name)
-    return (int(m.group(1)) if m else 1_000_000, path.name)
-
-
-def _read_text(path: pathlib.Path) -> str | None:
-    # Read raw bytes rather than read_text(): on Python 3.13, sysfs attributes
-    # that return -ENODATA mid-read (observed on qcom-battmgr-bat/capacity
-    # before ADSP finishes initializing, and Pixel battery/present early in boot)
-    # can surface as TypeError inside codecs or return None from read_bytes().
-    try:
-        raw_bytes = path.read_bytes()
-        if not raw_bytes:
-            return None
-        val = raw_bytes.decode("utf-8", errors="replace").strip()
-        return val if val else None
-    except (OSError, TypeError, AttributeError):
-        return None
+_num_sort_key = _hsys.trailing_int_sort_key
+_read_text = _hsys.read_sysfs_text
+_read_driver_name = _hsys.read_driver_name
+_parse_capability_bitmap = _hsys.parse_capability_bitmap
+_normalize_freq_mhz = _hsys.normalize_freq_mhz_int
 
 
 def _safe_exists(path: pathlib.Path) -> bool:
@@ -90,84 +84,24 @@ def _safe_glob(path: pathlib.Path, pattern: str) -> list[pathlib.Path]:
         return []
 
 
-def _read_driver_name(dev_dir: pathlib.Path) -> str | None:
-    drv = dev_dir / "driver"
-    try:
-        if drv.is_symlink():
-            return drv.resolve().name
-        if drv.is_dir():
-            return drv.resolve().name
-    except OSError:
-        pass
-    uevent = _read_text(dev_dir / "uevent")
-    if uevent:
-        for line in uevent.splitlines():
-            if line.startswith("DRIVER="):
-                val = line.split("=", 1)[1].strip()
-                if val:
-                    return val
-    return None
-
-
 def _loaded_modules(proc: pathlib.Path) -> set[str]:
-    raw = _read_text(proc / "modules")
-    if not raw:
-        return set()
-    mods: set[str] = set()
-    for line in raw.splitlines():
-        parts = line.split()
-        if parts:
-            mods.add(parts[0].strip().lower().replace("-", "_"))
-    return mods
-
-
-def _parse_capability_bitmap(text: str | None, *, word_bits: int = _BITS_PER_LONG) -> int | None:
-    if not text:
-        return None
-    tokens = text.strip().split()
-    if not tokens:
-        return 0
-    mask = 0
-    for tok in tokens:
-        try:
-            word = int(tok, 16)
-        except ValueError:
-            return None
-        mask = (mask << word_bits) | word
-    return mask
-
-
-def _normalize_freq_mhz(raw: str | None) -> int | None:
-    if not raw:
-        return None
-    try:
-        val = int(raw.split()[0], 10)
-    except ValueError:
-        return None
-    if val < 0:
-        return None
-    if val >= 10_000_000:
-        return (val + 500_000) // 1_000_000
-    if val > 10_000:
-        return (val + 500) // 1_000
-    return val
+    return _hsys.read_loaded_modules(proc / "modules", normalize=True)
 
 
 def _read_device_conf(root: pathlib.Path) -> dict[str, str]:
-    info: dict[str, str] = {}
-    conf = root / "etc" / "headless-phone" / "device.conf"
-    if conf.is_file():
-        for line in conf.read_text(encoding="utf-8", errors="replace").splitlines():
-            s = line.strip()
-            if not s or s.startswith("#") or "=" not in s:
-                continue
-            k, v = s.split("=", 1)
-            info[k.strip()] = v.strip().strip('"').strip("'")
-    if "DEVICE_CODENAME" not in info:
-        dev_name = _read_text(root / "etc" / "headless-phone" / "device")
-        if dev_name:
-            info["DEVICE_CODENAME"] = dev_name
-    return info
+    return _hsys.parse_device_conf(root / "etc" / "headless-phone" / "device.conf")
+
+
+def _probe_hwrng(dev: pathlib.Path, sysfs: pathlib.Path) -> dict[str, Any]:
+    rng_current = _read_text(sysfs / "class" / "misc" / "hw_random" / "rng_current")
+    hwrng_present = _safe_exists(dev / "hwrng")
+    if rng_current is not None:
+        ready = hwrng_present and bool(rng_current) and rng_current.lower() != "none"
+        detail = f"/dev/hwrng ({rng_current})" if ready else "/dev/hwrng (no hardware RNG driver bound)"
+    else:
+        ready = hwrng_present
+        detail = "/dev/hwrng"
+    return {"ready": ready, "detail": detail}
 
 
 def _find_input_by_name(substr: str, input_sysfs: pathlib.Path) -> str | None:
@@ -179,11 +113,6 @@ def _find_input_by_name(substr: str, input_sysfs: pathlib.Path) -> str | None:
         if name and needle in name.upper():
             return f"/dev/input/{entry.name}"
     return None
-
-
-def _find_input_by_any_name(substrs: tuple[str, ...], input_sysfs: pathlib.Path) -> tuple[str | None, str | None]:
-    matches = _find_all_inputs_by_any_name(substrs, input_sysfs)
-    return matches[0] if matches else (None, None)
 
 
 def _find_all_inputs_by_any_name(
@@ -259,135 +188,17 @@ def _find_hinge_hall_input(input_sysfs: pathlib.Path) -> tuple[str | None, str |
     return None, None
 
 
-def _iter_tty_device_ancestors(tty_entry: pathlib.Path, max_parents: int = 3) -> list[pathlib.Path]:
-    """Return `tty_entry/device` (resolved) and up to `max_parents` sysfs parent dirs.
-
-    Linux 6.18 `serial-base` nests serial ports under `<ctrl>/<ctrl>:0/<ctrl>:0.0`,
-    so the UART platform driver (e.g. `goog-dw-apb-uart` or `serial8250`) and its
-    `of_node/compatible` live on an ancestor directory rather than directly on `device`.
-    """
-    dev_dir = tty_entry / "device"
-    if not _safe_exists(dev_dir):
-        return []
-    try:
-        tty_resolved = tty_entry.resolve()
-        cur = dev_dir.resolve()
-    except OSError:
-        return [dev_dir]
-
-    stop_names = {"platform", "devices", "sys", "bus", "class", ""}
-    stop_drivers = {
-        "serial8250",
-        "goog-dw-apb-uart",
-        "goog_dw_apb_uart",
-        "google_8250_dw",
-        "google-8250-dw",
-        "google-8250",
-        "google_8250",
-        "dw-apb-uart",
-        "btbcm",
-        "nitrous",
-        "hci_uart",
-    }
-    nodes: list[pathlib.Path] = []
-    for step in range(max_parents + 1):
-        nodes.append(cur)
-        drv = (_read_driver_name(cur) or "").lower()
-        if drv in stop_drivers:
-            break
-        if step >= max_parents:
-            break
-        parent = cur.parent
-        if parent == cur or parent == tty_resolved or parent.name in stop_names:
-            break
-        cur = parent
-    return nodes
-
-
-def _tty_sort_key(entry: pathlib.Path) -> tuple[str, int, str]:
-    name = entry.name
-    for prefix in ("ttySAC", "ttyAMA", "ttyHS", "ttyS"):
-        if name.startswith(prefix) and name[len(prefix) :].isdigit():
-            return (prefix, int(name[len(prefix) :]), name)
-    return (name, 0, name)
-
-
 def _find_lga_bt_uart(root: pathlib.Path) -> str | None:
     """Discover Tensor G5 Broadcom Bluetooth UART (`goog-dw-apb-uart` / `google_8250_dw` / `nitrous`)."""
-    tty_sysfs = root / "sys" / "class" / "tty"
-    bt_drivers = {"btbcm", "nitrous", "hci_uart"}
-    dw_drivers = {
-        "goog-dw-apb-uart",
-        "goog_dw_apb_uart",
-        "google_8250_dw",
-        "google-8250-dw",
-        "google-8250",
-        "google_8250",
-        "dw-apb-uart",
-    }
-    dw_compat_tokens = (
-        "goog,goog-dw-apb-uart",
-        "goog-dw-apb-uart",
-        "google_8250_dw",
-        "google-8250",
-        "google,8250",
+    require_dev = (root == pathlib.Path("/")) or bool(_safe_glob(root / "dev", "tty*"))
+    found = _hsys.discover_bt_uart(
+        tty_sysfs=root / "sys" / "class" / "tty",
+        dev_dir=root / "dev",
+        cmdline_path=root / "proc" / "cmdline",
+        require_dev_node=require_dev,
+        prefer_gs101_first=False,
     )
-    ignored_drivers = {"serial8250"}
-    consoles: set[str] = set()
-    active_con = _read_text(tty_sysfs / "console" / "active")
-    if active_con:
-        consoles.update(tok.strip() for tok in active_con.split() if tok.strip())
-    cmdline = _read_text(root / "proc" / "cmdline")
-    if cmdline:
-        for tok in cmdline.split():
-            if tok.startswith("console="):
-                con_dev = tok.split("=", 1)[1].split(",", 1)[0].strip()
-                if con_dev:
-                    consoles.add(con_dev)
-    dw_fallback: str | None = None
-    for entry in sorted(_safe_glob(tty_sysfs, "tty*"), key=_tty_sort_key):
-        tname = entry.name
-        if not tname.startswith(("ttyS", "ttySAC", "ttyHS", "ttyAMA")):
-            continue
-        if _read_text(entry / "type") == "0":
-            continue
-        ancestors = _iter_tty_device_ancestors(entry, max_parents=3)
-        if not ancestors:
-            continue
-        if any((_read_driver_name(node) or "").lower() in ignored_drivers for node in ancestors):
-            continue
-        is_bt = False
-        is_dw = False
-        for node in ancestors:
-            drv = (_read_driver_name(node) or "").lower()
-            compat = (_read_text(node / "of_node" / "compatible") or "").replace("\x00", " ").lower()
-            uevent = (_read_text(node / "uevent") or "").replace("\x00", " ").lower()
-            combined = f"{drv} {compat} {uevent}"
-            if drv in bt_drivers or any(tok in combined for tok in ("nitrous", "btbcm", "bluetooth")):
-                is_bt = True
-                break
-            of_node = node / "of_node"
-            if _safe_is_dir(of_node):
-                for sub in _safe_iterdir(of_node):
-                    if _safe_is_dir(sub):
-                        sub_compat = (_read_text(sub / "compatible") or "").replace("\x00", " ").lower()
-                        sub_combined = f"{sub.name.lower()} {sub_compat}"
-                        if any(tok in sub_combined for tok in ("nitrous", "btbcm", "bluetooth")):
-                            is_bt = True
-                            break
-                if is_bt:
-                    break
-            if drv in dw_drivers or any(tok in combined for tok in dw_compat_tokens):
-                is_dw = True
-        if is_bt:
-            return f"/dev/{tname}"
-        if is_dw and tname not in consoles and dw_fallback is None:
-            dw_fallback = f"/dev/{tname}"
-    if dw_fallback is not None:
-        return dw_fallback
-    if _safe_exists(root / "dev" / "ttySAC16"):
-        return "/dev/ttySAC16"
-    return None
+    return f"/dev/{pathlib.Path(found).name}" if found else None
 
 
 def _has_net_iface(prefix_list: tuple[str, ...], net_sysfs: pathlib.Path) -> list[str]:
@@ -447,28 +258,10 @@ def _collect_gs101_status(root: pathlib.Path, dev_info: dict[str, str]) -> dict[
         uwb_detail = "Qorvo DW3000 (not present)"
 
     codename = (dev_info.get("DEVICE_CODENAME") or dev_info.get("DEVICE") or "").strip().lower()
-    is_uwb_absent_sku = codename == "oriole"
-    if not is_uwb_absent_sku:
-        for rel in (
-            pathlib.Path("proc") / "device-tree" / "compatible",
-            pathlib.Path("sys") / "firmware" / "devicetree" / "base" / "compatible",
-        ):
-            p = root / rel
-            try:
-                if p.is_file():
-                    compats = [
-                        c.decode("ascii", errors="ignore").strip().lower()
-                        for c in p.read_bytes().split(b"\x00")
-                        if c
-                    ]
-                    if any(
-                        c in ("google,oriole", "google,gs101-oriole", "google,gs101 oriole")
-                        for c in compats
-                    ):
-                        is_uwb_absent_sku = True
-                    break
-            except OSError:
-                continue
+    is_uwb_absent_sku = codename == "oriole" or any(
+        c in ("google,oriole", "google,gs101-oriole", "google,gs101 oriole")
+        for c in _hsys.read_dt_compatibles(root)
+    )
     bt_hci = sorted(e.name for e in (sysfs / "class" / "bluetooth").iterdir()) if (sysfs / "class" / "bluetooth").is_dir() else []
     odpm_rails = len(list((sysfs / "bus" / "iio" / "devices").glob("iio:device*/energy_value"))) if (sysfs / "bus" / "iio" / "devices").is_dir() else 0
 
@@ -476,24 +269,12 @@ def _collect_gs101_status(root: pathlib.Path, dev_info: dict[str, str]) -> dict[
     tof_input = _find_input_by_name("VL53L1", sysfs / "class" / "input")
     btn_input = _find_input_by_name("gpio_keys", sysfs / "class" / "input")
 
-    rng_current = _read_text(sysfs / "class" / "misc" / "hw_random" / "rng_current")
-    hwrng_present = (dev / "hwrng").exists()
-    if rng_current is not None:
-        hwrng_ready = hwrng_present and bool(rng_current) and rng_current.lower() != "none"
-        hwrng_detail = f"/dev/hwrng ({rng_current})" if hwrng_ready else "/dev/hwrng (no hardware RNG driver bound)"
-    else:
-        hwrng_ready = hwrng_present
-        hwrng_detail = "/dev/hwrng"
-
     subsystems: dict[str, dict[str, Any]] = {
         "kvm": {
             "ready": (dev / "kvm").exists(),
             "detail": "/dev/kvm (ARM64 EL2 hypervisor)",
         },
-        "hwrng": {
-            "ready": hwrng_ready,
-            "detail": hwrng_detail,
-        },
+        "hwrng": _probe_hwrng(dev, sysfs),
         "odpm_power": {
             "ready": odpm_rails > 0,
             "detail": f"{odpm_rails} S2MPG10/11 ODPM IIO meters",
@@ -592,46 +373,11 @@ def _collect_gs101_status(root: pathlib.Path, dev_info: dict[str, str]) -> dict[
 
 def _find_st54j_i2c_nfc(root: pathlib.Path, dev_info: dict[str, str]) -> str | None:
     """Detect Pixel 4 (flame/coral SM8150) ST54J NFC accessible via /dev/i2c-* + GPIO cdev v2."""
-    codename = (dev_info.get("DEVICE_CODENAME") or "").strip().lower()
-    compats: list[str] = []
-    for rel in (
-        pathlib.Path("proc") / "device-tree" / "compatible",
-        pathlib.Path("sys") / "firmware" / "devicetree" / "base" / "compatible",
-    ):
-        p = root / rel
-        try:
-            if p.is_file():
-                compats = [c.decode("ascii", errors="ignore").strip().lower() for c in p.read_bytes().split(b"\x00") if c]
-                break
-        except OSError:
-            continue
-    if codename not in ("flame", "coral") and not any(c in ("google,flame", "google,coral") for c in compats):
+    found = _hsys.find_st54j_i2c_device(root=root, codename=dev_info.get("DEVICE_CODENAME"))
+    if not found:
         return None
-    i2c_dev: str | None = None
-    i2c_sysfs = root / "sys" / "bus" / "i2c" / "devices"
-    if i2c_sysfs.is_dir():
-        for entry in sorted(i2c_sysfs.glob("i2c-*"), key=_num_sort_key):
-            try:
-                resolved = str(entry.resolve())
-            except OSError:
-                resolved = str(entry)
-            if "a84000.i2c" in resolved and (root / "dev" / entry.name).exists():
-                i2c_dev = f"/dev/{entry.name}"
-                break
-    gpio_ok = False
-    gpio_sysfs = root / "sys" / "bus" / "gpio" / "devices"
-    if gpio_sysfs.is_dir():
-        for entry in sorted(gpio_sysfs.glob("gpiochip*"), key=_num_sort_key):
-            try:
-                resolved = str(entry.resolve())
-            except OSError:
-                resolved = str(entry)
-            if "3100000.pinctrl" in resolved and (root / "dev" / entry.name).exists():
-                gpio_ok = True
-                break
-    if i2c_dev and gpio_ok:
-        return f"ST54J NCI 2.0 ({i2c_dev}@0x08, nfc-ctl)"
-    return None
+    i2c_dev = f"/dev/{pathlib.Path(str(found['i2c_device'])).name}"
+    return f"ST54J NCI 2.0 ({i2c_dev}@0x{int(found['i2c_addr']):02x}, nfc-ctl)"
 
 
 def _collect_generic_status(root: pathlib.Path, dev_info: dict[str, str]) -> dict[str, Any]:
@@ -743,24 +489,12 @@ def _collect_generic_status(root: pathlib.Path, dev_info: dict[str, str]) -> dic
     )
     fastrpc_nodes = sorted(dev.glob("fastrpc-*")) if dev.is_dir() else []
 
-    rng_current = _read_text(sysfs / "class" / "misc" / "hw_random" / "rng_current")
-    hwrng_present = (dev / "hwrng").exists()
-    if rng_current is not None:
-        hwrng_ready = hwrng_present and bool(rng_current) and rng_current.lower() != "none"
-        hwrng_detail = f"/dev/hwrng ({rng_current})" if hwrng_ready else "/dev/hwrng (no hardware RNG driver bound)"
-    else:
-        hwrng_ready = hwrng_present
-        hwrng_detail = "/dev/hwrng"
-
     subsystems: dict[str, dict[str, Any]] = {
         "kvm": {
             "ready": (dev / "kvm").exists(),
             "detail": "/dev/kvm (ARM64 EL2 hypervisor)",
         },
-        "hwrng": {
-            "ready": hwrng_ready,
-            "detail": hwrng_detail,
-        },
+        "hwrng": _probe_hwrng(dev, sysfs),
         "wifi": {
             "ready": bool(wifi_ifaces),
             "detail": ", ".join(wifi_ifaces) if wifi_ifaces else "no wlan interface",
@@ -837,29 +571,11 @@ def _collect_generic_status(root: pathlib.Path, dev_info: dict[str, str]) -> dic
         }
 
     if rproc_nodes or fastrpc_nodes:
-        rp_entries: list[tuple[str, str]] = []
-        mpss_rp: pathlib.Path | None = None
-        for rp in rproc_nodes:
-            rname = _read_text(rp / "name") or rp.name
-            rstate = _read_text(rp / "state") or "unknown"
-            rp_entries.append((rname, rstate))
-            if mpss_rp is None:
-                rfw = (_read_text(rp / "firmware") or "").lower()
-                rcompat = ""
-                cpath = rp / "device" / "of_node" / "compatible"
-                try:
-                    if cpath.is_file():
-                        raw_compat = cpath.read_bytes()
-                        if raw_compat:
-                            rcompat = raw_compat.decode("ascii", errors="ignore").lower()
-                except (OSError, TypeError, AttributeError):
-                    pass
-                if any(
-                    tok in field
-                    for tok in ("mpss", "modem")
-                    for field in (rname.lower(), rfw, rcompat)
-                ):
-                    mpss_rp = rp
+        rp_entries = [
+            (_read_text(rp / "name") or rp.name, _read_text(rp / "state") or "unknown")
+            for rp in rproc_nodes
+        ]
+        mpss_rp = _hsys.find_mpss_remoteproc(sysfs)
         rp_ready = any(state == "running" for _, state in rp_entries) or bool(fastrpc_nodes)
         rp_parts = [f"{rname}={rstate}" for rname, rstate in rp_entries]
         if fastrpc_nodes:
@@ -872,28 +588,8 @@ def _collect_generic_status(root: pathlib.Path, dev_info: dict[str, str]) -> dic
         if mpss_rp is not None:
             mpss_state = _read_text(mpss_rp / "state") or "unknown"
             mpss_fw = _read_text(mpss_rp / "firmware") or ""
-            fw_rel = pathlib.PurePosixPath(mpss_fw) if mpss_fw else None
-            fw_present = False
-            if fw_rel is not None and not fw_rel.is_absolute() and ".." not in fw_rel.parts and fw_rel.parts:
-                fw_present = any(
-                    cand.is_file()
-                    for cand in (
-                        root / "lib" / "firmware" / "updates" / fw_rel,
-                        root / "lib" / "firmware" / fw_rel,
-                        root / "usr" / "lib" / "firmware" / "updates" / fw_rel,
-                        root / "usr" / "lib" / "firmware" / fw_rel,
-                    )
-                )
-            ipa_drv = sysfs / "bus" / "platform" / "drivers" / "ipa"
-            ipa_bound = False
-            if ipa_drv.is_dir():
-                try:
-                    ipa_bound = any(
-                        e.name not in ("bind", "unbind", "uevent", "module") and (e.is_dir() or e.is_symlink())
-                        for e in ipa_drv.iterdir()
-                    )
-                except OSError:
-                    ipa_bound = False
+            fw_present = _hsys.find_mpss_firmware_path(mpss_rp, root) is not None
+            ipa_bound = _hsys.is_qcom_ipa_bound(sysfs)
             gnss_ready = bool(mpss_state == "running" or (fw_present and ipa_bound))
             if mpss_state == "running":
                 gnss_detail = f"Qualcomm MPSS QMI LOC ({mpss_rp.name} running, gnss-ctl)"
@@ -1154,7 +850,7 @@ def _collect_lga_status(root: pathlib.Path, dev_info: dict[str, str]) -> dict[st
     hall_path, hall_name = _find_hinge_hall_input(input_sysfs)
 
     # Buttons (gpio_keys / max77779)
-    btn_path, btn_name = _find_input_by_any_name(
+    btn_matches = _find_all_inputs_by_any_name(
         ("gpio_keys", "gpio-keys", "max77779", "da9188", "pmic_pwrkey", "pwrkey"),
         input_sysfs,
     )
@@ -1181,10 +877,7 @@ def _collect_lga_status(root: pathlib.Path, dev_info: dict[str, str]) -> dict[st
             "ready": _safe_exists(dev / "kvm"),
             "detail": "/dev/kvm (ARM64 EL2 hypervisor)",
         },
-        "hwrng": {
-            "ready": _safe_exists(dev / "hwrng"),
-            "detail": "/dev/hwrng",
-        },
+        "hwrng": _probe_hwrng(dev, sysfs),
         "watchdog": {
             "ready": wdt_ready,
             "detail": wdt_detail,
@@ -1290,8 +983,10 @@ def _collect_lga_status(root: pathlib.Path, dev_info: dict[str, str]) -> dict[st
             else "no hall_sensor SW_LID input device",
         },
         "buttons": {
-            "ready": btn_path is not None,
-            "detail": f"{btn_name} ({btn_path})" if btn_path else "no gpio_keys / max77779 input node",
+            "ready": bool(btn_matches),
+            "detail": ", ".join(f"{bname} ({bpath})" for bpath, bname in btn_matches)
+            if btn_matches
+            else "no gpio_keys / max77779 input node",
         },
         "zufs_storage": {
             "ready": zufs_ready,

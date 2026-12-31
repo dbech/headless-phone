@@ -71,6 +71,7 @@ def compute_arch_btop_recipe_sha256(repo_root: pathlib.Path = REPO_ROOT) -> str:
     """Compute the exact canonical SHA-256 for the Arch aarch64 headless-btop recipe."""
     btop_dir = repo_root / "packages" / "btop"
     pkgbuild = repo_root / "rootfs" / "arch" / "packages" / "btop" / "PKGBUILD"
+    versions_env = btop_dir / "VERSIONS.env"
     builder = btop_dir / "build-arch-pkg.sh"
     src_files = sorted(
         [
@@ -81,8 +82,30 @@ def compute_arch_btop_recipe_sha256(repo_root: pathlib.Path = REPO_ROOT) -> str:
     )
     if not src_files:
         raise FileNotFoundError(f"no btop source/patch files found under {btop_dir}")
-    recipe_paths = [pkgbuild, builder, *src_files]
+    recipe_paths = [pkgbuild, versions_env, builder, *src_files]
     return pacman_build_repo.compute_recipe_digest(recipe_paths)
+
+
+def _load_manifest_entries(
+    manifest_path: pathlib.Path,
+    *,
+    list_key: str,
+    expected_version: str,
+    expected_recipe_sha256: str,
+) -> tuple[str, list[dict[str, object]]] | None:
+    want_sha = _normalize_sha256(expected_recipe_sha256)
+    if want_sha is None or not expected_version or not manifest_path.is_file():
+        return None
+    try:
+        doc = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+        return None
+    if not isinstance(doc, dict):
+        return None
+    entries = doc.get(list_key)
+    if not isinstance(entries, list):
+        return None
+    return want_sha, [item for item in entries if isinstance(item, dict)]
 
 
 def manifest_has_matching_btop(
@@ -94,21 +117,16 @@ def manifest_has_matching_btop(
     arch: str = "aarch64",
 ) -> str | None:
     """Return matching package filename if verified Pacman manifest matches version & recipe SHA-256."""
-    want_sha = _normalize_sha256(expected_recipe_sha256)
-    if want_sha is None or not expected_pkgver or not manifest_path.is_file():
+    loaded = _load_manifest_entries(
+        manifest_path,
+        list_key="active",
+        expected_version=expected_pkgver,
+        expected_recipe_sha256=expected_recipe_sha256,
+    )
+    if loaded is None:
         return None
-    try:
-        doc = json.loads(manifest_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError, UnicodeDecodeError):
-        return None
-    if not isinstance(doc, dict):
-        return None
-    active = doc.get("active")
-    if not isinstance(active, list):
-        return None
-    for item in active:
-        if not isinstance(item, dict):
-            continue
+    want_sha, entries = loaded
+    for item in entries:
         item_recipe = _normalize_sha256(item.get("recipe_sha256"))
         if (
             item.get("pkgname") == pkgname
@@ -132,21 +150,16 @@ def apt_manifest_has_matching_btop(
     deb_path: pathlib.Path | None = None,
 ) -> str | None:
     """Return matching .deb SHA-256 if InRelease-verified APT recipe-manifest.json matches version & recipe."""
-    want_recipe = _normalize_sha256(expected_recipe_sha256)
-    if want_recipe is None or not expected_version or not manifest_path.is_file():
+    loaded = _load_manifest_entries(
+        manifest_path,
+        list_key="packages",
+        expected_version=expected_version,
+        expected_recipe_sha256=expected_recipe_sha256,
+    )
+    if loaded is None:
         return None
-    try:
-        doc = json.loads(manifest_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError, UnicodeDecodeError):
-        return None
-    if not isinstance(doc, dict):
-        return None
-    entries = doc.get("packages")
-    if not isinstance(entries, list):
-        return None
+    want_recipe, entries = loaded
     for item in entries:
-        if not isinstance(item, dict):
-            continue
         item_recipe = _normalize_sha256(item.get("recipe_sha256"))
         item_deb_sha = _normalize_sha256(item.get("sha256"))
         if (
@@ -180,8 +193,6 @@ def main(argv: list[str] | None = None) -> int:
     p_match_apt.add_argument("--manifest", type=pathlib.Path, required=True)
     p_match_apt.add_argument("--version", required=True)
     p_match_apt.add_argument("--recipe-sha256", required=True)
-    p_match_apt.add_argument("--package", default="btop")
-    p_match_apt.add_argument("--arch", default="arm64")
     p_match_apt.add_argument("--deb-path", type=pathlib.Path, default=None)
 
     p_match = sub.add_parser("match-pacman-manifest", help="Check verified Pacman repo-manifest.json for headless-btop")
@@ -201,25 +212,21 @@ def main(argv: list[str] | None = None) -> int:
             args.manifest,
             expected_version=args.version,
             expected_recipe_sha256=args.recipe_sha256,
-            package=args.package,
-            arch=args.arch,
             deb_path=args.deb_path,
         )
         if sha is None:
             return 1
         print(sha)
         return 0
-    if args.cmd == "match-pacman-manifest":
-        fn = manifest_has_matching_btop(
-            args.manifest,
-            expected_pkgver=args.pkgver,
-            expected_recipe_sha256=args.recipe_sha256,
-        )
-        if fn is None:
-            return 1
-        print(fn)
-        return 0
-    return 2
+    fn = manifest_has_matching_btop(
+        args.manifest,
+        expected_pkgver=args.pkgver,
+        expected_recipe_sha256=args.recipe_sha256,
+    )
+    if fn is None:
+        return 1
+    print(fn)
+    return 0
 
 
 if __name__ == "__main__":

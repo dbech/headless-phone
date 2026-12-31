@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import type { ComponentProps } from "react";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { FirstBootSettings } from "../src/components/FirstBootSettings";
@@ -7,41 +8,79 @@ import { InstallStep, formatBootSetLogEntry, resolveOutcomeFactoryUser } from ".
 import { createDefaultConfig, validateHeadlessConfig, type HeadlessConfig } from "../src/config/schema";
 import { WebUsbFastbootClient, type FastbootLogEntry } from "../src/fastboot/client";
 import type { PreflightReport } from "../src/fastboot/preflight";
-import { getDeviceProfile, KNOWN_DISTROS, type DeviceProfile } from "../src/types/devices";
+import { getDeviceProfile, type DeviceProfile } from "../src/types/devices";
 import { createInitialImageSelection } from "../src/types/image-selection";
 import type { ImagePipelineClient } from "../src/workers/client";
+import { createBaseMockUsbDevice } from "./helpers/mock-usb";
 
 afterEach(() => {
   cleanup();
 });
 
 const raven = getDeviceProfile("raven")!;
+const rangoFixture = getDeviceProfile("rango")!;
+
+function installStepProps(
+  overrides: Partial<ComponentProps<typeof InstallStep>> = {}
+): ComponentProps<typeof InstallStep> {
+  return {
+    device: raven,
+    releases: [],
+    imageSelection: createInitialImageSelection(),
+    config: createDefaultConfig(),
+    preflight: null,
+    preflightGatesSatisfied: false,
+    targetSlot: "b",
+    client: new WebUsbFastbootClient(),
+    workerClient: () => ({}) as ImagePipelineClient,
+    onAbortWorker: vi.fn(),
+    onSweepScratch: vi.fn(async () => undefined),
+    logs: [],
+    outcome: null,
+    onFlashingChange: vi.fn(),
+    onAppendLog: vi.fn(),
+    onUncertainDisconnect: vi.fn(),
+    onComplete: vi.fn(),
+    onBack: vi.fn(),
+    onReset: vi.fn(),
+    ...overrides,
+  };
+}
+
+function imageSourceProps(
+  overrides: Partial<ComponentProps<typeof ImageSource>> = {}
+): ComponentProps<typeof ImageSource> {
+  return {
+    device: raven,
+    onSelectDevice: vi.fn(),
+    showExperimental: false,
+    onShowExperimentalChange: vi.fn(),
+    releases: [],
+    releasesLoading: false,
+    releasesError: null,
+    onRetryReleases: vi.fn(),
+    selection: { ...createInitialImageSelection(), mode: "local" as const },
+    onDispatchImage: vi.fn(),
+    ...overrides,
+  };
+}
 
 it.each(["arch", "debian"] as const)("guides unseeded xun users through USB serial on %s", (selectedDistro) => {
   render(
     <InstallStep
-      device={getDeviceProfile("xun")!}
-      releases={[]}
-      imageSelection={{ ...createInitialImageSelection(), mode: "local", selectedDistro }}
-      config={createDefaultConfig()}
-      preflight={null}
-      preflightGatesSatisfied={true}
-      targetSlot="b"
-      client={new WebUsbFastbootClient()}
-      workerClient={() => ({}) as ImagePipelineClient}
-      onAbortWorker={vi.fn()}
-      onSweepScratch={vi.fn(async () => undefined)}
-      logs={[]}
-      outcome={{
-        slot: "b", flashedPartitions: ["userdata"], rebooted: true, seedInjected: false,
-        factoryUser: "admin", fallbackHostname: null,
-      }}
-      onFlashingChange={vi.fn()}
-      onAppendLog={vi.fn()}
-      onUncertainDisconnect={vi.fn()}
-      onComplete={vi.fn()}
-      onBack={vi.fn()}
-      onReset={vi.fn()}
+      {...installStepProps({
+        device: getDeviceProfile("xun")!,
+        imageSelection: { ...createInitialImageSelection(), mode: "local", selectedDistro },
+        preflightGatesSatisfied: true,
+        outcome: {
+          slot: "b",
+          flashedPartitions: ["userdata"],
+          rebooted: true,
+          seedInjected: false,
+          factoryUser: "admin",
+          fallbackHostname: null,
+        },
+      })}
     />
   );
   expect(screen.getByText("/dev/ttyACM0")).toBeTruthy();
@@ -49,73 +88,9 @@ it.each(["arch", "debian"] as const)("guides unseeded xun users through USB seri
   expect(Boolean(screen.queryByText(/nmcli device wifi connect .* --ask/))).toBe(selectedDistro === "arch");
 });
 
-const rangoFixture: DeviceProfile = getDeviceProfile("rango") ?? {
-  codename: "rango",
-  name: "Google Pixel 10 Pro Fold",
-  arch: "arm64",
-  soc: "lga",
-  fastbootProducts: ["rango"],
-  kernelBackend: "grapheneos-6.18",
-  kleafTarget: "rango",
-  bootHeaderVersion: 4,
-  hasInitBoot: true,
-  hasVendorBoot: true,
-  hasVendorKernelBoot: true,
-  hasDtbo: true,
-  avbHashFooter: false,
-  rootfsPartition: "userdata",
-  rootfsLabel: "headless-root",
-  partitionLimits: {
-    boot: 67108864,
-    init_boot: 8388608,
-    vendor_boot: 67108864,
-    vendor_kernel_boot: 67108864,
-    dtbo: 16777216,
-  },
-  bootctrlBackend: "none",
-  allowedBootloaders: [],
-  verificationStatus: "experimental",
-  supportedDistros: ["debian"],
-  distroVerificationStatus: Object.fromEntries(KNOWN_DISTROS.map((d) => [d, "experimental"])) as DeviceProfile["distroVerificationStatus"],
-  panelVariants: {},
-  supportsKdeDesktop: false,
-  statusLabel: "Experimental (bring-up in progress)",
-  statusSummary: "Pixel 10 Pro Fold experimental bring-up.",
-  defaultSlot: "b",
-  preferDefaultSlot: false,
-  supportsChargeLimit: true,
-  supportsFrigate: false,
-  supportsKismet: true,
-  usbVendorId: "18d1",
-  usbProductId: "4ee0",
-  fastbootInterfaceLabel: "Android Bootloader Interface",
-  fastbootEntrySteps: [
-    "Power off the phone.",
-    "Hold Volume Down + Power until Fastboot Mode appears.",
-    "Connect it to this computer with a USB-C data cable.",
-  ],
-  fastbootReturnHint: "Hold Volume Down while it restarts to get back to Fastboot Mode.",
-  cameras: [],
-};
-
 describe("UI multi-partition & non-GS101 device rendering", () => {
   it("shows vendor_kernel_boot.img and init_boot.img local file pickers for rango and hides them for raven", () => {
-    const localSel = { ...createInitialImageSelection(), mode: "local" as const };
-
-    const { rerender } = render(
-      <ImageSource
-        device={rangoFixture}
-        onSelectDevice={vi.fn()}
-        showExperimental={true}
-        onShowExperimentalChange={vi.fn()}
-        releases={[]}
-        releasesLoading={false}
-        releasesError={null}
-        onRetryReleases={vi.fn()}
-        selection={localSel}
-        onDispatchImage={vi.fn()}
-      />
-    );
+    const { rerender } = render(<ImageSource {...imageSourceProps({ device: rangoFixture, showExperimental: true })} />);
 
     expect(document.querySelector("#local-bootImgFile")).not.toBeNull();
     expect(document.querySelector("#local-initBootImgFile")).not.toBeNull();
@@ -123,20 +98,7 @@ describe("UI multi-partition & non-GS101 device rendering", () => {
     expect(document.querySelector("#local-vendorKernelBootImgFile")).not.toBeNull();
     expect(document.querySelector("#local-dtboImgFile")).not.toBeNull();
 
-    rerender(
-      <ImageSource
-        device={raven}
-        onSelectDevice={vi.fn()}
-        showExperimental={true}
-        onShowExperimentalChange={vi.fn()}
-        releases={[]}
-        releasesLoading={false}
-        releasesError={null}
-        onRetryReleases={vi.fn()}
-        selection={localSel}
-        onDispatchImage={vi.fn()}
-      />
-    );
+    rerender(<ImageSource {...imageSourceProps({ device: raven, showExperimental: true })} />);
 
     expect(document.querySelector("#local-bootImgFile")).not.toBeNull();
     expect(document.querySelector("#local-vendorBootImgFile")).not.toBeNull();
@@ -146,110 +108,22 @@ describe("UI multi-partition & non-GS101 device rendering", () => {
   });
 
   it("displays 5-partition planned writes for rango and 3-partition planned writes for raven in InstallStep", () => {
-    const client = new WebUsbFastbootClient();
-    const dummyWorker = () => ({}) as ImagePipelineClient;
-    const selection = createInitialImageSelection();
-    const cfg = createDefaultConfig();
-
-    const { rerender } = render(
-      <InstallStep
-        device={rangoFixture}
-        releases={[]}
-        imageSelection={selection}
-        config={cfg}
-        preflight={null}
-        preflightGatesSatisfied={false}
-        targetSlot="b"
-        client={client}
-        workerClient={dummyWorker}
-        onAbortWorker={vi.fn()}
-        onSweepScratch={vi.fn(async () => undefined)}
-        logs={[]}
-        outcome={null}
-        onFlashingChange={vi.fn()}
-        onAppendLog={vi.fn()}
-        onUncertainDisconnect={vi.fn()}
-        onComplete={vi.fn()}
-        onBack={vi.fn()}
-        onReset={vi.fn()}
-      />
-    );
+    const shared = installStepProps({ device: rangoFixture });
+    const { rerender } = render(<InstallStep {...shared} />);
 
     expect(
       screen.getByText("vbmeta_b, boot_b, init_boot_b, vendor_boot_b, vendor_kernel_boot_b, dtbo_b, userdata")
     ).toBeTruthy();
 
-    rerender(
-      <InstallStep
-        device={raven}
-        releases={[]}
-        imageSelection={selection}
-        config={cfg}
-        preflight={null}
-        preflightGatesSatisfied={false}
-        targetSlot="b"
-        client={client}
-        workerClient={dummyWorker}
-        onAbortWorker={vi.fn()}
-        onSweepScratch={vi.fn(async () => undefined)}
-        logs={[]}
-        outcome={null}
-        onFlashingChange={vi.fn()}
-        onAppendLog={vi.fn()}
-        onUncertainDisconnect={vi.fn()}
-        onComplete={vi.fn()}
-        onBack={vi.fn()}
-        onReset={vi.fn()}
-      />
-    );
-
+    rerender(<InstallStep {...shared} device={raven} />);
     expect(screen.getByText("vbmeta_b, boot_b, vendor_boot_b, dtbo_b, userdata")).toBeTruthy();
 
-    const flame = getDeviceProfile("flame")!;
-    rerender(
-      <InstallStep
-        device={flame}
-        releases={[]}
-        imageSelection={selection}
-        config={cfg}
-        preflight={null}
-        preflightGatesSatisfied={false}
-        targetSlot="b"
-        client={client}
-        workerClient={dummyWorker}
-        onAbortWorker={vi.fn()}
-        onSweepScratch={vi.fn(async () => undefined)}
-        logs={[]}
-        outcome={null}
-        onFlashingChange={vi.fn()}
-        onAppendLog={vi.fn()}
-        onUncertainDisconnect={vi.fn()}
-        onComplete={vi.fn()}
-        onBack={vi.fn()}
-        onReset={vi.fn()}
-      />
-    );
-
+    rerender(<InstallStep {...shared} device={getDeviceProfile("flame")!} />);
     expect(screen.getByText("vbmeta_b, boot_b, dtbo_b, userdata")).toBeTruthy();
   });
 
   it("hides vendor_boot, init_boot, and vendor_kernel_boot local file pickers for Header v2 flame", () => {
-    const flame = getDeviceProfile("flame")!;
-    const localSel = { ...createInitialImageSelection(), mode: "local" as const };
-    render(
-      <ImageSource
-        device={flame}
-        onSelectDevice={vi.fn()}
-        showExperimental={false}
-        onShowExperimentalChange={vi.fn()}
-        releases={[]}
-        releasesLoading={false}
-        releasesError={null}
-        onRetryReleases={vi.fn()}
-        selection={localSel}
-        onDispatchImage={vi.fn()}
-      />
-    );
+    render(<ImageSource {...imageSourceProps({ device: getDeviceProfile("flame")! })} />);
 
     expect(document.querySelector("#local-bootImgFile")).not.toBeNull();
     expect(document.querySelector("#local-dtboImgFile")).not.toBeNull();
@@ -500,49 +374,7 @@ describe("UI multi-partition & non-GS101 device rendering", () => {
 
     // Live InstallStep click: missing vendor_kernel_boot_b must fail BEFORE any USB transferOut
     const transferOutSpy = vi.fn();
-    let opened = false;
-    const mockUsb = {
-      get opened() {
-        return opened;
-      },
-      manufacturerName: "Google",
-      productName: "Android Bootloader",
-      configuration: { configurationValue: 1 },
-      configurations: [
-        {
-          configurationValue: 1,
-          interfaces: [
-            {
-              interfaceNumber: 0,
-              alternates: [
-                {
-                  alternateSetting: 0,
-                  interfaceClass: 0xff,
-                  interfaceSubclass: 0x42,
-                  interfaceProtocol: 0x03,
-                  endpoints: [
-                    { direction: "in", type: "bulk", endpointNumber: 1 },
-                    { direction: "out", type: "bulk", endpointNumber: 2 },
-                  ],
-                },
-              ],
-            },
-          ],
-        },
-      ],
-      open: async () => {
-        opened = true;
-      },
-      close: async () => {
-        opened = false;
-      },
-      selectConfiguration: async () => undefined,
-      claimInterface: async () => undefined,
-      releaseInterface: async () => undefined,
-      selectAlternateInterface: async () => undefined,
-      transferOut: transferOutSpy,
-      transferIn: vi.fn(),
-    } as unknown as USBDevice;
+    const mockUsb = createBaseMockUsbDevice({ transferOut: transferOutSpy, transferIn: vi.fn() });
 
     const client = new WebUsbFastbootClient();
     await client.connectDevice(mockUsb);
@@ -613,33 +445,28 @@ describe("UI multi-partition & non-GS101 device rendering", () => {
     };
 
     const appendedLogs: FastbootLogEntry[] = [];
+    const onFlashingChange = vi.fn();
     const mockWorker = { cleanup: vi.fn(async () => undefined) } as unknown as ImagePipelineClient;
 
     render(
       <InstallStep
-        device={rangoFixture}
-        releases={[]}
-        imageSelection={selection}
-        config={createDefaultConfig()}
-        preflight={preflightMissingVkb}
-        preflightGatesSatisfied={true}
-        targetSlot="b"
-        client={client}
-        workerClient={() => mockWorker}
-        onAbortWorker={vi.fn()}
-        onSweepScratch={vi.fn(async () => undefined)}
-        logs={[]}
-        outcome={null}
-        onFlashingChange={vi.fn()}
-        onAppendLog={(entry) => appendedLogs.push(entry)}
-        onUncertainDisconnect={vi.fn()}
-        onComplete={vi.fn()}
-        onBack={vi.fn()}
-        onReset={vi.fn()}
+        {...installStepProps({
+          device: rangoFixture,
+          imageSelection: selection,
+          preflight: preflightMissingVkb,
+          preflightGatesSatisfied: true,
+          client,
+          workerClient: () => mockWorker,
+          onFlashingChange,
+          onAppendLog: (entry) => appendedLogs.push(entry),
+        })}
       />
     );
 
-    fireEvent.click(screen.getByRole("button", { name: "Start install" }));
+    // Two synchronous clicks before React flushes phase="staging" must only launch ONE install flow (BUG242)
+    const startBtn = screen.getByRole("button", { name: "Start install" });
+    fireEvent.click(startBtn);
+    fireEvent.click(startBtn);
 
     await waitFor(() => {
       expect(
@@ -649,6 +476,7 @@ describe("UI multi-partition & non-GS101 device rendering", () => {
       ).toBeTruthy();
     });
 
+    expect(onFlashingChange.mock.calls.filter(([v]) => v === true)).toHaveLength(1);
     expect(
       appendedLogs.some(
         (l) => l.level === "error" && l.message.includes("vendor_kernel_boot_b")
@@ -715,31 +543,17 @@ describe("UI multi-partition & non-GS101 device rendering", () => {
     const apDoneCfg = { ...currentCfg, hostname: "raven-ap", wifiSsid: "PixelAP", wifiApIpCidr: "192.168.4.1/24" };
     render(
       <InstallStep
-        device={raven}
-        releases={[]}
-        imageSelection={createInitialImageSelection()}
-        config={apDoneCfg}
-        preflight={null}
-        preflightGatesSatisfied={true}
-        targetSlot="b"
-        client={new WebUsbFastbootClient()}
-        workerClient={() => ({}) as ImagePipelineClient}
-        onAbortWorker={vi.fn()}
-        onSweepScratch={vi.fn(async () => undefined)}
-        logs={[]}
-        outcome={{
-          slot: "b",
-          flashedPartitions: ["boot_b", "vendor_boot_b", "dtbo_b", "userdata"],
-          rebooted: true,
-          seedInjected: true,
-          fallbackHostname: "raven-a1b2c3",
-        }}
-        onFlashingChange={vi.fn()}
-        onAppendLog={vi.fn()}
-        onUncertainDisconnect={vi.fn()}
-        onComplete={vi.fn()}
-        onBack={vi.fn()}
-        onReset={vi.fn()}
+        {...installStepProps({
+          config: apDoneCfg,
+          preflightGatesSatisfied: true,
+          outcome: {
+            slot: "b",
+            flashedPartitions: ["boot_b", "vendor_boot_b", "dtbo_b", "userdata"],
+            rebooted: true,
+            seedInjected: true,
+            fallbackHostname: "raven-a1b2c3",
+          },
+        })}
       />
     );
     expect(screen.getByText(/broadcasts Wi-Fi AP “PixelAP”/i)).toBeTruthy();
@@ -751,35 +565,20 @@ describe("UI multi-partition & non-GS101 device rendering", () => {
     expect(resolveOutcomeFactoryUser(true, "admin")).toBeNull();
 
     cleanup();
-    const localSelection = { ...createInitialImageSelection(), mode: "local" as const };
     render(
       <InstallStep
-        device={raven}
-        releases={[]}
-        imageSelection={localSelection}
-        config={createDefaultConfig()}
-        preflight={null}
-        preflightGatesSatisfied={true}
-        targetSlot="b"
-        client={new WebUsbFastbootClient()}
-        workerClient={() => ({}) as ImagePipelineClient}
-        onAbortWorker={vi.fn()}
-        onSweepScratch={vi.fn(async () => undefined)}
-        logs={[]}
-        outcome={{
-          slot: "b",
-          flashedPartitions: ["boot_b", "vendor_boot_b", "dtbo_b", "userdata"],
-          rebooted: true,
-          seedInjected: false,
-          fallbackHostname: "raven-a1b2c3",
-          factoryUser: resolveOutcomeFactoryUser(false, null),
-        }}
-        onFlashingChange={vi.fn()}
-        onAppendLog={vi.fn()}
-        onUncertainDisconnect={vi.fn()}
-        onComplete={vi.fn()}
-        onBack={vi.fn()}
-        onReset={vi.fn()}
+        {...installStepProps({
+          imageSelection: { ...createInitialImageSelection(), mode: "local" as const },
+          preflightGatesSatisfied: true,
+          outcome: {
+            slot: "b",
+            flashedPartitions: ["boot_b", "vendor_boot_b", "dtbo_b", "userdata"],
+            rebooted: true,
+            seedInjected: false,
+            fallbackHostname: "raven-a1b2c3",
+            factoryUser: resolveOutcomeFactoryUser(false, null),
+          },
+        })}
       />
     );
     expect(screen.getByText("ssh pixel@raven-a1b2c3.local")).toBeTruthy();
@@ -788,33 +587,19 @@ describe("UI multi-partition & non-GS101 device rendering", () => {
     cleanup();
     render(
       <InstallStep
-        device={raven}
-        releases={[]}
-        imageSelection={{ ...createInitialImageSelection(), bootOnly: true }}
-        config={createDefaultConfig()}
-        preflight={null}
-        preflightGatesSatisfied={true}
-        targetSlot="b"
-        client={new WebUsbFastbootClient()}
-        workerClient={() => ({}) as ImagePipelineClient}
-        onAbortWorker={vi.fn()}
-        onSweepScratch={vi.fn(async () => undefined)}
-        logs={[]}
-        outcome={{
-          slot: "b",
-          flashedPartitions: ["boot_b", "vendor_boot_b", "dtbo_b"],
-          rebooted: true,
-          seedInjected: false,
-          bootOnly: true,
-          fallbackHostname: "raven-a1b2c3",
-          factoryUser: resolveOutcomeFactoryUser(true, null),
-        }}
-        onFlashingChange={vi.fn()}
-        onAppendLog={vi.fn()}
-        onUncertainDisconnect={vi.fn()}
-        onComplete={vi.fn()}
-        onBack={vi.fn()}
-        onReset={vi.fn()}
+        {...installStepProps({
+          imageSelection: { ...createInitialImageSelection(), bootOnly: true },
+          preflightGatesSatisfied: true,
+          outcome: {
+            slot: "b",
+            flashedPartitions: ["boot_b", "vendor_boot_b", "dtbo_b"],
+            rebooted: true,
+            seedInjected: false,
+            bootOnly: true,
+            fallbackHostname: "raven-a1b2c3",
+            factoryUser: resolveOutcomeFactoryUser(true, null),
+          },
+        })}
       />
     );
     expect(screen.getByText(/Log in via SSH using your existing account and hostname/i)).toBeTruthy();

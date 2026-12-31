@@ -22,6 +22,8 @@ OUT_DIR="${1:-${REPO_ROOT}/out/packages/btop}"
 
 # shellcheck source=/dev/null
 source "${PKG_DIR}/VERSIONS.env"
+# shellcheck source=../_pkg_common.sh
+source "${REPO_ROOT}/packages/_pkg_common.sh"
 
 export SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-${BTOP_SOURCE_DATE_EPOCH}}"
 export TZ="UTC"
@@ -66,30 +68,11 @@ fi
 echo "=== Building btop ${BTOP_DEB_VERSION} (arm64) with ${CXX_BIN} (${CXX_TRIPLE}), SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH} ==="
 
 WORK_DIR="$(mktemp -d /tmp/headless-btop-build-XXXXXX)"
-trap 'rm -rf "${WORK_DIR}"' EXIT
+trap 'pkg_cleanup_cache_tmps; rm -rf -- "${WORK_DIR}"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
-TARBALL_NAME="btop-${BTOP_UPSTREAM_VERSION}.tar.gz"
-if [[ -n "${TARBALL_CACHE:-}" ]]; then
-  mkdir -p "${TARBALL_CACHE}"
-  TARBALL_PATH="${TARBALL_CACHE}/${TARBALL_NAME}"
-else
-  TARBALL_PATH="${WORK_DIR}/${TARBALL_NAME}"
-fi
-
-if [[ ! -f "${TARBALL_PATH}" ]]; then
-  echo "Downloading ${BTOP_UPSTREAM_TARBALL_URL}..."
-  curl -fsSL --retry 3 "${BTOP_UPSTREAM_TARBALL_URL}" -o "${TARBALL_PATH}.tmp"
-  mv -f "${TARBALL_PATH}.tmp" "${TARBALL_PATH}"
-fi
-
-GOT_SHA="$(sha256sum "${TARBALL_PATH}" | awk '{print $1}')"
-if [[ "${GOT_SHA}" != "${BTOP_UPSTREAM_TARBALL_SHA256}" ]]; then
-  echo "ERROR: upstream btop tarball SHA-256 mismatch!" >&2
-  echo "  got : ${GOT_SHA}" >&2
-  echo "  want: ${BTOP_UPSTREAM_TARBALL_SHA256}" >&2
-  exit 1
-fi
-echo "Verified upstream tarball SHA-256: ${GOT_SHA}"
+pkg_fetch_verify_btop_tarball "${WORK_DIR}" "${BTOP_UPSTREAM_VERSION}" "${BTOP_UPSTREAM_TARBALL_URL}" "${BTOP_UPSTREAM_TARBALL_SHA256}"
 
 tar -xzf "${TARBALL_PATH}" -C "${WORK_DIR}"
 SRC_DIR="${WORK_DIR}/btop-${BTOP_UPSTREAM_VERSION}"
@@ -182,8 +165,6 @@ def parse_ver_tuple(v: str) -> tuple[int, ...]:
 
 # Official GCC libstdc++ ABI version -> minimum Debian libstdc++6 version mapping
 GLIBCXX_MAP = {
-    (3, 4, 29): "11",
-    (3, 4, 30): "12",
     (3, 4, 31): "13.1",
     (3, 4, 32): "13.2",
     (3, 4, 33): "14",
@@ -204,9 +185,7 @@ for m in re.finditer(r"GLIBCXX_(\d+\.\d+\.\d+)", ver_out):
 
 min_libstdcxx = GLIBCXX_MAP.get(max_glibcxx)
 if min_libstdcxx is None:
-    if max_glibcxx > (3, 4, 34):
-        raise SystemExit(f"ERROR: unmapped newer GLIBCXX version {max_glibcxx}; update GLIBCXX_MAP in build-deb.sh")
-    min_libstdcxx = "13.2"
+    raise SystemExit(f"ERROR: unmapped newer GLIBCXX version {max_glibcxx}; update GLIBCXX_MAP in build-deb.sh")
 
 min_glibc_str = ".".join(str(x) for x in max_glibc)
 floors = {

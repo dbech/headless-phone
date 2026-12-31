@@ -51,7 +51,7 @@ if (( ${#recipes[@]} )); then
       runuser -u builder -- env MAKEFLAGS="-j$jobs" makepkg --noconfirm
       pac -U ./*.pkg.tar.*
       for built in ./headless-btop-*.pkg.tar.*; do
-        cp -a "$built" /build/built-pkgs/
+        install -m 0644 "$built" /build/built-pkgs/
       done
       runuser -u builder -- makepkg --allsource
       cp ./*.src.tar.* /build/sources/
@@ -79,7 +79,7 @@ fi
 prebuilt_btop=(prebuilt-btop/*.pkg.tar.*)
 if (( ${#prebuilt_btop[@]} )); then
   pac -U "${prebuilt_btop[@]}"
-  cp -a "${prebuilt_btop[@]}" /build/built-pkgs/
+  install -m 0644 "${prebuilt_btop[@]}" /build/built-pkgs/
 fi
 
 # Install image-identity files (not owned by any package so upgrades preserve them).
@@ -161,6 +161,15 @@ python3 - <<'PY' > pacman-manifest.tsv
 from pathlib import Path
 import tarfile
 
+def parse_desc(text: str) -> dict[str, list[str]]:
+    fields: dict[str, list[str]] = {}
+    for block in text.strip().split("\n\n"):
+        lines = block.splitlines()
+        if lines:
+            fields[lines[0].strip("%")] = lines[1:]
+    return fields
+
+
 repo_by_pkg = {}
 for repo in ("core", "extra", "alarm", "aur"):
     db = Path("/var/lib/pacman/sync") / f"{repo}.db"
@@ -173,11 +182,7 @@ for repo in ("core", "extra", "alarm", "aur"):
             handle = tf.extractfile(member)
             if handle is None:
                 continue
-            sfields = {}
-            for block in handle.read().decode("utf-8", errors="replace").strip().split("\n\n"):
-                lines = block.splitlines()
-                if lines:
-                    sfields[lines[0].strip("%")] = lines[1:]
+            sfields = parse_desc(handle.read().decode("utf-8", errors="replace"))
             sname = sfields.get("NAME", [""])[0]
             sver = sfields.get("VERSION", [""])[0]
             if sname and (sname, sver) not in repo_by_pkg:
@@ -194,11 +199,7 @@ print("name\tversion\tlicenses\turl\tpkgbase\tbuilddate\trepo\tarch")
 for line in Path("installed.txt").read_text(encoding="utf-8").splitlines():
     name, version = line.split()
     desc = Path("/var/lib/pacman/local") / f"{name}-{version}" / "desc"
-    fields = {}
-    for block in desc.read_text(encoding="utf-8", errors="replace").strip().split("\n\n"):
-        lines = block.splitlines()
-        if lines:
-            fields[lines[0].strip("%")] = lines[1:]
+    fields = parse_desc(desc.read_text(encoding="utf-8", errors="replace"))
     pkgbase = fields.get("BASE", [name])[0] or name
     licenses = "; ".join(v.strip() for v in fields.get("LICENSE", []) if v.strip())
     url = fields.get("URL", [""])[0].strip()

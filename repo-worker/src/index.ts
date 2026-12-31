@@ -180,6 +180,85 @@ function recordAnalytics(
   }
 }
 
+function parseEntityTags(headerValue: string): string[] {
+  return headerValue.match(/(?:W\/)?"[^"]*"/g) ?? [];
+}
+
+function etagMatchesStrong(headerValue: string, entityTag: string): boolean {
+  const trimmed = headerValue.trim();
+  if (trimmed === "*") return true;
+  if (!entityTag || entityTag.startsWith("W/")) return false;
+  return parseEntityTags(trimmed).some((tag) => !tag.startsWith("W/") && tag === entityTag);
+}
+
+function etagMatchesWeak(headerValue: string, entityTag: string): boolean {
+  const trimmed = headerValue.trim();
+  if (trimmed === "*") return true;
+  if (!entityTag) return false;
+  const normEntity = entityTag.replace(/^W\//, "");
+  return parseEntityTags(trimmed).some((tag) => tag.replace(/^W\//, "") === normEntity);
+}
+
+type PreconditionResult = 412 | 304 | null;
+
+function getLastModifiedMs(obj: R2Object, responseHeaders: Headers): number {
+  if (obj.uploaded instanceof Date) {
+    return obj.uploaded.getTime();
+  }
+  const lastModHeader = responseHeaders.get("Last-Modified");
+  return lastModHeader ? Date.parse(lastModHeader) : Number.NaN;
+}
+
+/**
+ * Evaluate RFC 9110 §13.2.2 preconditions for GET/HEAD against an existing R2 object.
+ * Returns 412 (Precondition Failed), 304 (Not Modified), or null (proceed normally).
+ */
+function evaluatePreconditions(
+  request: Request,
+  obj: R2Object,
+  responseHeaders: Headers
+): PreconditionResult {
+  // 1. If-Match -> 412 if strong match fails.
+  const ifMatch = request.headers.get("If-Match");
+  if (ifMatch !== null) {
+    if (!etagMatchesStrong(ifMatch, obj.httpEtag)) {
+      return 412;
+    }
+  } else {
+    // 2. If-Unmodified-Since (evaluated only when If-Match is absent) -> 412 if modified after date.
+    const ifUnmodifiedSince = request.headers.get("If-Unmodified-Since");
+    if (ifUnmodifiedSince !== null) {
+      const iusMs = Date.parse(ifUnmodifiedSince);
+      if (Number.isFinite(iusMs)) {
+        const uploadedMs = getLastModifiedMs(obj, responseHeaders);
+        if (Number.isFinite(uploadedMs) && Math.floor(uploadedMs / 1000) > Math.floor(iusMs / 1000)) {
+          return 412;
+        }
+      }
+    }
+  }
+
+  // 3. If-None-Match -> 304 for GET/HEAD if weak match succeeds.
+  const ifNoneMatch = request.headers.get("If-None-Match");
+  if (ifNoneMatch !== null) {
+    return etagMatchesWeak(ifNoneMatch, obj.httpEtag) ? 304 : null;
+  }
+
+  // 4. If-Modified-Since (evaluated only when If-None-Match is absent) -> 304 if not modified since date.
+  const ifModifiedSince = request.headers.get("If-Modified-Since");
+  if (ifModifiedSince !== null) {
+    const imsMs = Date.parse(ifModifiedSince);
+    if (Number.isFinite(imsMs)) {
+      const uploadedMs = getLastModifiedMs(obj, responseHeaders);
+      if (Number.isFinite(uploadedMs) && Math.floor(uploadedMs / 1000) <= Math.floor(imsMs / 1000)) {
+        return 304;
+      }
+    }
+  }
+
+  return null;
+}
+
 function securityHeaders(headers: Headers): Headers {
   headers.set("X-Content-Type-Options", "nosniff");
   headers.set("Referrer-Policy", "no-referrer");
@@ -209,20 +288,24 @@ export async function handleRequest(
   const cf = (request as Request & { cf?: { country?: string } }).cf;
   const country = typeof cf?.country === "string" && cf.country ? cf.country : "XX";
 
-  // Check Cloudflare edge Cache API for normal GET requests without Range headers.
+  // Check Cloudflare edge Cache API for normal GET requests without Range or precondition headers.
   // Never edge-cache mutable signed metadata (e.g. .db + .db.sig, Release + Release.gpg)
   // so databases and detached signatures cannot skew across edge cache TTL boundaries.
   const hasRange = request.headers.has("Range");
+  const hasPrecondition =
+    request.headers.has("If-Match") ||
+    request.headers.has("If-Unmodified-Since") ||
+    request.headers.has("If-Modified-Since");
   const mutableMeta = isMutableSignedMetadata(parsed);
   const cache = typeof caches !== "undefined" ? (caches as CacheStorage & { default?: Cache }).default : undefined;
   const cacheKey = new Request(new URL(`/${key}`, url.origin).toString(), { method: "GET" });
 
-  if (cache && method === "GET" && !hasRange && !mutableMeta && !url.searchParams.has("cb")) {
+  if (cache && method === "GET" && !hasRange && !hasPrecondition && !mutableMeta && !url.searchParams.has("cb")) {
     const cached = await cache.match(cacheKey);
     if (cached) {
       const etag = cached.headers.get("ETag");
       const inm = request.headers.get("If-None-Match");
-      if (etag && inm && inm.replace(/^W\//, "") === etag.replace(/^W\//, "")) {
+      if (etag && inm && etagMatchesWeak(inm, etag)) {
         recordAnalytics(env, parsed, { method, status: 304, bytesSent: 0, cacheStatus: "NOT_MODIFIED", country });
         return new Response(null, { status: 304, headers: cached.headers });
       }
@@ -244,8 +327,21 @@ export async function handleRequest(
       headers.set("Cache-Control", "no-cache, no-store, must-revalidate");
     }
     headers.set("ETag", headObj.httpEtag);
-    headers.set("Content-Length", String(headObj.size));
     headers.set("Accept-Ranges", "bytes");
+
+    const precond = evaluatePreconditions(request, headObj, headers);
+    if (precond === 412) {
+      const precondHeaders = securityHeaders(new Headers());
+      precondHeaders.set("ETag", headObj.httpEtag);
+      recordAnalytics(env, parsed, { method, status: 412, bytesSent: 0, cacheStatus: "PRECONDITION_FAILED", country });
+      return new Response(null, { status: 412, headers: precondHeaders });
+    }
+    if (precond === 304) {
+      recordAnalytics(env, parsed, { method, status: 304, bytesSent: 0, cacheStatus: "NOT_MODIFIED", country });
+      return new Response(null, { status: 304, headers });
+    }
+
+    headers.set("Content-Length", String(headObj.size));
     recordAnalytics(env, parsed, { method, status: 200, bytesSent: 0, cacheStatus: "MISS", country });
     return new Response(null, { status: 200, headers });
   }
@@ -271,65 +367,146 @@ export async function handleRequest(
     return new Response("Not Found\n", { status: 404, headers: securityHeaders(new Headers()) });
   }
 
-  const headers = securityHeaders(new Headers());
-  obj.writeHttpMetadata(headers);
-  headers.set("ETag", obj.httpEtag);
-  headers.set("Accept-Ranges", "bytes");
-  if (mutableMeta) {
-    headers.set("Cache-Control", "no-cache, no-store, must-revalidate");
-  } else if (!headers.has("Cache-Control")) {
-    headers.set(
-      "Cache-Control",
-      parsed.kind === "deb" || parsed.kind === "pkg" || parsed.kind === "sig" || key.includes("/by-hash/")
-        ? "public, max-age=31536000, immutable"
-        : "public, max-age=300"
-    );
-  }
+  const buildObjectHeaders = (target: R2Object): Headers => {
+    const h = securityHeaders(new Headers());
+    target.writeHttpMetadata(h);
+    h.set("ETag", target.httpEtag);
+    h.set("Accept-Ranges", "bytes");
+    if (mutableMeta) {
+      h.set("Cache-Control", "no-cache, no-store, must-revalidate");
+    } else if (!h.has("Cache-Control")) {
+      h.set(
+        "Cache-Control",
+        parsed.kind === "deb" || parsed.kind === "pkg" || parsed.kind === "sig" || key.includes("/by-hash/")
+          ? "public, max-age=31536000, immutable"
+          : "public, max-age=300"
+      );
+    }
+    return h;
+  };
 
-  // Conditional request not modified (R2 returns R2Object without body).
+  let headers = buildObjectHeaders(obj);
+
+  // Conditional request did not satisfy preconditions (R2 returns R2Object without body).
+  // Distinguish 412 Precondition Failed (If-Match / If-Unmodified-Since) from 304 Not Modified
+  // (If-None-Match / If-Modified-Since) per RFC 9110 §13.1.1-§13.1.4 & §13.2.2.
+  let bodyObj: R2ObjectBody;
   if (!("body" in obj) || obj.body === null) {
-    recordAnalytics(env, parsed, { method, status: 304, bytesSent: 0, cacheStatus: "NOT_MODIFIED", country });
-    return new Response(null, { status: 304, headers });
+    const precond = evaluatePreconditions(request, obj, headers);
+    if (precond === 412) {
+      const precondHeaders = securityHeaders(new Headers());
+      precondHeaders.set("ETag", obj.httpEtag);
+      recordAnalytics(env, parsed, { method, status: 412, bytesSent: 0, cacheStatus: "PRECONDITION_FAILED", country });
+      return new Response("Precondition Failed\n", { status: 412, headers: precondHeaders });
+    }
+    if (precond === 304) {
+      recordAnalytics(env, parsed, { method, status: 304, bytesSent: 0, cacheStatus: "NOT_MODIFIED", country });
+      return new Response(null, { status: 304, headers });
+    }
+    // RFC 9110 HTTP-date has 1-second precision, whereas R2 evaluates If-Unmodified-Since at
+    // millisecond precision. If our shared evaluator accepts a same-second If-Unmodified-Since
+    // (matching HEAD 200), retry guarded by the observed object's etag and re-verify version
+    // and preconditions on the returned object (conservatively returning 412 if a concurrent
+    // write changed the R2 version, even with an identical ETag within the same second).
+    const canRetrySubsecIus =
+      request.headers.has("If-Unmodified-Since") &&
+      !request.headers.has("If-Match") &&
+      Number.isFinite(getLastModifiedMs(obj, headers)) &&
+      Boolean(obj.etag || obj.httpEtag);
+    if (canRetrySubsecIus) {
+      const retryEtag = obj.etag || obj.httpEtag.replace(/^W\//, "").replace(/^"|"$/g, "");
+      let retryObj: R2Object | R2ObjectBody | null;
+      try {
+        retryObj = await env.REPO_BUCKET.get(key, {
+          onlyIf: { etagMatches: retryEtag },
+          ...(hasRange ? { range: request.headers } : {}),
+        });
+      } catch (err) {
+        if (hasRange && err instanceof Error && /range|10039/i.test(err.message)) {
+          const errHeaders = securityHeaders(new Headers());
+          errHeaders.set("Content-Range", "bytes */*");
+          recordAnalytics(env, parsed, { method, status: 416, bytesSent: 0, cacheStatus: "RANGE_ERR", country });
+          return new Response("Range Not Satisfiable\n", { status: 416, headers: errHeaders });
+        }
+        throw err;
+      }
+      if (!retryObj) {
+        recordAnalytics(env, parsed, { method, status: 404, bytesSent: 0, cacheStatus: "NOT_FOUND", country });
+        return new Response("Not Found\n", { status: 404, headers: securityHeaders(new Headers()) });
+      }
+      if ("body" in retryObj && retryObj.body !== null) {
+        const retryHeaders = buildObjectHeaders(retryObj);
+        const versionChanged = Boolean(obj.version && retryObj.version && retryObj.version !== obj.version);
+        const retryPrecond = evaluatePreconditions(request, retryObj, retryHeaders);
+        if (versionChanged || retryPrecond === 412) {
+          await retryObj.body.cancel();
+          const precondHeaders = securityHeaders(new Headers());
+          precondHeaders.set("ETag", retryObj.httpEtag);
+          recordAnalytics(env, parsed, { method, status: 412, bytesSent: 0, cacheStatus: "PRECONDITION_FAILED", country });
+          return new Response("Precondition Failed\n", { status: 412, headers: precondHeaders });
+        }
+        if (retryPrecond === 304) {
+          await retryObj.body.cancel();
+          recordAnalytics(env, parsed, { method, status: 304, bytesSent: 0, cacheStatus: "NOT_MODIFIED", country });
+          return new Response(null, { status: 304, headers: retryHeaders });
+        }
+        headers = retryHeaders;
+        bodyObj = retryObj;
+      } else {
+        const precondHeaders = securityHeaders(new Headers());
+        precondHeaders.set("ETag", retryObj.httpEtag);
+        recordAnalytics(env, parsed, { method, status: 412, bytesSent: 0, cacheStatus: "PRECONDITION_FAILED", country });
+        return new Response("Precondition Failed\n", { status: 412, headers: precondHeaders });
+      }
+    } else {
+      // Bodyless response with no confirmed 304 (e.g. missing upload timestamp): fail closed as 412.
+      const precondHeaders = securityHeaders(new Headers());
+      precondHeaders.set("ETag", obj.httpEtag);
+      recordAnalytics(env, parsed, { method, status: 412, bytesSent: 0, cacheStatus: "PRECONDITION_FAILED", country });
+      return new Response("Precondition Failed\n", { status: 412, headers: precondHeaders });
+    }
+  } else {
+    bodyObj = obj;
   }
 
   let status = 200;
-  let bytesSent = obj.size;
-  if (hasRange && obj.range) {
+  let bytesSent = bodyObj.size;
+  if (hasRange && bodyObj.range) {
     let start: number;
     let len: number;
-    if ("suffix" in obj.range && typeof obj.range.suffix === "number") {
-      len = Math.min(obj.size, Math.max(0, obj.range.suffix));
-      start = Math.max(0, obj.size - len);
+    if ("suffix" in bodyObj.range && typeof bodyObj.range.suffix === "number") {
+      len = Math.min(bodyObj.size, Math.max(0, bodyObj.range.suffix));
+      start = Math.max(0, bodyObj.size - len);
     } else if (
-      ("offset" in obj.range && typeof obj.range.offset === "number") ||
-      ("length" in obj.range && typeof obj.range.length === "number")
+      ("offset" in bodyObj.range && typeof bodyObj.range.offset === "number") ||
+      ("length" in bodyObj.range && typeof bodyObj.range.length === "number")
     ) {
-      start = "offset" in obj.range && typeof obj.range.offset === "number" ? obj.range.offset : 0;
+      start = "offset" in bodyObj.range && typeof bodyObj.range.offset === "number" ? bodyObj.range.offset : 0;
       len =
-        "length" in obj.range && typeof obj.range.length === "number"
-          ? Math.min(obj.range.length, Math.max(0, obj.size - start))
-          : Math.max(0, obj.size - start);
+        "length" in bodyObj.range && typeof bodyObj.range.length === "number"
+          ? Math.min(bodyObj.range.length, Math.max(0, bodyObj.size - start))
+          : Math.max(0, bodyObj.size - start);
     } else {
       start = 0;
       len = 0;
     }
-    if (obj.size === 0 || start >= obj.size || len <= 0) {
-      await obj.body.cancel();
+    if (bodyObj.size === 0 || start >= bodyObj.size || len <= 0) {
+      await bodyObj.body.cancel();
       const errHeaders = securityHeaders(new Headers());
-      errHeaders.set("Content-Range", `bytes */${obj.size}`);
+      errHeaders.set("Content-Range", `bytes */${bodyObj.size}`);
       recordAnalytics(env, parsed, { method, status: 416, bytesSent: 0, cacheStatus: "RANGE_ERR", country });
       return new Response("Range Not Satisfiable\n", { status: 416, headers: errHeaders });
     }
     const end = start + len - 1;
     status = 206;
     bytesSent = len;
-    headers.set("Content-Range", `bytes ${start}-${end}/${obj.size}`);
+    headers.set("Content-Range", `bytes ${start}-${end}/${bodyObj.size}`);
     headers.set("Content-Length", String(len));
   } else {
-    headers.set("Content-Length", String(obj.size));
+    headers.set("Content-Length", String(bodyObj.size));
   }
 
-  const response = new Response(obj.body, { status, headers });
+  const response = new Response(bodyObj.body, { status, headers });
   if (cache && status === 200 && !hasRange && !mutableMeta) {
     const cachePut = cache.put(cacheKey, response.clone());
     if (ctx) ctx.waitUntil(cachePut);

@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import json
 import os
 import pathlib
 import shlex
@@ -32,14 +31,31 @@ VERIFIED = ["raven", "oriole", "pdx223", "rango", "flame"]
 PR_REP = ["raven", "pdx223", "flame"]
 
 
-def _run_bash(script: str, *, cwd: pathlib.Path = REPO_ROOT) -> subprocess.CompletedProcess[bytes]:
+def _run_bash(
+    script: str,
+    *,
+    cwd: pathlib.Path = REPO_ROOT,
+    extra_env: dict[str, str] | None = None,
+    capture_github_output: bool = False,
+) -> subprocess.CompletedProcess[bytes]:
     env = dict(os.environ)
     env.pop("GITHUB_STEP_SUMMARY", None)
+    prefix = ""
+    if extra_env:
+        prefix += "".join(f"export {k}={shlex.quote(v)}\n" for k, v in extra_env.items())
+    if capture_github_output:
+        prefix += 'GITHUB_OUTPUT="$(mktemp)"\ntrap \'rm -f "$GITHUB_OUTPUT"\' EXIT\n'
+        full_script = prefix + "(\n" + script + '\n) >/dev/null\ncat "$GITHUB_OUTPUT"\n'
+    elif extra_env is not None:
+        prefix += 'GITHUB_OUTPUT="$(mktemp)"\ntrap \'rm -f "$GITHUB_OUTPUT"\' EXIT\n'
+        full_script = prefix + script
+    else:
+        full_script = script
     return subprocess.run(
         ["bash", "-s"],
         cwd=cwd,
         env=env,
-        input=script.encode("utf-8"),
+        input=full_script.encode("utf-8"),
         capture_output=True,
         timeout=60,
     )
@@ -178,6 +194,35 @@ class TestCiPlanScoping(unittest.TestCase):
                 p = self._plan([path])
                 self.assertEqual(p["kernel_devices"], [])
                 self.assertEqual(p["rootfs_devices"], VERIFIED)
+
+    def test_wave1_and_wave2a_shared_files_trigger_dependent_jobs(self) -> None:
+        arch_verified = ["raven", "flame"]
+        self.assertFalse(hasattr(ci_plan, "classify_changed_files"))
+        cases = [
+            ("tools/_bionic_common.sh", [], ["raven", "oriole", "rango"], ["raven"]),
+            ("tools/_bionic_common.h", [], ["raven", "oriole", "rango"], ["raven"]),
+            ("tools/tpu/tpu_devpath.h", [], ["raven", "oriole", "rango"], ["raven"]),
+            ("tools/lm/shim_log.c", [], ["raven", "oriole", "rango"], ["raven"]),
+            ("tools/sensors/shim_nobinder.c", [], ["raven", "oriole", "rango"], ["raven"]),
+            ("rootfs/overlay/usr/local/lib/headless_v4l2.py", [], VERIFIED, arch_verified),
+            ("rootfs/overlay/usr/local/lib/headless_sysfs.py", [], VERIFIED, arch_verified),
+            ("apt/repo_common.py", [], VERIFIED, arch_verified),
+            ("packages/_pkg_common.sh", [], VERIFIED, arch_verified),
+            ("packages/migrate/headless_migrate_common.py", [], VERIFIED, arch_verified),
+        ]
+        for path, want_k, want_r, want_a in cases:
+            with self.subTest(path=path):
+                p = ci_plan.plan_automatic_ci(
+                    REPO_ROOT,
+                    event="pull_request",
+                    ref="refs/pull/1/merge",
+                    verified_devices=VERIFIED,
+                    verified_arch_devices=arch_verified,
+                    changed_files=[path],
+                )
+                self.assertEqual(p["kernel_devices"], want_k)
+                self.assertEqual(p["rootfs_devices"], want_r)
+                self.assertEqual(p["arch_devices"], want_a)
 
     def test_versions_env_diff_aware_scoping(self) -> None:
         comment_only = self._plan(
@@ -319,14 +364,28 @@ class TestCiPlanScoping(unittest.TestCase):
         arch_verified = ["raven", "flame"]
         cases = [
             ("packages/btop/build-deb.sh", [], VERIFIED, []),
+            ("packages/device/build-deb.sh", [], VERIFIED, []),
             (".github/actions/build-rootfs-debian/action.yml", [], VERIFIED, []),
             ("packages/btop/build-arch-pkg.sh", [], [], arch_verified),
+            ("packages/device/build-arch-pkg.sh", [], [], arch_verified),
+            ("packages/_pkg_common.sh", [], VERIFIED, arch_verified),
             (".github/actions/build-rootfs-arch/action.yml", [], [], arch_verified),
             (".github/actions/build-rootfs/action.yml", [], VERIFIED, arch_verified),
             ("rootfs/debian/build.sh", [], VERIFIED, []),
             ("rootfs/arch/build.sh", [], [], arch_verified),
             ("rootfs/distros.json", [], VERIFIED, arch_verified),
             ("tools/distros.py", [], VERIFIED, arch_verified),
+            (".github/actions/scripts/verify-arch-release-sources.sh", [], [], arch_verified),
+            (".github/actions/prepare-boot-bundle/action.yml", [], VERIFIED, arch_verified),
+            (".github/actions/scripts/verify-rootfs-image.sh", [], VERIFIED, arch_verified),
+            (".github/actions/scripts/fetch-live-btop.sh", [], VERIFIED, arch_verified),
+            (".github/actions/publish-r2-repo/publish.sh", [], [], []),
+            (".github/actions/scripts/stage-dedup.sh", [], [], []),
+            (".github/actions/scripts/btop-ci-build.sh", [], [], []),
+            (".github/actions/scripts/gh-btop-lookup.py", [], [], []),
+            (".github/actions/scripts/alarm-chroot.sh", [], [], []),
+            (".github/actions/scripts/isolated-apt.sh", PR_REP, VERIFIED, arch_verified),
+            (".github/actions/reclaim-runner-disk/action.yml", PR_REP, VERIFIED, arch_verified),
             ("packages/btop/update_upstream.py", [], [], []),
             ("packages/VERSIONS.env", [], VERIFIED, arch_verified),
             (".github/actions/other-action/action.yml", PR_REP, VERIFIED, arch_verified),
@@ -575,54 +634,50 @@ class TestCiWorkflowWiring(unittest.TestCase):
             "GITHUB_REF": "refs/tags/v0.7.0",
             "GITHUB_EVENT_BEFORE": "",
         }
-        setup = "".join(f"export {k}={shlex.quote(v)}\n" for k, v in env.items())
-        setup += 'set -e\nGITHUB_OUTPUT="$(mktemp)"\ntrap \'rm -f "$GITHUB_OUTPUT"\' EXIT\n'
-        res = _run_bash(setup + "(\n" + plan_script + ') >/dev/null\ncat "$GITHUB_OUTPUT"\n')
+        res = _run_bash("set -e\n" + plan_script, extra_env=env, capture_github_output=True)
         self.assertEqual(res.returncode, 0, res.stderr.decode())
         out = dict(line.split("=", 1) for line in res.stdout.decode().splitlines())
         self.assertEqual(out["package_sources"], "true")
 
     def test_rootfs_modules_step_gates_release_tags_and_builds_verify_stub(self) -> None:
-        steps = DEBIAN_ROOTFS_ACTION["runs"]["steps"]
-        mod_script = next(s["run"] for s in steps if s.get("id") == "modules")
+        for label, action in (
+            ("build-rootfs-debian", DEBIAN_ROOTFS_ACTION),
+            ("build-rootfs-arch", ARCH_ROOTFS_ACTION),
+        ):
+            mod_step = next(s for s in action["runs"]["steps"] if s.get("id") == "modules")
+            self.assertEqual(mod_step.get("uses"), "./.github/actions/prepare-boot-bundle", label)
+
+        prep_action = yaml.safe_load(
+            (REPO_ROOT / ".github" / "actions" / "prepare-boot-bundle" / "action.yml").read_text(encoding="utf-8")
+        )
+        mod_script = next(s["run"] for s in prep_action["runs"]["steps"] if s.get("id") == "modules")
 
         with tempfile.TemporaryDirectory() as td:
             tmp = pathlib.Path(td)
 
             # Release tag with PACKAGE_SOURCES=false must fail closed.
-            env_tag = {
-                "DEVICE": "rango",
-                "PACKAGE_SOURCES": "false",
-                "GITHUB_REF": "refs/tags/v0.7.0",
-            }
-            setup_tag = "".join(f"export {k}={shlex.quote(v)}\n" for k, v in env_tag.items())
-            setup_tag += 'GITHUB_OUTPUT="$(mktemp)"\ntrap \'rm -f "$GITHUB_OUTPUT"\' EXIT\n'
-            res_tag = _run_bash(setup_tag + mod_script, cwd=tmp)
+            res_tag = _run_bash(
+                mod_script,
+                cwd=tmp,
+                extra_env={"DEVICE": "rango", "PACKAGE_SOURCES": "false", "GITHUB_REF": "refs/tags/v0.7.0"},
+            )
             self.assertNotEqual(res_tag.returncode, 0)
             self.assertIn("release tag builds require PACKAGE_SOURCES=true", res_tag.stderr.decode())
 
             # PACKAGE_SOURCES=true without downloaded boot-bundle must fail closed.
-            env_missing = {
-                "DEVICE": "rango",
-                "PACKAGE_SOURCES": "true",
-                "GITHUB_REF": "refs/tags/v0.7.0",
-            }
-            setup_missing = "".join(f"export {k}={shlex.quote(v)}\n" for k, v in env_missing.items())
-            setup_missing += 'GITHUB_OUTPUT="$(mktemp)"\ntrap \'rm -f "$GITHUB_OUTPUT"\' EXIT\n'
-            res_missing = _run_bash(setup_missing + mod_script, cwd=tmp)
+            res_missing = _run_bash(
+                mod_script,
+                cwd=tmp,
+                extra_env={"DEVICE": "rango", "PACKAGE_SOURCES": "true", "GITHUB_REF": "refs/tags/v0.7.0"},
+            )
             self.assertNotEqual(res_missing.returncode, 0)
 
             # Verification-only run synthesizes minimal modules.dep stub cleanly.
-            env_verify = {
-                "DEVICE": "rango",
-                "PACKAGE_SOURCES": "false",
-                "GITHUB_REF": "refs/pull/36/merge",
-            }
-            setup_verify = "".join(f"export {k}={shlex.quote(v)}\n" for k, v in env_verify.items())
-            setup_verify += 'GITHUB_OUTPUT="$(mktemp)"\ntrap \'rm -f "$GITHUB_OUTPUT"\' EXIT\n'
             res_verify = _run_bash(
-                setup_verify + "(\n" + mod_script + ') >/dev/null\ncat "$GITHUB_OUTPUT"\n',
+                mod_script,
                 cwd=tmp,
+                extra_env={"DEVICE": "rango", "PACKAGE_SOURCES": "false", "GITHUB_REF": "refs/pull/36/merge"},
+                capture_github_output=True,
             )
             self.assertEqual(res_verify.returncode, 0, res_verify.stderr.decode())
             out = dict(line.split("=", 1) for line in res_verify.stdout.decode().splitlines())
@@ -631,6 +686,148 @@ class TestCiWorkflowWiring(unittest.TestCase):
             self.assertTrue(stub_tar.is_file())
             self.assertTrue((tmp / "out" / "rango" / "boot" / "boot-manifest.json").is_file())
             self.assertTrue((tmp / "out" / "rango" / "boot" / "SHA256SUMS.txt").is_file())
+
+    def test_release_disk_safety_r2_consolidation_and_workflow_hygiene(self) -> None:
+        # F0018: dead checks.outputs.devices removed.
+        self.assertNotIn("devices", WORKFLOW["jobs"]["checks"]["outputs"])
+
+        # BUG007: release job reclaims disk BEFORE downloading artifacts.
+        rel_steps = WORKFLOW["jobs"]["release"]["steps"]
+        reclaim_idx = next(
+            i for i, s in enumerate(rel_steps) if s.get("uses") == "./.github/actions/reclaim-runner-disk"
+        )
+        dl_idx = next(i for i, s in enumerate(rel_steps) if "download-artifact" in str(s.get("uses", "")))
+        self.assertLess(reclaim_idx, dl_idx)
+
+        # BUG008 & BUG320: publish-release-apt-r2 downloads only debs-* (never rootfs-* / rootfs-arch-*),
+        # and both release R2 jobs delegate to the shared publish-r2-repo action.
+        apt_pub_steps = WORKFLOW["jobs"]["publish-release-apt-r2"]["steps"]
+        apt_dl = next(s for s in apt_pub_steps if "download-artifact" in str(s.get("uses", "")))
+        self.assertEqual(apt_dl["with"]["pattern"], "debs-*")
+        self.assertTrue(any(s.get("uses") == "./.github/actions/publish-r2-repo" for s in apt_pub_steps))
+
+        pac_pub_steps = WORKFLOW["jobs"]["publish-release-pacman-r2"]["steps"]
+        pac_dl = next(s for s in pac_pub_steps if "download-artifact" in str(s.get("uses", "")))
+        self.assertEqual(pac_dl["with"]["pattern"], "arch-pkgs-*")
+        self.assertTrue(any(s.get("uses") == "./.github/actions/publish-r2-repo" for s in pac_pub_steps))
+
+        # BUG320: shared publish-r2-repo runs isolated APT verification and verifies Pacman .sig files live.
+        pub_script = (REPO_ROOT / ".github" / "actions" / "publish-r2-repo" / "publish.sh").read_text(encoding="utf-8")
+        self.assertIn("scripts/isolated-apt.sh", pub_script)
+        self.assertIn("headless-phone.db.sig", pub_script)
+        self.assertIn("repo-manifest.json.sig", pub_script)
+        # Prove PYTHONPATH="${PWD}/apt" imports publish_r2.verify_live_sha256 without python3-apt shadowing.
+        imp_chk = subprocess.run(
+            ["python3", "-c", "from publish_r2 import verify_live_sha256; assert callable(verify_live_sha256)"],
+            env={**os.environ, "PYTHONPATH": str(REPO_ROOT / "apt")},
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(imp_chk.returncode, 0, imp_chk.stderr)
+
+        # BUG001 & F0003: apt-repo.yml triggers on kernel/VERSIONS.env and tools/_bionic_common.{sh,h},
+        # has no dead build-and-verify outputs, and uses publish-r2-repo.
+        apt_wf = yaml.safe_load((REPO_ROOT / ".github" / "workflows" / "apt-repo.yml").read_text(encoding="utf-8"))
+        for trigger in ("push", "pull_request"):
+            paths = apt_wf[True][trigger]["paths"]
+            self.assertIn("kernel/VERSIONS.env", paths)
+            self.assertIn("tools/_bionic_common.sh", paths)
+            self.assertIn("tools/_bionic_common.h", paths)
+        self.assertNotIn("outputs", apt_wf["jobs"]["build-and-verify"])
+        self.assertTrue(
+            any(
+                s.get("uses") == "./.github/actions/publish-r2-repo"
+                for s in apt_wf["jobs"]["sign-and-publish-r2"]["steps"]
+            )
+        )
+
+        # BUG321 & F0013 & F0015: btop-upstream-update.yml uses run_tests.py --fail-on-skip with
+        # test_btop_recipe_reuse.py, pinned ALARM fetch, and shared gh_lookup.py.
+        btop_wf_text = (REPO_ROOT / ".github" / "workflows" / "btop-upstream-update.yml").read_text(encoding="utf-8")
+        self.assertIn("tools/run_tests.py --fail-on-skip", btop_wf_text)
+        self.assertIn("tests/test_btop_recipe_reuse.py", btop_wf_text)
+        self.assertIn(".github/actions/scripts/alarm-chroot.sh fetch", btop_wf_text)
+        self.assertIn(".github/actions/scripts/gh-btop-lookup.py", btop_wf_text)
+
+    def test_shared_action_helpers_isolated_apt_and_stage_dedup(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = pathlib.Path(td)
+
+            # isolated-apt init produces a complete sandbox and apt.conf.
+            sb = tmp / "apt-sb"
+            res = subprocess.run(
+                [
+                    "bash",
+                    str(REPO_ROOT / ".github" / "actions" / "scripts" / "isolated-apt.sh"),
+                    "init",
+                    str(sb),
+                    "--arch",
+                    "arm64",
+                    "--with-preferences",
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            conf = (sb / "apt.conf").read_text(encoding="utf-8")
+            self.assertIn('APT::Architecture "arm64";', conf)
+            self.assertIn('Acquire::Retries "3";', conf)
+            self.assertIn("Dir::Etc::preferencesparts", conf)
+
+            # stage-dedup verifies checksums, accepts identical duplicates, skips prefix, rejects mismatched duplicates.
+            d1, d2, dest = tmp / "d1", tmp / "d2", tmp / "dest"
+            d1.mkdir()
+            d2.mkdir()
+            for d in (d1, d2):
+                (d / "pkg-a.deb").write_bytes(b"same-bytes")
+                (d / "headless-btop-1.deb").write_bytes(b"skip-me")
+            (d1 / "pkg-b.deb").write_bytes(b"only-in-d1")
+            for d in (d1, d2):
+                subprocess.run(
+                    ["bash", "-c", "LC_ALL=C sha256sum *.deb > SHA256SUMS.txt"],
+                    cwd=d,
+                    check=True,
+                )
+            ok = subprocess.run(
+                [
+                    "bash",
+                    str(REPO_ROOT / ".github" / "actions" / "scripts" / "stage-dedup.sh"),
+                    "--dest-dir",
+                    str(dest),
+                    "--pkg-glob",
+                    "*.deb",
+                    "--skip-prefix",
+                    "headless-btop-",
+                    "--",
+                    str(d1),
+                    str(d2),
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(ok.returncode, 0, ok.stderr)
+            self.assertEqual(sorted(p.name for p in dest.iterdir()), ["pkg-a.deb", "pkg-b.deb"])
+
+            # Mutating pkg-a.deb in d2 must fail closed as non-reproducible.
+            (d2 / "pkg-a.deb").write_bytes(b"divergent-bytes")
+            subprocess.run(["bash", "-c", "LC_ALL=C sha256sum *.deb > SHA256SUMS.txt"], cwd=d2, check=True)
+            bad = subprocess.run(
+                [
+                    "bash",
+                    str(REPO_ROOT / ".github" / "actions" / "scripts" / "stage-dedup.sh"),
+                    "--dest-dir",
+                    str(tmp / "dest2"),
+                    "--pkg-glob",
+                    "*.deb",
+                    "--",
+                    str(d1),
+                    str(d2),
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(bad.returncode, 0)
+            self.assertIn("non-reproducible duplicate", bad.stderr)
 
 
 if __name__ == "__main__":

@@ -5,31 +5,109 @@ import App from "../src/App";
 import { clearArchiveSha256Cache } from "../src/api/releases";
 import { CliExportDialog } from "../src/components/CliExport";
 import { ConnectStep } from "../src/components/ConnectStep";
-import * as envMod from "../src/components/Environment";
 import { createDefaultConfig } from "../src/config/schema";
 import { WebUsbFastbootClient } from "../src/fastboot/client";
-import * as preflightMod from "../src/fastboot/preflight";
 import { evaluatePreflight } from "../src/fastboot/preflight";
 import { getDeviceProfile } from "../src/types/devices";
 import { createEmptyVbmetaSelection, createInitialImageSelection } from "../src/types/image-selection";
+import { installDialogPolyfill, makeReleaseSummary, mockAppFastbootEnv } from "./helpers/test-fixtures";
+
+let restoreDialog: (() => void) | null = null;
 
 afterEach(() => {
   cleanup();
+  restoreDialog?.();
+  restoreDialog = null;
   clearArchiveSha256Cache();
+  vi.unstubAllGlobals();
   vi.restoreAllMocks();
 });
 
+function renderPdxConnectStep(opts: {
+  usbSessionId: number;
+  currentSlot: "a" | "b";
+  targetSlot: "a" | "b";
+  needsBootloaderGate: boolean;
+  needsVbmetaGate: boolean;
+}) {
+  const pdx223 = getDeviceProfile("pdx223")!;
+  const preflight = evaluatePreflight({
+    device: pdx223,
+    usbSessionId: opts.usbSessionId,
+    product: "XQ-CT72",
+    isUserspace: false,
+    unlocked: true,
+    slotCount: 2,
+    currentSlot: opts.currentSlot,
+    slots: {
+      a: { slot: "a", successful: "yes", unbootable: "no", retryCount: "7" },
+      b: { slot: "b", successful: "yes", unbootable: "no", retryCount: "7" },
+    },
+    versionBootloader: "8450-0001_X_Boot_SM8450_LA2.0_U_205",
+    versionBaseband: "",
+    maxDownloadSize: 512 * 1024 * 1024,
+    partitionSizes: {
+      boot_a: 100663296,
+      vendor_boot_a: 100663296,
+      dtbo_a: 25165824,
+      vbmeta_a: 65536,
+      userdata: 200 * 1024 * 1024 * 1024,
+    },
+    serialno: "PDX223TEST01",
+  });
+
+  render(
+    <ConnectStep
+      device={pdx223}
+      env={{
+        webUsbSupported: true,
+        secureContext: true,
+        opfsSupported: true,
+        quotaBytes: 4 * 1024 * 1024 * 1024,
+        usageBytes: 0,
+        os: "linux",
+      }}
+      webUsbSupported={true}
+      client={new WebUsbFastbootClient()}
+      preflight={preflight}
+      targetSlot={opts.targetSlot}
+      includeUserdata={true}
+      isSwitchingSlot={false}
+      needsBootloaderGate={opts.needsBootloaderGate}
+      needsVbmetaGate={opts.needsVbmetaGate}
+      needsExperimentalGate={false}
+      gatesSatisfied={false}
+      bootloaderRiskAcked={false}
+      vbmetaAttested={false}
+      sharedUserdataAcked={false}
+      experimentalDeviceAcked={false}
+      onBusyChange={vi.fn()}
+      onBeginPreflight={() => opts.usbSessionId}
+      onCommitPreflight={() => true}
+      onInvalidatePreflight={vi.fn()}
+      onTargetSlotChange={vi.fn()}
+      onBootloaderRiskAckedChange={vi.fn()}
+      onVbmetaAttestedChange={vi.fn()}
+      onSharedUserdataAckedChange={vi.fn()}
+      onExperimentalDeviceAckedChange={vi.fn()}
+      onOpenCliExport={vi.fn()}
+      onBack={vi.fn()}
+      onNext={vi.fn()}
+    />
+  );
+
+  return preflight;
+}
+
 describe("Sony Xperia 1 IV (pdx223 / XQ-CT72) UI flows", () => {
   it("lists verified devices (including oriole and pdx223) by default, hides xun until experimental opt-in, and adapts Configure/Connect copy for pdx223", async () => {
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async () =>
-        new Response(JSON.stringify({ repository: "dbech/headless-phone", fetchedAt: "2026-12-08T00:00:00Z", releases: [] }), {
-          status: 200,
-          headers: { "Content-Type": "application/json" },
-        })
-      )
+    const fetchSpy = vi.fn(async () =>
+      new Response(JSON.stringify({ repository: "dbech/headless-phone", fetchedAt: "2026-12-08T00:00:00Z", releases: [] }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      })
     );
+    vi.stubGlobal("fetch", fetchSpy);
 
     render(<App />);
 
@@ -102,13 +180,10 @@ describe("Sony Xperia 1 IV (pdx223 / XQ-CT72) UI flows", () => {
     fireEvent.change(screen.getByLabelText(/Charge limit/i), { target: { value: "balanced" } });
     fireEvent.change(deviceSelect, { target: { value: "pdx223" } });
     expect(screen.queryByLabelText(/Charge limit/i)).toBeNull();
+    // Switching devices multiple times must NOT re-fetch /api/releases (BUG227)
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
 
-    HTMLDialogElement.prototype.showModal = vi.fn(function (this: HTMLDialogElement) {
-      this.setAttribute("open", "");
-    });
-    HTMLDialogElement.prototype.close = vi.fn(function (this: HTMLDialogElement) {
-      this.removeAttribute("open");
-    });
+    restoreDialog = installDialogPolyfill();
     fireEvent.click(screen.getAllByRole("button", { name: /Export for CLI/i })[0]!);
     expect(screen.getByText(/--device pdx223[\s\S]*--slot a/)).toBeTruthy();
     expect(screen.queryByText(/--slot b/)).toBeNull();
@@ -122,72 +197,13 @@ describe("Sony Xperia 1 IV (pdx223 / XQ-CT72) UI flows", () => {
   });
 
   it("renders Sony fastboot/driver help and passes ConnectStep product & bootloader checks for XQ-CT72", () => {
-    const pdx223 = getDeviceProfile("pdx223")!;
-    const client = new WebUsbFastbootClient();
-    const preflight = evaluatePreflight({
-      device: pdx223,
+    renderPdxConnectStep({
       usbSessionId: 1,
-      product: "XQ-CT72",
-      isUserspace: false,
-      unlocked: true,
-      slotCount: 2,
       currentSlot: "a",
-      slots: {
-        a: { slot: "a", successful: "yes", unbootable: "no", retryCount: "7" },
-        b: { slot: "b", successful: "yes", unbootable: "no", retryCount: "7" },
-      },
-      versionBootloader: "8450-0001_X_Boot_SM8450_LA2.0_U_205",
-      versionBaseband: "",
-      maxDownloadSize: 512 * 1024 * 1024,
-      partitionSizes: {
-        boot_a: 100663296,
-        vendor_boot_a: 100663296,
-        dtbo_a: 25165824,
-        vbmeta_a: 65536,
-        userdata: 200 * 1024 * 1024 * 1024,
-      },
-      serialno: "PDX223TEST01",
+      targetSlot: "a",
+      needsBootloaderGate: false,
+      needsVbmetaGate: true,
     });
-
-    render(
-      <ConnectStep
-        device={pdx223}
-        env={{
-          webUsbSupported: true,
-          secureContext: true,
-          opfsSupported: true,
-          quotaBytes: 4 * 1024 * 1024 * 1024,
-          usageBytes: 0,
-          os: "linux",
-        }}
-        webUsbSupported={true}
-        client={client}
-        preflight={preflight}
-        targetSlot="a"
-        includeUserdata={true}
-        isSwitchingSlot={false}
-        needsBootloaderGate={false}
-        needsVbmetaGate={true}
-        needsExperimentalGate={false}
-        gatesSatisfied={false}
-        bootloaderRiskAcked={false}
-        vbmetaAttested={false}
-        sharedUserdataAcked={false}
-        experimentalDeviceAcked={false}
-        onBusyChange={vi.fn()}
-        onBeginPreflight={() => 1}
-        onCommitPreflight={() => true}
-        onInvalidatePreflight={vi.fn()}
-        onTargetSlotChange={vi.fn()}
-        onBootloaderRiskAckedChange={vi.fn()}
-        onVbmetaAttestedChange={vi.fn()}
-        onSharedUserdataAckedChange={vi.fn()}
-        onExperimentalDeviceAckedChange={vi.fn()}
-        onOpenCliExport={vi.fn()}
-        onBack={vi.fn()}
-        onNext={vi.fn()}
-      />
-    );
 
     // Sony fastboot instructions and udev VID 0fce / S1Boot Fastboot
     expect(screen.getByText(/Hold Volume Up while plugging in the USB-C data cable/i)).toBeTruthy();
@@ -208,86 +224,21 @@ describe("Sony Xperia 1 IV (pdx223 / XQ-CT72) UI flows", () => {
   });
 
   it("warns explicitly when slot b (stock Android fallback) is chosen on pdx223", () => {
-    const pdx223 = getDeviceProfile("pdx223")!;
-    const client = new WebUsbFastbootClient();
-    const preflight = evaluatePreflight({
-      device: pdx223,
+    const preflight = renderPdxConnectStep({
       usbSessionId: 2,
-      product: "XQ-CT72",
-      isUserspace: false,
-      unlocked: true,
-      slotCount: 2,
       currentSlot: "b",
-      slots: {
-        a: { slot: "a", successful: "yes", unbootable: "no", retryCount: "7" },
-        b: { slot: "b", successful: "yes", unbootable: "no", retryCount: "7" },
-      },
-      versionBootloader: "8450-0001_X_Boot_SM8450_LA2.0_U_205",
-      versionBaseband: "",
-      maxDownloadSize: 512 * 1024 * 1024,
-      partitionSizes: {
-        boot_a: 100663296,
-        vendor_boot_a: 100663296,
-        dtbo_a: 25165824,
-        vbmeta_a: 65536,
-        userdata: 200 * 1024 * 1024 * 1024,
-      },
-      serialno: "PDX223TEST01",
+      targetSlot: "b",
+      needsBootloaderGate: true,
+      needsVbmetaGate: false,
     });
     expect(preflight.recommendedSlot).toBe("a");
-
-    render(
-      <ConnectStep
-        device={pdx223}
-        env={{
-          webUsbSupported: true,
-          secureContext: true,
-          opfsSupported: true,
-          quotaBytes: 4 * 1024 * 1024 * 1024,
-          usageBytes: 0,
-          os: "linux",
-        }}
-        webUsbSupported={true}
-        client={client}
-        preflight={preflight}
-        targetSlot="b"
-        includeUserdata={true}
-        isSwitchingSlot={false}
-        needsBootloaderGate={true}
-        needsVbmetaGate={false}
-        needsExperimentalGate={false}
-        gatesSatisfied={false}
-        bootloaderRiskAcked={false}
-        vbmetaAttested={false}
-        sharedUserdataAcked={false}
-        experimentalDeviceAcked={false}
-        onBusyChange={vi.fn()}
-        onBeginPreflight={() => 2}
-        onCommitPreflight={() => true}
-        onInvalidatePreflight={vi.fn()}
-        onTargetSlotChange={vi.fn()}
-        onBootloaderRiskAckedChange={vi.fn()}
-        onVbmetaAttestedChange={vi.fn()}
-        onSharedUserdataAckedChange={vi.fn()}
-        onExperimentalDeviceAckedChange={vi.fn()}
-        onOpenCliExport={vi.fn()}
-        onBack={vi.fn()}
-        onNext={vi.fn()}
-      />
-    );
-
     expect(screen.getByText(/kept as the stock Android fallback on Sony Xperia 1 IV/i)).toBeTruthy();
   });
 
   it("renders CliExportDialog with exact vbmetaMode semantics (auto, custom, skip)", () => {
     const pdx223 = getDeviceProfile("pdx223")!;
     const cfg = createDefaultConfig();
-    HTMLDialogElement.prototype.showModal = vi.fn(function (this: HTMLDialogElement) {
-      this.setAttribute("open", "");
-    });
-    HTMLDialogElement.prototype.close = vi.fn(function (this: HTMLDialogElement) {
-      this.removeAttribute("open");
-    });
+    restoreDialog = installDialogPolyfill();
 
     const autoSelection = createInitialImageSelection();
     const customSelection = {
@@ -375,36 +326,6 @@ describe("Sony Xperia 1 IV (pdx223 / XQ-CT72) UI flows", () => {
   });
 
   it("gates older pdx223 releases (v0.6.0), boot-only mode, and observed stock slot-b U_206 mismatch through real App gates", async () => {
-    const makeRelease = (tag: string) => ({
-      tag,
-      name: tag,
-      prerelease: false,
-      publishedAt: "2026-12-18T00:00:00Z",
-      htmlUrl: `https://github.com/dbech/headless-phone/releases/tag/${tag}`,
-      checksums: {
-        name: "SHA256SUMS.txt",
-        size: 512,
-        downloadUrl: `/api/releases/download?tag=${tag}&asset=SHA256SUMS.txt`,
-      },
-      devices: {
-        pdx223: {
-          bootBundle: {
-            name: "headless-phone-boot-pdx223.tar.zst",
-            size: 10_000_000,
-            downloadUrl: `/api/releases/download?tag=${tag}&asset=headless-phone-boot-pdx223.tar.zst`,
-          },
-          rootfsByDistro: {
-            debian: {
-              name: "userdata-pdx223.simg.zst",
-              size: 500_000_000,
-              downloadUrl: `/api/releases/download?tag=${tag}&asset=userdata-pdx223.simg.zst`,
-            },
-            arch: null,
-          },
-        },
-      },
-    });
-
     vi.stubGlobal(
       "fetch",
       vi.fn(async () =>
@@ -412,37 +333,22 @@ describe("Sony Xperia 1 IV (pdx223 / XQ-CT72) UI flows", () => {
           JSON.stringify({
             repository: "dbech/headless-phone",
             fetchedAt: "2026-12-18T00:00:00Z",
-            releases: [makeRelease("v0.7.0"), makeRelease("v0.6.0")],
+            releases: [
+              makeReleaseSummary("v0.7.0", ["pdx223"], { withChecksums: true }),
+              makeReleaseSummary("v0.6.0", ["pdx223"], { withChecksums: true }),
+            ],
           }),
           { status: 200, headers: { "Content-Type": "application/json" } }
         )
       )
     );
-    vi.spyOn(envMod, "useBrowserEnvironment").mockReturnValue({
-      webUsbSupported: true,
-      secureContext: true,
-      opfsSupported: false,
-      quotaBytes: 4 * 1024 * 1024 * 1024,
-      usageBytes: 0,
-      os: "linux",
-    });
 
     let activeSlot: "a" | "b" = "b";
     let activeBl = "8450-0001_X_Boot_SM8450_LA2.0_U_206";
-    let mockSessionId = 0;
-
-    vi.spyOn(WebUsbFastbootClient.prototype, "requestAndConnect").mockImplementation(async () => {
-      mockSessionId += 1;
-      return {} as USBDevice;
-    });
-    vi.spyOn(WebUsbFastbootClient.prototype, "sessionId", "get").mockImplementation(() => mockSessionId);
-    vi.spyOn(WebUsbFastbootClient.prototype, "sessionState", "get").mockImplementation(() =>
-      mockSessionId > 0 ? "connected" : "disconnected"
-    );
-    vi.spyOn(preflightMod, "runFastbootPreflight").mockImplementation(async (_client, dev) =>
-      evaluatePreflight({
+    mockAppFastbootEnv({
+      getPreflightInput: (dev, sessionId) => ({
         device: dev,
-        usbSessionId: mockSessionId,
+        usbSessionId: sessionId,
         product: "XQ-CT72",
         isUserspace: false,
         unlocked: true,
@@ -467,8 +373,8 @@ describe("Sony Xperia 1 IV (pdx223 / XQ-CT72) UI flows", () => {
           userdata: 200 * 1024 * 1024 * 1024,
         },
         serialno: "PDX223TEST01",
-      })
-    );
+      }),
+    });
 
     render(<App />);
     const deviceSelect = screen.getByRole("combobox", { name: "Phone" }) as HTMLSelectElement;
@@ -576,45 +482,7 @@ describe("Sony Xperia 1 IV (pdx223 / XQ-CT72) UI flows", () => {
             JSON.stringify({
               repository: "dbech/headless-phone",
               fetchedAt: "2026-12-18T00:00:00Z",
-              releases: [
-                {
-                  tag: "v0.6.0",
-                  name: "headless-phone v0.6.0",
-                  prerelease: false,
-                  publishedAt: "2026-12-16T00:00:00Z",
-                  htmlUrl: "https://github.com/dbech/headless-phone/releases/tag/v0.6.0",
-                  targetCommitish: "master",
-                  checksums: null,
-                  devices: {
-                    pdx223: {
-                      codename: "pdx223",
-                      bootBundle: {
-                        id: 1,
-                        name: "headless-phone-boot-pdx223.tar.zst",
-                        size: 30_000_000,
-                        updatedAt: "2026-12-16T00:00:00Z",
-                        proxyUrl: "/api/releases/v0.6.0/headless-phone-boot-pdx223.tar.zst",
-                        githubUrl: "https://github.com/dbech/headless-phone/releases/download/v0.6.0/headless-phone-boot-pdx223.tar.zst",
-                        digest: null,
-                      },
-                      rootfsByDistro: {
-                        debian: {
-                          id: 2,
-                          name: "userdata-pdx223.simg.zst",
-                          size: 400_000_000,
-                          updatedAt: "2026-12-16T00:00:00Z",
-                          proxyUrl: "/api/releases/v0.6.0/userdata-pdx223.simg.zst",
-                          githubUrl: "https://github.com/dbech/headless-phone/releases/download/v0.6.0/userdata-pdx223.simg.zst",
-                          digest: null,
-                        },
-                        arch: null,
-                      },
-                      licenseDocs: [],
-                      sourceArchives: [],
-                    },
-                  },
-                },
-              ],
+              releases: [makeReleaseSummary("v0.6.0", ["pdx223"])],
             }),
             { status: 200, headers: { "Content-Type": "application/json" } }
           );
@@ -666,43 +534,6 @@ describe("Sony Xperia 1 IV (pdx223 / XQ-CT72) UI flows", () => {
   it("updates both Frigate and Kismet pins together on release switch without clobbering, even after step remount", async () => {
     const sha05 = "1".repeat(64);
     const sha06 = "2".repeat(64);
-    const makeRel = (tag: string) => ({
-      tag,
-      name: `headless-phone ${tag}`,
-      prerelease: false,
-      publishedAt: "2026-12-16T00:00:00Z",
-      htmlUrl: `https://github.com/dbech/headless-phone/releases/tag/${tag}`,
-      targetCommitish: "master",
-      checksums: null,
-      devices: {
-        raven: {
-          codename: "raven",
-          bootBundle: {
-            id: 1,
-            name: "headless-phone-boot-raven.tar.zst",
-            size: 30_000_000,
-            updatedAt: "2026-12-16T00:00:00Z",
-            proxyUrl: `/api/releases/${tag}/headless-phone-boot-raven.tar.zst`,
-            githubUrl: `https://github.com/dbech/headless-phone/releases/download/${tag}/headless-phone-boot-raven.tar.zst`,
-            digest: null,
-          },
-          rootfsByDistro: {
-            debian: {
-              id: 2,
-              name: "userdata-raven.simg.zst",
-              size: 400_000_000,
-              updatedAt: "2026-12-16T00:00:00Z",
-              proxyUrl: `/api/releases/${tag}/userdata-raven.simg.zst`,
-              githubUrl: `https://github.com/dbech/headless-phone/releases/download/${tag}/userdata-raven.simg.zst`,
-              digest: null,
-            },
-            arch: null,
-          },
-          licenseDocs: [],
-          sourceArchives: [],
-        },
-      },
-    });
 
     vi.stubGlobal(
       "fetch",
@@ -713,7 +544,7 @@ describe("Sony Xperia 1 IV (pdx223 / XQ-CT72) UI flows", () => {
             JSON.stringify({
               repository: "dbech/headless-phone",
               fetchedAt: "2026-12-18T00:00:00Z",
-              releases: [makeRel("v0.5.0"), makeRel("v0.6.0")],
+              releases: [makeReleaseSummary("v0.5.0", ["raven"]), makeReleaseSummary("v0.6.0", ["raven"])],
             }),
             { status: 200, headers: { "Content-Type": "application/json" } }
           );

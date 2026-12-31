@@ -2,8 +2,8 @@
 # Managed local WPA2 hotspot helper for headless-phone Kismet portable mode.
 # Creates a dedicated virtual AP interface (ap0) alongside managed wlan0 on
 # WCN6855 / ath11k (and other AP+STA-capable PHYs), assigns 10.42.0.1/24,
-# runs an isolated dnsmasq DHCP/DNS instance bound strictly to ap0, and execs
-# hostapd in the foreground for clean systemd supervision.
+# runs an isolated dnsmasq DHCP/DNS instance bound strictly to ap0, and supervises
+# hostapd behind a FIFO to emit systemd readiness notification on AP-ENABLED.
 #
 # Usage:
 #   ap-hotspot.sh start <base_iface> <ap_iface> <ap_mac> <ap_cidr> <hostapd_conf> <dnsmasq_conf>
@@ -16,18 +16,7 @@ DNSMASQ_PID="${RUN_DIR}/dnsmasq.pid"
 AP_MARKER="${RUN_DIR}/ap.iface"
 
 find_bin() {
-  local name="$1"
-  if command -v "${name}" >/dev/null 2>&1; then
-    command -v "${name}"
-    return 0
-  fi
-  for p in "/usr/sbin/${name}" "/sbin/${name}" "/usr/bin/${name}" "/bin/${name}"; do
-    if [[ -x "${p}" ]]; then
-      echo "${p}"
-      return 0
-    fi
-  done
-  return 1
+  PATH="${PATH}:/usr/sbin:/sbin:/usr/bin:/bin" command -v "$1" 2>/dev/null
 }
 
 IW_BIN=""
@@ -60,9 +49,7 @@ marker_owns_iface() {
   return 0
 }
 
-stop_hotspot() {
-  local ap_iface="$1"
-  validate_iface "${ap_iface}"
+stop_dnsmasq() {
   if [[ -f "${DNSMASQ_PID}" && ! -L "${DNSMASQ_PID}" ]]; then
     local pid comm
     pid="$(cat "${DNSMASQ_PID}" 2>/dev/null || true)"
@@ -74,14 +61,22 @@ stop_hotspot() {
           kill -0 "${pid}" 2>/dev/null || break
           sleep 0.2
         done
-        kill -9 "${pid}" 2>/dev/null || true
+        if kill -0 "${pid}" 2>/dev/null; then
+          kill -9 "${pid}" 2>/dev/null || true
+        fi
       fi
     fi
     rm -f "${DNSMASQ_PID}"
   fi
-  # Only bring down and delete an interface that THIS service created (recorded in AP_MARKER).
+}
+
+stop_hotspot() {
+  local ap_iface="$1"
+  validate_iface "${ap_iface}"
+  # Only touch dnsmasq and bring down/delete an interface owned by THIS service (recorded in AP_MARKER).
   if [[ -d "/sys/class/net/${ap_iface}" ]]; then
     if marker_owns_iface "${ap_iface}"; then
+      stop_dnsmasq
       require_net_bins
       "${IP_BIN}" link set "${ap_iface}" down 2>/dev/null || true
       "${IW_BIN}" dev "${ap_iface}" del 2>/dev/null || true
@@ -90,9 +85,12 @@ stop_hotspot() {
       echo "[kismet-ap] WARN: refusing to delete unmanaged interface '${ap_iface}' (no matching ${AP_MARKER})" >&2
     fi
   else
+    local recorded_iface=""
     if [[ -f "${AP_MARKER}" && ! -L "${AP_MARKER}" ]]; then
-      local recorded_iface
       recorded_iface="$(awk -F= '$1=="iface"{print $2; exit}' "${AP_MARKER}" 2>/dev/null || true)"
+    fi
+    if [[ -z "${recorded_iface}" || "${recorded_iface}" == "${ap_iface}" ]]; then
+      stop_dnsmasq
       if [[ "${recorded_iface}" == "${ap_iface}" ]]; then
         rm -f "${AP_MARKER}"
       fi
@@ -137,17 +135,12 @@ case "${ACTION}" in
 
     install -d -m 0755 "${RUN_DIR}"
 
-    # If AP_IFACE already exists, only remove it if it was created by this service.
-    if [[ -d "/sys/class/net/${AP_IFACE}" ]]; then
-      if marker_owns_iface "${AP_IFACE}"; then
-        stop_hotspot "${AP_IFACE}"
-      else
-        echo "[kismet-ap] ERROR: interface '${AP_IFACE}' already exists and is not managed by kismet-ap" >&2
-        exit 1
-      fi
-    else
-      stop_hotspot "${AP_IFACE}"
+    # If AP_IFACE already exists, refuse to touch it unless it was created by this service.
+    if [[ -d "/sys/class/net/${AP_IFACE}" ]] && ! marker_owns_iface "${AP_IFACE}"; then
+      echo "[kismet-ap] ERROR: interface '${AP_IFACE}' already exists and is not managed by kismet-ap" >&2
+      exit 1
     fi
+    stop_hotspot "${AP_IFACE}"
 
     if [[ -n "${RFKILL_BIN}" ]]; then
       "${RFKILL_BIN}" unblock wifi 2>/dev/null || true
@@ -164,12 +157,15 @@ case "${ACTION}" in
     fi
 
     HOSTAPD_PID=""
+    HOSTAPD_LAUNCHING="0"
     HOSTAPD_FIFO_DIR=""
     STOP_REQUESTED="0"
     on_signal() {
       STOP_REQUESTED="1"
       if [[ -n "${HOSTAPD_PID}" ]] && kill -0 "${HOSTAPD_PID}" 2>/dev/null; then
         kill "${HOSTAPD_PID}" 2>/dev/null || true
+      elif [[ "${HOSTAPD_LAUNCHING}" != "1" ]]; then
+        exit 0
       fi
     }
     cleanup() {
@@ -225,13 +221,20 @@ EOF
     HOSTAPD_FIFO_DIR=""
     exec {HOSTAPD_RW_FD}>&-
 
+    [[ "${STOP_REQUESTED}" == "1" ]] && exit 0
+    HOSTAPD_LAUNCHING="1"
     if [[ -n "${STDBUF_BIN}" ]]; then
       "${STDBUF_BIN}" -oL -eL "${HOSTAPD_BIN}" "${HOSTAPD_CONF}" >&"${HOSTAPD_WR_FD}" 2>&1 {HOSTAPD_RD_FD}<&- &
     else
       "${HOSTAPD_BIN}" "${HOSTAPD_CONF}" >&"${HOSTAPD_WR_FD}" 2>&1 {HOSTAPD_RD_FD}<&- &
     fi
     HOSTAPD_PID=$!
+    HOSTAPD_LAUNCHING="0"
     exec {HOSTAPD_WR_FD}>&-
+    if [[ "${STOP_REQUESTED}" == "1" ]]; then
+      kill "${HOSTAPD_PID}" 2>/dev/null || true
+      exit 0
+    fi
 
     while IFS= read -r line <&"${HOSTAPD_RD_FD}"; do
       printf '%s\n' "${line}"

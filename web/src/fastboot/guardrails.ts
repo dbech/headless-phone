@@ -7,14 +7,67 @@
  */
 
 import { bytesToHex } from "@noble/hashes/utils.js";
+import {
+  FASTBOOT_PRODUCT_TOKEN_RE,
+  assertValidProductToken as assertValidProductTokenRaw,
+  normalizeFastbootProducts as normalizeFastbootProductsRaw,
+} from "../../scripts/fastboot-products.mjs";
 import { StreamingSha256 } from "../crypto/sha256";
 import type { DeviceProfile } from "../types/devices";
+import { AVB_VBMETA_HEADER_SIZE, parseVbmetaHeader } from "./vbmeta";
 
 export type SlotName = "a" | "b";
 export type BootPartitionKind = "boot" | "init_boot" | "vendor_boot" | "vendor_kernel_boot" | "dtbo";
 
-export const ALLOWED_SLOTS: ReadonlySet<SlotName> = new Set(["a", "b"]);
-export const FASTBOOT_PRODUCT_TOKEN_RE = /^[A-Za-z0-9._+-]{1,64}$/;
+export interface BootPartitionSpec {
+  readonly kind: BootPartitionKind;
+  readonly filename: string;
+  readonly payloadKey: keyof BootImageSetPayloads;
+  readonly localFileKey:
+    | "bootImgFile"
+    | "initBootImgFile"
+    | "vendorBootImgFile"
+    | "vendorKernelBootImgFile"
+    | "dtboImgFile";
+  readonly profileFlag: "hasInitBoot" | "hasVendorBoot" | "hasVendorKernelBoot" | "hasDtbo" | null;
+}
+
+export const BOOT_PARTITION_SPECS: readonly BootPartitionSpec[] = [
+  { kind: "boot", filename: "boot.img", payloadKey: "bootImg", localFileKey: "bootImgFile", profileFlag: null },
+  {
+    kind: "init_boot",
+    filename: "init_boot.img",
+    payloadKey: "initBootImg",
+    localFileKey: "initBootImgFile",
+    profileFlag: "hasInitBoot",
+  },
+  {
+    kind: "vendor_boot",
+    filename: "vendor_boot.img",
+    payloadKey: "vendorBootImg",
+    localFileKey: "vendorBootImgFile",
+    profileFlag: "hasVendorBoot",
+  },
+  {
+    kind: "vendor_kernel_boot",
+    filename: "vendor_kernel_boot.img",
+    payloadKey: "vendorKernelBootImg",
+    localFileKey: "vendorKernelBootImgFile",
+    profileFlag: "hasVendorKernelBoot",
+  },
+  { kind: "dtbo", filename: "dtbo.img", payloadKey: "dtboImg", localFileKey: "dtboImgFile", profileFlag: "hasDtbo" },
+];
+
+export type BootLayoutFlags = Pick<
+  DeviceProfile,
+  "hasInitBoot" | "hasVendorBoot" | "hasVendorKernelBoot" | "hasDtbo"
+>;
+
+export function getRequiredBootPartitionSpecs(device: BootLayoutFlags): readonly BootPartitionSpec[] {
+  return BOOT_PARTITION_SPECS.filter((spec) => spec.profileFlag === null || device[spec.profileFlag]);
+}
+
+export { FASTBOOT_PRODUCT_TOKEN_RE };
 
 export const ALLOWED_FLASH_PARTITIONS: ReadonlySet<string> = new Set([
   "vbmeta_a",
@@ -140,17 +193,10 @@ export function assertSafeFastbootCommand(command: string): void {
   throw new FastbootGuardrailError(`Refusing forbidden or unexpected fastboot command: ${JSON.stringify(command)}`);
 }
 
+const guardrailError = (msg: string): Error => new FastbootGuardrailError(msg);
+
 function assertValidProductToken(value: unknown, label: string): string {
-  if (typeof value !== "string") {
-    throw new FastbootGuardrailError(
-      `Invalid ${label} entry: expected non-empty string, got ${value === null ? "null" : typeof value}`
-    );
-  }
-  const trimmed = value.trim();
-  if (!trimmed || !FASTBOOT_PRODUCT_TOKEN_RE.test(trimmed)) {
-    throw new FastbootGuardrailError(`Invalid ${label} token: ${JSON.stringify(value)}`);
-  }
-  return trimmed;
+  return assertValidProductTokenRaw(value, label, guardrailError);
 }
 
 /**
@@ -164,55 +210,10 @@ export function normalizeFastbootProducts(
   codename: string,
   options?: { rejectDuplicates?: boolean }
 ): string[] {
-  const normalizedCodename = assertValidProductToken(codename, "codename");
-  let tokens: string[] = [];
-
-  if (raw === undefined) {
-    tokens = [];
-  } else if (typeof raw === "string") {
-    const trimmedRaw = raw.trim();
-    if (trimmedRaw.length > 0) {
-      tokens = trimmedRaw
-        .split(/[\s,]+/)
-        .map((s) => s.trim())
-        .filter(Boolean)
-        .map((t) => assertValidProductToken(t, "fastboot_products"));
-      if (tokens.length === 0) {
-        throw new FastbootGuardrailError(
-          `Invalid fastboot_products value (no valid tokens): ${JSON.stringify(raw)}`
-        );
-      }
-    }
-  } else if (Array.isArray(raw)) {
-    if (raw.length === 0) {
-      throw new FastbootGuardrailError("Invalid fastboot_products: array cannot be empty");
-    }
-    tokens = raw.map((entry) => assertValidProductToken(entry, "fastboot_products"));
-  } else {
-    throw new FastbootGuardrailError(
-      `Invalid fastboot_products: expected string or string[], got ${raw === null ? "null" : typeof raw}`
-    );
-  }
-
-  if (options?.rejectDuplicates) {
-    const rawSeen = new Set<string>();
-    for (const token of tokens) {
-      if (rawSeen.has(token)) {
-        throw new FastbootGuardrailError(`Invalid fastboot_products: duplicate entry ${JSON.stringify(token)}`);
-      }
-      rawSeen.add(token);
-    }
-  }
-
-  const seen = new Set<string>();
-  const result: string[] = [];
-  for (const token of [normalizedCodename, ...tokens]) {
-    if (!seen.has(token)) {
-      seen.add(token);
-      result.push(token);
-    }
-  }
-  return result;
+  return normalizeFastbootProductsRaw(raw, codename, {
+    rejectDuplicates: options?.rejectDuplicates,
+    createError: guardrailError,
+  });
 }
 
 /**
@@ -250,25 +251,17 @@ export function assertBootBundleDeviceMatch(
       if (!Array.isArray(rawProducts) || rawProducts.length === 0) {
         throw new FastbootGuardrailError("Boot bundle boot-manifest.json has invalid fastboot_products");
       }
-      const seen = new Set<string>();
-      const cleaned: string[] = [];
-      for (const entry of rawProducts) {
-        if (typeof entry !== "string") {
-          throw new FastbootGuardrailError("Boot bundle boot-manifest.json has invalid fastboot_products");
+      try {
+        manifestProducts = normalizeFastbootProducts(rawProducts, manifestDevice ?? expected, {
+          rejectDuplicates: true,
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (msg.includes("duplicate")) {
+          throw new FastbootGuardrailError(`Boot bundle boot-manifest.json has ${msg}`);
         }
-        const trimmed = entry.trim();
-        if (!trimmed || !FASTBOOT_PRODUCT_TOKEN_RE.test(trimmed)) {
-          throw new FastbootGuardrailError("Boot bundle boot-manifest.json has invalid fastboot_products");
-        }
-        if (seen.has(trimmed)) {
-          throw new FastbootGuardrailError(
-            `Boot bundle boot-manifest.json has duplicate fastboot_products entry '${trimmed}'`
-          );
-        }
-        seen.add(trimmed);
-        cleaned.push(trimmed);
+        throw new FastbootGuardrailError("Boot bundle boot-manifest.json has invalid fastboot_products");
       }
-      manifestProducts = cleaned;
     }
     if (manifestDevice && manifestDevice !== expected) {
       throw new FastbootGuardrailError(
@@ -311,9 +304,7 @@ const BOOT_MAGIC = [0x41, 0x4e, 0x44, 0x52, 0x4f, 0x49, 0x44, 0x21] as const; //
 const VENDOR_BOOT_MAGIC = [0x56, 0x4e, 0x44, 0x52, 0x42, 0x4f, 0x4f, 0x54] as const; // "VNDRBOOT"
 const DTBO_MAGIC = 0xd7b7ab1e;
 const AVB_FOOTER_MAGIC = [0x41, 0x56, 0x42, 0x66] as const; // "AVBf"
-const AVB_VBMETA_MAGIC = [0x41, 0x56, 0x42, 0x30] as const; // "AVB0"
 const AVB_FOOTER_SIZE = 64;
-const AVB_VBMETA_HEADER_SIZE = 256;
 const AVB_DESC_HEADER_SIZE = 16;
 const AVB_DESC_TAG_HASH = 2n;
 const AVB_HASH_DESC_FIXED_BODY_SIZE = 116;
@@ -421,29 +412,17 @@ export function verifyAvbHashFooter(
   const vbOffset = Number(vbOffsetBig);
   const vbSize = Number(vbSizeBig);
 
-  if (!hasMagic(bytes, vbOffset, AVB_VBMETA_MAGIC)) {
+  let authBlockSizeBig: bigint;
+  let auxBlockSizeBig: bigint;
+  try {
+    const hdr = parseVbmetaHeader(bytes.subarray(vbOffset, vbOffset + vbSize));
+    authBlockSizeBig = hdr.authBlockSize;
+    auxBlockSizeBig = hdr.auxBlockSize;
+  } catch (err) {
     throw new FastbootGuardrailError(
-      `Image for '${expectedPartitionName}' AVB footer does not point to a valid 'AVB0' header at offset ${vbOffset}.`
-    );
-  }
-
-  const vbMajor = view.getUint32(vbOffset + 4, false);
-  if (vbMajor !== 1) {
-    throw new FastbootGuardrailError(
-      `Image for '${expectedPartitionName}' embedded AVB0 vbmeta has unsupported major version ${vbMajor} (expected 1).`
-    );
-  }
-
-  const authBlockSizeBig = view.getBigUint64(vbOffset + 12, false);
-  const auxBlockSizeBig = view.getBigUint64(vbOffset + 20, false);
-  if (authBlockSizeBig % 64n !== 0n || auxBlockSizeBig % 64n !== 0n) {
-    throw new FastbootGuardrailError(
-      `Image for '${expectedPartitionName}' embedded AVB0 block sizes are not 64-byte aligned.`
-    );
-  }
-  if (BigInt(AVB_VBMETA_HEADER_SIZE) + authBlockSizeBig + auxBlockSizeBig > vbSizeBig) {
-    throw new FastbootGuardrailError(
-      `Image for '${expectedPartitionName}' embedded AVB0 vbmeta block exceeds vbmeta_size (${vbSize} bytes).`
+      `Image for '${expectedPartitionName}' embedded AVB0 vbmeta at offset ${vbOffset} is invalid: ${
+        err instanceof Error ? err.message : String(err)
+      }`
     );
   }
 
@@ -560,13 +539,6 @@ export function verifyAvbHashFooter(
   };
 }
 
-/**
- * Strictly validate an Android boot, init_boot, vendor_boot, or dtbo binary image:
- *   - Magic header (`ANDROID!`, `VNDRBOOT`, or big-endian `0xd7b7ab1e`)
- *   - Android boot header version parity with device profile (offset 40 in `ANDROID!`, offset 8 in `VNDRBOOT`)
- *   - Structural header & section bounds
- *   - When `requireAvbHashFooter` is true, full AVB v1.0 footer + embedded `AVB0` SHA-256 hash verification
- */
 function validateSingleFdtBlob(bytes: Uint8Array, start: number, end: number): number | null {
   const avail = end - start;
   if (avail < 40 || start < 0 || end > bytes.byteLength) {
@@ -716,30 +688,12 @@ function isValidFdtBlob(
   limit: number,
   allowConcatenated = false
 ): boolean {
-  if (size < 40 || offset < 0 || offset + size > limit || offset + size > bytes.byteLength) {
+  try {
+    splitFdtBlobs(bytes, offset, size, limit, allowConcatenated);
+    return true;
+  } catch {
     return false;
   }
-  if (!allowConcatenated) {
-    return validateSingleFdtBlob(bytes, offset, offset + size) !== null;
-  }
-  let pos = offset;
-  const end = offset + size;
-  let count = 0;
-  while (pos < end) {
-    let allZero = true;
-    for (let p = pos; p < end; p += 1) {
-      if (bytes[p] !== 0) {
-        allZero = false;
-        break;
-      }
-    }
-    if (allZero) break;
-    const tsz = validateSingleFdtBlob(bytes, pos, end);
-    if (tsz === null) return false;
-    count += 1;
-    pos += tsz;
-  }
-  return count > 0;
 }
 
 const UTF8_DECODER = new TextDecoder("utf-8");
@@ -1507,7 +1461,11 @@ function verifyDtbAndOverlays(
   }
 }
 
-function validateBootImagePayload(
+/**
+ * Strictly validate an Android boot, init_boot, vendor_boot, vendor_kernel_boot, or dtbo binary image
+ * and return its validated payload size (excluding any trailing AVB v1.0 hash footer).
+ */
+export function assertValidBootImage(
   kind: BootPartitionKind,
   bytes: Uint8Array,
   options: {
@@ -1813,20 +1771,6 @@ function validateBootImagePayload(
   return payloadSize;
 }
 
-export function assertValidBootImage(
-  kind: BootPartitionKind,
-  bytes: Uint8Array,
-  options: {
-    expectedHeaderVersion: number;
-    requireAvbHashFooter: boolean;
-    livePartitionSize?: number;
-    expectRamdisk?: boolean;
-    requireDtb?: boolean;
-  }
-): void {
-  validateBootImagePayload(kind, bytes, options);
-}
-
 export interface BootImageSetPayloads {
   bootImg: Uint8Array;
   initBootImg?: Uint8Array;
@@ -1859,13 +1803,11 @@ export function assertValidBootImageSet(
     livePartitionSizes?: Partial<Record<string, number>>;
   }
 ): void {
-  const checks: Array<{ kind: BootPartitionKind; bytes: Uint8Array | undefined; required: boolean }> = [
-    { kind: "boot", bytes: images.bootImg, required: true },
-    { kind: "init_boot", bytes: images.initBootImg, required: device.hasInitBoot },
-    { kind: "vendor_boot", bytes: images.vendorBootImg, required: device.hasVendorBoot },
-    { kind: "vendor_kernel_boot", bytes: images.vendorKernelBootImg, required: device.hasVendorKernelBoot },
-    { kind: "dtbo", bytes: images.dtboImg, required: device.hasDtbo },
-  ];
+  const checks = BOOT_PARTITION_SPECS.map((spec) => ({
+    kind: spec.kind,
+    bytes: images[spec.payloadKey],
+    required: spec.profileFlag === null || device[spec.profileFlag],
+  }));
 
   if (device.hasInitBoot && device.bootHeaderVersion !== 4) {
     throw new FastbootGuardrailError(
@@ -1912,7 +1854,7 @@ export function assertValidBootImageSet(
       livePartitionSize = reported;
     }
 
-    payloadSizes[item.kind] = validateBootImagePayload(item.kind, item.bytes, {
+    payloadSizes[item.kind] = assertValidBootImage(item.kind, item.bytes, {
       expectedHeaderVersion: device.bootHeaderVersion,
       requireAvbHashFooter: device.avbHashFooter,
       livePartitionSize,

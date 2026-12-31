@@ -24,6 +24,8 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import csv
 from dataclasses import dataclass, field
+import datetime
+import email.utils
 import hashlib
 import http.client
 import io
@@ -33,7 +35,6 @@ from pathlib import Path, PurePosixPath
 import re
 import shutil
 import subprocess
-import sys
 import tarfile
 import tempfile
 import threading
@@ -44,7 +45,6 @@ from urllib.parse import quote, unquote, urlparse
 import urllib.request
 
 COLUMNS = ("name", "version", "licenses", "url", "pkgbase", "builddate", "repo", "arch")
-LEGACY_COLUMNS = ("name", "version", "licenses", "url", "pkgbase", "builddate")
 
 DEFAULT_ALARM_REPO = "https://github.com/archlinuxarm/PKGBUILDs.git"
 DEFAULT_GITLAB_BASE_URL = "https://gitlab.archlinux.org/archlinux/packaging/packages"
@@ -69,7 +69,7 @@ BOOTSTRAP_GNULIB_URL_RE = re.compile(
     re.MULTILINE,
 )
 LICENSE_TOKEN_RE = re.compile(r"\(|\)|\bAND\b|\bOR\b|\bWITH\b|[A-Za-z0-9][A-Za-z0-9._+:/-]*")
-LICENSE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+:/-]*$")
+HEX_COMMIT_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
 
 CHECKSUM_ALGOS: tuple[tuple[str, str, int], ...] = (
     ("b2sums", "blake2b", 128),
@@ -215,24 +215,17 @@ class PackageRecord:
     builddate: str
     repo: str = ""
     arch: str = ""
-    legacy_licenses: bool = False
 
 
 @dataclass(frozen=True)
 class ParsedPkgbuild:
     pkgbase: str
-    pkgname: tuple[str, ...]
-    epoch: str
-    pkgver: str
-    pkgrel: str
     full_version: str
     arch: tuple[str, ...]
-    license: tuple[str, ...]
     source: tuple[str, ...]
     source_aarch64: tuple[str, ...]
     checksums: dict[str, tuple[str, ...]]
     checksums_aarch64: dict[str, tuple[str, ...]]
-    validpgpkeys: tuple[str, ...]
     raw_text: str
 
 
@@ -303,7 +296,7 @@ def gitlab_version_tag(version: str) -> str:
 
 
 def read_manifest(path: Path) -> list[PackageRecord]:
-    """Read and strictly validate a pacman-manifest TSV (8-column canonical or 6-column legacy)."""
+    """Read and strictly validate a canonical 8-column pacman-manifest TSV."""
     packages: list[PackageRecord] = []
     seen_names: set[str] = set()
     pkgbase_versions: dict[str, str] = {}
@@ -311,20 +304,14 @@ def read_manifest(path: Path) -> list[PackageRecord]:
     with path.open(encoding="utf-8", newline="") as stream:
         reader = csv.reader(stream, delimiter="\t", quoting=csv.QUOTE_NONE)
         header = next(reader, None)
-        if header == list(COLUMNS):
-            legacy = False
-        elif header == list(LEGACY_COLUMNS):
-            legacy = True
-        else:
-            raise ValueError(f"{path}: expected columns {COLUMNS} (or legacy {LEGACY_COLUMNS}), got {header!r}")
+        if header != list(COLUMNS):
+            raise ValueError(f"{path}: expected columns {COLUMNS}, got {header!r}")
 
-        expected_len = len(header)
+        expected_len = len(COLUMNS)
         for row in reader:
             if len(row) != expected_len:
                 raise ValueError(f"{path}:{reader.line_num}: expected {expected_len} columns, got {len(row)}")
-            name, version, licenses_raw, url, pkgbase, builddate = row[:6]
-            repo = row[6] if not legacy else ""
-            arch = row[7] if not legacy else ""
+            name, version, licenses_raw, url, pkgbase, builddate, repo, arch = row
 
             if not all((name, version, pkgbase)) or not builddate.isdigit():
                 raise ValueError(f"{path}:{reader.line_num}: invalid package record")
@@ -364,7 +351,6 @@ def read_manifest(path: Path) -> list[PackageRecord]:
                     builddate=builddate,
                     repo=repo,
                     arch=arch.strip(),
-                    legacy_licenses=legacy and ";" not in lic_stripped,
                 )
             )
             seen_names.add(name)
@@ -374,7 +360,7 @@ def read_manifest(path: Path) -> list[PackageRecord]:
     return sorted(packages, key=lambda r: (r.name, r.version))
 
 
-def parse_license_expression(expr: str, *, allow_legacy_space_list: bool = False) -> list[str]:
+def parse_license_expression(expr: str) -> list[str]:
     """Validate an SPDX/Arch license expression and return its extracted license identifiers.
 
     Fails closed (raises ValueError) on empty strings, illegal characters, unbalanced
@@ -396,14 +382,6 @@ def parse_license_expression(expr: str, *, allow_legacy_space_list: bool = False
     tail = text[pos:]
     if tail.strip():
         raise ValueError(f"invalid trailing characters {tail.strip()!r} in license expression {expr!r}")
-    if not tokens:
-        raise ValueError(f"no license tokens in {expr!r}")
-
-    if allow_legacy_space_list and not any(t in ("(", ")", "AND", "OR", "WITH") for t in tokens):
-        for tok in tokens:
-            if not LICENSE_ID_RE.fullmatch(tok):
-                raise ValueError(f"invalid license identifier {tok!r} in {expr!r}")
-        return tokens
 
     idx = 0
     ids: list[str] = []
@@ -429,28 +407,18 @@ def parse_license_expression(expr: str, *, allow_legacy_space_list: bool = False
             return
         if tok in (")", "AND", "OR", "WITH"):
             raise ValueError(f"unexpected operator/token {tok!r} in license expression {expr!r}")
-        if not LICENSE_ID_RE.fullmatch(tok):
-            raise ValueError(f"invalid license identifier {tok!r} in {expr!r}")
         ids.append(tok)
         idx += 1
         if idx < len(tokens) and tokens[idx] == "WITH":
             idx += 1
             if idx >= len(tokens) or tokens[idx] in ("(", ")", "AND", "OR", "WITH"):
                 raise ValueError(f"missing exception after WITH in license expression {expr!r}")
-            if not LICENSE_ID_RE.fullmatch(tokens[idx]):
-                raise ValueError(f"invalid exception identifier {tokens[idx]!r} in {expr!r}")
             idx += 1
 
     parse_expr()
     if idx != len(tokens):
         raise ValueError(f"unexpected token {tokens[idx]!r} in license expression {expr!r}")
-    if not ids:
-        raise ValueError(f"no license identifiers parsed from {expr!r}")
     return ids
-
-
-def is_copyleft_license_id(lic_id: str) -> bool:
-    return bool(COPYLEFT_ID_RE.fullmatch(lic_id))
 
 
 def _is_first_party_pkgbase(pkgbase: str, records: list[PackageRecord]) -> bool:
@@ -475,7 +443,7 @@ def classify_pkgbase(
       - 'first-party': headless-phone-{system,device-*,kernel-*} and repo-hosted headless-btop built from this repo (source in repo + kernel-source-*.tar.zst)
       - 'copyleft': at least one installed binary carries a copyleft license (archived)
       - 'firmware': non-copyleft linux-firmware split package(s) only (documented, skipped)
-      - 'permissive': every license ID is in STRICT_PERMISSIVE_IDS (documented, skipped unless --include-permissive)
+      - 'permissive': every license ID is in STRICT_PERMISSIVE_IDS (documented, skipped)
       - 'custom-archived': valid non-permissive/custom/unrecognized license (conservatively archived)
 
     Raises ValueError (fail closed) on missing or syntactically invalid license strings.
@@ -488,12 +456,9 @@ def classify_pkgbase(
         if not rec.licenses:
             raise ValueError(f"missing licenses for package {rec.name!r}")
         for expr in rec.licenses:
-            parsed = parse_license_expression(expr, allow_legacy_space_list=rec.legacy_licenses)
-            all_ids.extend(parsed)
+            all_ids.extend(parse_license_expression(expr))
 
     unique_ids = sorted(set(all_ids))
-    if not unique_ids:
-        raise ValueError(f"no license identifiers resolved for pkgbase {pkgbase!r}")
 
     if is_local or any(rec.repo == "local" for rec in records):
         return "local", unique_ids
@@ -501,7 +466,7 @@ def classify_pkgbase(
     if _is_first_party_pkgbase(pkgbase, records):
         return "first-party", unique_ids
 
-    if any(is_copyleft_license_id(lid) for lid in unique_ids):
+    if any(COPYLEFT_ID_RE.fullmatch(lid) for lid in unique_ids):
         return "copyleft", unique_ids
 
     lowered = {lid.lower() for lid in unique_ids}
@@ -517,11 +482,7 @@ def classify_pkgbase(
 
 
 def sha256_file(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as src:
-        for chunk in iter(lambda: src.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
+    return compute_file_digests(path, {"sha256"})["sha256"]
 
 
 def compute_file_digests(path: Path, algos: set[str]) -> dict[str, str]:
@@ -533,19 +494,30 @@ def compute_file_digests(path: Path, algos: set[str]) -> dict[str, str]:
     return {algo: h.hexdigest() for algo, h in hashers.items()}
 
 
-_STATIC_VAR_RE = re.compile(r"^[ \t]*(epoch|pkgver|pkgrel)=([^\s#;]+)", re.MULTILINE)
+_STATIC_TOP_VAR_RE = re.compile(r"^(epoch|pkgver|pkgrel)=([^\s#;]+)", re.MULTILINE)
+_DYNAMIC_VER_MUTATION_RE = re.compile(
+    r"(?:^[ \t]+|[;&|]\s*)(?:epoch|pkgver|pkgrel)\+?=|^(?:epoch|pkgver|pkgrel)\+=",
+    re.MULTILINE,
+)
+
+
+def _format_full_version(epoch: str, pkgver: str, pkgrel: str) -> str:
+    """Format pacman full version omitting `0:` when epoch is empty or `'0'` (matching makepkg)."""
+    return f"{epoch}:{pkgver}-{pkgrel}" if (epoch and epoch != "0") else f"{pkgver}-{pkgrel}"
 
 
 def _static_pkgbuild_version_hint(pb_text: str) -> str | None:
-    """Fast static pre-filter for literal `epoch`/`pkgver`/`pkgrel` assignments.
+    """Fast static pre-filter for literal top-level `epoch`/`pkgver`/`pkgrel` assignments.
 
-    Returns the exact version string ONLY when pkgver and pkgrel are plain unexpanded
-    literals (no `$`, backticks, or quotes needing shell expansion). Returns `None`
-    whenever dynamic evaluation is required so callers fall back to `parse_pkgbuild()`.
+    Returns the exact version string ONLY when top-level `pkgver`/`pkgrel`/`epoch` are
+    plain unexpanded literals with no indented/conditional overrides or `+=` mutations.
+    Returns `None` whenever dynamic evaluation is required so callers fall back to `parse_pkgbuild()`.
     """
+    if _DYNAMIC_VER_MUTATION_RE.search(pb_text):
+        return None
     vals: dict[str, str] = {}
     counts: dict[str, int] = {}
-    for m in _STATIC_VAR_RE.finditer(pb_text):
+    for m in _STATIC_TOP_VAR_RE.finditer(pb_text):
         key, raw = m.group(1), m.group(2).strip()
         counts[key] = counts.get(key, 0) + 1
         if (raw.startswith("'") and raw.endswith("'")) or (raw.startswith('"') and raw.endswith('"')):
@@ -560,7 +532,7 @@ def _static_pkgbuild_version_hint(pb_text: str) -> str | None:
     epoch = vals.get("epoch", "").strip()
     if not pkgver or not pkgrel:
         return None
-    return f"{epoch}:{pkgver}-{pkgrel}" if epoch else f"{pkgver}-{pkgrel}"
+    return _format_full_version(epoch, pkgver, pkgrel)
 
 
 def parse_pkgbuild(pb_text: str, *, label: str = "<PKGBUILD>") -> ParsedPkgbuild:
@@ -596,10 +568,10 @@ _emit_scalar pkgbase "${pkgbase:-${pkgname[0]:-}}"
 _emit_scalar epoch "${epoch:-}"
 _emit_scalar pkgver "${pkgver:-}"
 _emit_scalar pkgrel "${pkgrel:-}"
-for _a in pkgname arch license source source_aarch64 \
+for _a in arch source source_aarch64 \
           b2sums b2sums_aarch64 sha512sums sha512sums_aarch64 \
           sha256sums sha256sums_aarch64 sha1sums sha1sums_aarch64 \
-          md5sums md5sums_aarch64 validpgpkeys; do
+          md5sums md5sums_aarch64; do
   _emit_arr "$_a"
 done
 """
@@ -649,7 +621,7 @@ done
         raise SourceCollectionError(
             f"{label}: incomplete PKGBUILD version metadata (pkgbase={pkgbase!r}, pkgver={pkgver!r}, pkgrel={pkgrel!r})"
         )
-    full_version = f"{epoch}:{pkgver}-{pkgrel}" if epoch else f"{pkgver}-{pkgrel}"
+    full_version = _format_full_version(epoch, pkgver, pkgrel)
 
     source = arrays.get("source", ())
     source_aarch64 = arrays.get("source_aarch64", ())
@@ -673,18 +645,12 @@ done
 
     return ParsedPkgbuild(
         pkgbase=pkgbase,
-        pkgname=arrays.get("pkgname", ()),
-        epoch=epoch,
-        pkgver=pkgver,
-        pkgrel=pkgrel,
         full_version=full_version,
         arch=arrays.get("arch", ()),
-        license=arrays.get("license", ()),
         source=source,
         source_aarch64=source_aarch64,
         checksums=checksums,
         checksums_aarch64=checksums_aarch64,
-        validpgpkeys=arrays.get("validpgpkeys", ()),
         raw_text=clean_text,
     )
 
@@ -716,8 +682,10 @@ def parse_source_entries(parsed: ParsedPkgbuild, *, allow_local_vcs: bool = Fals
                             )
                         entry_sums[algo] = digest.lower()
 
-            if "::" in raw:
-                dest_override, raw_url = raw.split("::", 1)
+            idx_cc = raw.find("::")
+            idx_sl = raw.find("/")
+            if idx_cc != -1 and (idx_sl == -1 or idx_cc < idx_sl):
+                dest_override, raw_url = raw[:idx_cc], raw[idx_cc + 2 :]
             else:
                 dest_override, raw_url = "", raw
 
@@ -733,72 +701,51 @@ def parse_source_entries(parsed: ParsedPkgbuild, *, allow_local_vcs: bool = Fals
                 dest = dest_override or PurePosixPath(url_path).name
                 _validate_safe_filename(dest, "download filename")
                 entries.append(SourceEntry(raw=raw, dest=dest, url=raw_url, kind="http", checksums=entry_sums))
-            elif scheme.startswith("git+"):
-                inner = raw_url[4:]
+            elif scheme.startswith(("git+", "hg+")):
+                vcs_kind = "git" if scheme.startswith("git+") else "hg"
+                prefix_len = 4 if vcs_kind == "git" else 3
+                base_schemes = ("https", "http", "git") if vcs_kind == "git" else ("https", "http")
+                valid_ref_kinds = ("tag", "commit", "branch") if vcs_kind == "git" else ("tag", "revision", "branch")
+                inner = raw_url[prefix_len:]
                 inner_scheme = inner.split("://", 1)[0].lower()
-                allowed_git = ("https", "http", "git") + (("file",) if allow_local_vcs else ())
-                if inner_scheme not in allowed_git:
-                    raise SourceCollectionError(f"{parsed.pkgbase}: disallowed git URL scheme in {raw!r}")
-                if "#" in inner:
-                    base_url, frag = inner.split("#", 1)
-                else:
-                    base_url, frag = inner, ""
+                allowed_schemes = base_schemes + (("file",) if allow_local_vcs else ())
+                if inner_scheme not in allowed_schemes:
+                    raise SourceCollectionError(f"{parsed.pkgbase}: disallowed {vcs_kind} URL scheme in {raw!r}")
+                base_url, frag = inner.split("#", 1) if "#" in inner else (inner, "")
                 base_url = _strip_signed_query(base_url)
                 frag = _strip_signed_query(frag)
                 frag_kind, frag_val = "", ""
                 if frag:
                     if "=" not in frag:
-                        raise SourceCollectionError(f"{parsed.pkgbase}: invalid git fragment in {raw!r}")
+                        raise SourceCollectionError(f"{parsed.pkgbase}: invalid {vcs_kind} fragment in {raw!r}")
                     frag_kind, frag_val = frag.split("=", 1)
-                    if frag_kind not in ("tag", "commit", "branch"):
-                        raise SourceCollectionError(f"{parsed.pkgbase}: unsupported git ref type {frag_kind!r} in {raw!r}")
-                    if not frag_val:
-                        raise SourceCollectionError(f"{parsed.pkgbase}: empty git ref in {raw!r}")
+                    if frag_kind not in valid_ref_kinds:
+                        raise SourceCollectionError(
+                            f"{parsed.pkgbase}: unsupported {vcs_kind} ref type {frag_kind!r} in {raw!r}"
+                        )
+                    if (
+                        not frag_val
+                        or frag_val.startswith("-")
+                        or any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in frag_val)
+                    ):
+                        raise SourceCollectionError(
+                            f"{parsed.pkgbase}: unsafe or empty {vcs_kind} ref {frag_val!r} in {raw!r}"
+                        )
+                    if vcs_kind == "git" and frag_kind == "commit" and not HEX_COMMIT_RE.fullmatch(frag_val):
+                        raise SourceCollectionError(
+                            f"{parsed.pkgbase}: invalid git #commit={frag_val!r} in {raw!r} (must be hex SHA)"
+                        )
                 repo_name = PurePosixPath(unquote(urlparse(base_url).path).rstrip("/")).name
-                if repo_name.endswith(".git"):
+                if vcs_kind == "git" and repo_name.endswith(".git"):
                     repo_name = repo_name[:-4]
                 dest = dest_override or repo_name
-                _validate_safe_filename(dest, "git source name")
+                _validate_safe_filename(dest, f"{vcs_kind} source name")
                 entries.append(
                     SourceEntry(
                         raw=raw,
                         dest=dest,
                         url=raw_url,
-                        kind="git",
-                        vcs_base_url=base_url,
-                        vcs_frag_kind=frag_kind,
-                        vcs_frag_val=frag_val,
-                        checksums=entry_sums,
-                    )
-                )
-            elif scheme.startswith("hg+"):
-                inner = raw_url[3:]
-                inner_scheme = inner.split("://", 1)[0].lower()
-                allowed_hg = ("https", "http") + (("file",) if allow_local_vcs else ())
-                if inner_scheme not in allowed_hg:
-                    raise SourceCollectionError(f"{parsed.pkgbase}: disallowed hg URL scheme in {raw!r}")
-                if "#" in inner:
-                    base_url, frag = inner.split("#", 1)
-                else:
-                    base_url, frag = inner, ""
-                base_url = _strip_signed_query(base_url)
-                frag = _strip_signed_query(frag)
-                frag_kind, frag_val = "", ""
-                if frag:
-                    if "=" not in frag:
-                        raise SourceCollectionError(f"{parsed.pkgbase}: invalid hg fragment in {raw!r}")
-                    frag_kind, frag_val = frag.split("=", 1)
-                    if frag_kind not in ("tag", "revision", "branch"):
-                        raise SourceCollectionError(f"{parsed.pkgbase}: unsupported hg ref type {frag_kind!r} in {raw!r}")
-                repo_name = PurePosixPath(unquote(urlparse(base_url).path).rstrip("/")).name
-                dest = dest_override or repo_name
-                _validate_safe_filename(dest, "hg source name")
-                entries.append(
-                    SourceEntry(
-                        raw=raw,
-                        dest=dest,
-                        url=raw_url,
-                        kind="hg",
+                        kind=vcs_kind,
                         vcs_base_url=base_url,
                         vcs_frag_kind=frag_kind,
                         vcs_frag_val=frag_val,
@@ -818,12 +765,10 @@ def _safe_extract_tar(
     dest_dir: Path,
     *,
     strip_components: int = 0,
-    allow_symlinks: bool = False,
-) -> list[Path]:
-    """Safely extract regular files, directories, and optional intra-root symlinks from a tar archive."""
+) -> None:
+    """Safely extract regular files, directories, and validated intra-root symlinks from a tar archive."""
     dest_root = dest_dir.resolve()
     dest_root.mkdir(parents=True, exist_ok=True)
-    extracted: list[Path] = []
     pending_symlinks: list[tuple[list[str], str, str]] = []
 
     for member in tar_stream.getmembers():
@@ -855,10 +800,7 @@ def _safe_extract_tar(
                 shutil.copyfileobj(handle, out, length=1024 * 1024)
             mode = 0o755 if (member.mode & 0o111) else 0o644
             target.chmod(mode)
-            extracted.append(target)
         elif member.issym():
-            if not allow_symlinks:
-                raise SourceCollectionError(f"disallowed symlink in archive: {member.name!r} -> {member.linkname!r}")
             pending_symlinks.append((rel_parts, member.name, member.linkname))
         elif member.islnk():
             raise SourceCollectionError(f"disallowed hardlink in archive: {member.name!r}")
@@ -882,8 +824,6 @@ def _safe_extract_tar(
         if target.exists() or target.is_symlink():
             target.unlink()
         target.symlink_to(linkname)
-
-    return extracted
 
 
 def _normalize_git_url(url: str) -> str:
@@ -920,27 +860,70 @@ def _parse_gitmodules(text: str) -> list[dict[str, str]]:
     return entries
 
 
-def _http_get_bytes(url: str, *, timeout: int = 60, retries: int = 4) -> bytes:
-    """Download bytes from an HTTP(S)/FTP URL with retry and backoff on transient failures."""
+def _parse_retry_after_seconds(headers: Any, fallback: float) -> float:
+    """Parse RFC 9110 `Retry-After` (delta-seconds or HTTP-date), clamped to `[0.0, 30.0]`."""
+    raw = headers.get("Retry-After") if headers is not None else None
+    if isinstance(raw, str) and raw.strip():
+        s = raw.strip()
+        try:
+            return max(0.0, min(30.0, float(s)))
+        except ValueError:
+            pass
+        try:
+            dt = email.utils.parsedate_to_datetime(s)
+            if dt is not None:
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=datetime.timezone.utc)
+                delta = (dt - datetime.datetime.now(datetime.timezone.utc)).total_seconds()
+                return max(0.0, min(30.0, delta))
+        except (TypeError, ValueError, OverflowError):
+            pass
+    return min(30.0, fallback)
+
+
+def _http_request_with_retry(
+    url: str,
+    reader: Callable[[Any], Any],
+    *,
+    headers: dict[str, str],
+    timeout: int,
+    retries: int,
+    on_error: Callable[[], None] | None = None,
+) -> Any:
+    """Shared HTTP(S)/FTP retry/backoff wrapper handling 4xx fail-fast, Retry-After, and HTTPException."""
     last_err: Exception | None = None
     for attempt in range(1, retries + 1):
-        req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+        req = urllib.request.Request(url, headers=headers)
         try:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
-                return resp.read()
+                return reader(resp)
         except urllib.error.HTTPError as exc:
+            if on_error is not None:
+                on_error()
             last_err = exc
-            if exc.code == 404 or (400 <= exc.code < 500 and exc.code != 429):
+            if 400 <= exc.code < 500 and exc.code != 429:
                 raise
-            wait = min(30.0, float(exc.headers.get("Retry-After", 0) or 0) or (2.0**attempt))
             if attempt < retries:
-                time.sleep(wait)
-        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+                time.sleep(_parse_retry_after_seconds(exc.headers, 2.0**attempt))
+        except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError) as exc:
+            if on_error is not None:
+                on_error()
             last_err = exc
             if attempt < retries:
                 time.sleep(min(20.0, 2.0**attempt))
     assert last_err is not None
     raise last_err
+
+
+def _http_get_bytes(url: str, *, timeout: int = 60, retries: int = 4) -> bytes:
+    """Download bytes from an HTTP(S)/FTP URL with retry and backoff on transient failures."""
+    return _http_request_with_retry(
+        url,
+        lambda resp: resp.read(),
+        headers={"User-Agent": USER_AGENT},
+        timeout=timeout,
+        retries=retries,
+    )
 
 
 # Audited, cryptographically pinned fallbacks for sunset upstream dynamic-archive
@@ -1010,43 +993,31 @@ def _sanitize_git_attributes(repo_dir: Path) -> None:
 
 def _http_download_to_file(url: str, dest: Path, *, timeout: int = 45, retries: int = 3) -> None:
     """Stream an HTTP(S)/FTP URL atomically to `dest` with truncation check and retry/backoff."""
-    last_err: Exception | None = None
-    for attempt in range(1, retries + 1):
-        req = urllib.request.Request(
-            url,
-            headers={"User-Agent": USER_AGENT, "Accept-Encoding": "identity"},
-        )
-        tmp_path = dest.parent / f".{dest.name}.part.{os.getpid()}.{threading.get_ident()}"
-        try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp, tmp_path.open("wb") as out:
-                raw_len = resp.headers.get("Content-Length") if hasattr(resp, "headers") and resp.headers else None
-                expected_len = int(raw_len.strip()) if raw_len and raw_len.strip().isdigit() else None
-                written = 0
-                while True:
-                    chunk = resp.read(1024 * 1024)
-                    if not chunk:
-                        break
-                    out.write(chunk)
-                    written += len(chunk)
-                if expected_len is not None and written != expected_len:
-                    raise http.client.IncompleteRead(b"", expected_len - written)
-            os.replace(tmp_path, dest)
-            return
-        except urllib.error.HTTPError as exc:
-            tmp_path.unlink(missing_ok=True)
-            last_err = exc
-            if exc.code == 404 or (400 <= exc.code < 500 and exc.code != 429):
-                raise
-            wait = min(30.0, float(exc.headers.get("Retry-After", 0) or 0) or (2.0**attempt))
-            if attempt < retries:
-                time.sleep(wait)
-        except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError) as exc:
-            tmp_path.unlink(missing_ok=True)
-            last_err = exc
-            if attempt < retries:
-                time.sleep(min(20.0, 2.0**attempt))
-    assert last_err is not None
-    raise last_err
+    tmp_path = dest.parent / f".{dest.name}.part.{os.getpid()}.{threading.get_ident()}"
+
+    def _stream(resp: Any) -> None:
+        with tmp_path.open("wb") as out:
+            raw_len = resp.headers.get("Content-Length") if hasattr(resp, "headers") and resp.headers else None
+            expected_len = int(raw_len.strip()) if raw_len and raw_len.strip().isdigit() else None
+            written = 0
+            while True:
+                chunk = resp.read(1024 * 1024)
+                if not chunk:
+                    break
+                out.write(chunk)
+                written += len(chunk)
+            if expected_len is not None and written != expected_len:
+                raise http.client.IncompleteRead(b"", expected_len - written)
+        os.replace(tmp_path, dest)
+
+    _http_request_with_retry(
+        url,
+        _stream,
+        headers={"User-Agent": USER_AGENT, "Accept-Encoding": "identity"},
+        timeout=timeout,
+        retries=retries,
+        on_error=lambda: tmp_path.unlink(missing_ok=True),
+    )
 
 
 def _fallback_urls_for(url: str) -> list[str]:
@@ -1145,7 +1116,7 @@ class ArchSourceCollector:
         self._vcs_locks: dict[str, threading.Lock] = {}
         self._vcs_locks_guard = threading.Lock()
         self._host_semaphores: dict[str, threading.Semaphore] = {}
-        self._sources_tar_cache: dict[tuple[str, str], Path | None] = {}
+        self._sources_tar_cache: dict[tuple[str, str], tuple[Path, str] | None] = {}
         self._sources_tar_lock = threading.Lock()
 
     def _get_host_semaphore(self, url: str) -> threading.Semaphore:
@@ -1167,7 +1138,7 @@ class ArchSourceCollector:
             return lock
 
     def ensure_alarm_repo(self) -> Path:
-        """Clone (blobless) or open the `archlinuxarm/PKGBUILDs` git repository once."""
+        """Clone (blobless), refresh cached persistent clones, or open `archlinuxarm/PKGBUILDs` once."""
         with self._alarm_lock:
             if self._alarm_git_dir is not None:
                 return self._alarm_git_dir
@@ -1188,6 +1159,33 @@ class ArchSourceCollector:
                             self.alarm_repo_spec,
                             str(repo_dir),
                         ],
+                        check=True,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                    )
+                else:
+                    # Refresh persistent --work-dir cache so HEAD and _alarm_index never go stale.
+                    subprocess.run(
+                        ["git", "-C", str(repo_dir), "fetch", "--filter=blob:none", "--prune", "origin"],
+                        check=True,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                    )
+                    sym = subprocess.run(
+                        ["git", "-C", str(repo_dir), "symbolic-ref", "-q", "refs/remotes/origin/HEAD"],
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    ref_target = sym.stdout.strip() if sym.returncode == 0 and sym.stdout.strip() else "FETCH_HEAD"
+                    if ref_target.startswith("-"):
+                        raise SourceCollectionError(f"unsafe ALARM symbolic-ref: {ref_target!r}")
+                    new_sha = subprocess.check_output(
+                        ["git", "-C", str(repo_dir), "rev-parse", "--verify", ref_target],
+                        text=True,
+                    ).strip()
+                    subprocess.run(
+                        ["git", "-C", str(repo_dir), "update-ref", "HEAD", new_sha],
                         check=True,
                         stdout=subprocess.PIPE,
                         stderr=subprocess.PIPE,
@@ -1315,7 +1313,7 @@ class ArchSourceCollector:
             )
         depth = len(PurePosixPath(rel_path).parts)
         with tarfile.open(fileobj=io.BytesIO(archive_bytes), mode="r:") as tf:
-            _safe_extract_tar(tf, dest_dir, strip_components=depth, allow_symlinks=True)
+            _safe_extract_tar(tf, dest_dir, strip_components=depth)
 
     def _resolve_gitlab_recipe(
         self,
@@ -1336,11 +1334,11 @@ class ArchSourceCollector:
             if exc.code == 404:
                 return None
             raise SourceCollectionError(f"GitLab fetch failed for {pkgbase}={version} ({url}): HTTP {exc.code}") from exc
-        except Exception as exc:
+        except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError) as exc:
             raise SourceCollectionError(f"GitLab fetch failed for {pkgbase}={version} ({url}): {exc}") from exc
 
         with tarfile.open(fileobj=io.BytesIO(archive_bytes), mode="r:gz") as tf:
-            _safe_extract_tar(tf, dest_dir, strip_components=1, allow_symlinks=True)
+            _safe_extract_tar(tf, dest_dir, strip_components=1)
 
         pb_path = dest_dir / "PKGBUILD"
         if not pb_path.is_file():
@@ -1353,8 +1351,12 @@ class ArchSourceCollector:
             )
         return tag, url, parsed
 
-    def _fetch_official_sources_archive(self, pkgbase: str, version: str) -> Path | None:
-        """Download and cache an official `sources.archlinux.org` `.src.tar.gz` if available."""
+    def _fetch_official_sources_archive(self, pkgbase: str, version: str) -> tuple[Path, str] | None:
+        """Download and cache an official `sources.archlinux.org` `.src.tar.gz` if available.
+
+        Returns `(local_cache_path, remote_filename)` so provenance metadata records the exact
+        downloaded remote filename (preserving `:` or epoch-stripped naming).
+        """
         key = (pkgbase, version)
         with self._sources_tar_lock:
             if key in self._sources_tar_cache:
@@ -1367,37 +1369,33 @@ class ArchSourceCollector:
 
         cache_dir = self.work_dir / "arch-sources-cache"
         cache_dir.mkdir(parents=True, exist_ok=True)
-        found: Path | None = None
+        found: tuple[Path, str] | None = None
         for fname in candidates:
             url = f"{self.sources_base_url}/{quote(fname, safe='')}"
             target = cache_dir / f"{pkgbase}-{safe_version_slug(version)}.src.tar.gz"
             try:
                 self._http_download_file(url, target)
-            except urllib.error.HTTPError as exc:
-                if exc.code == 404:
-                    continue
-                target.unlink(missing_ok=True)
-                continue
-            except Exception:
+            except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError):
                 target.unlink(missing_ok=True)
                 continue
 
-            # Verify inner PKGBUILD matches exact (pkgbase, version).
+            # Verify inner PKGBUILD matches exact (pkgbase, version); let SourceCollectionError
+            # (e.g. path traversal or malicious PKGBUILD) propagate fail-closed.
             try:
                 with tempfile.TemporaryDirectory(prefix="hp-srcchk-") as td:
                     chk_dir = Path(td)
                     with tarfile.open(target, mode="r:gz") as tf:
-                        _safe_extract_tar(tf, chk_dir, strip_components=1, allow_symlinks=True)
+                        _safe_extract_tar(tf, chk_dir, strip_components=1)
                     pb = chk_dir / "PKGBUILD"
                     if not pb.is_file():
                         target.unlink(missing_ok=True)
                         continue
                     parsed = parse_pkgbuild(pb.read_text(encoding="utf-8", errors="replace"), label=fname)
                     if parsed.pkgbase == pkgbase and parsed.full_version == version:
-                        found = target
+                        found = (target, fname)
                         break
                     target.unlink(missing_ok=True)
-            except Exception:
+            except (tarfile.TarError, EOFError, OSError):
                 target.unlink(missing_ok=True)
                 continue
 
@@ -1423,12 +1421,19 @@ class ArchSourceCollector:
             _sanitize_git_attributes(repo_dir)
         return repo_dir, lock
 
-    def _run_git_fetch_with_retry(self, cmd: list[str], base_url: str, *, retries: int = 4) -> subprocess.CompletedProcess[str]:
+    def _run_vcs_net_with_retry(
+        self,
+        cmd: list[str],
+        base_url: str,
+        *,
+        retries: int = 4,
+        env: dict[str, str] | None = None,
+    ) -> subprocess.CompletedProcess[str]:
         sem = self._get_host_semaphore(base_url)
         last_proc: subprocess.CompletedProcess[str] | None = None
         for attempt in range(1, retries + 1):
             with sem:
-                proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+                proc = subprocess.run(cmd, env=env, capture_output=True, text=True, check=False)
             last_proc = proc
             if proc.returncode == 0:
                 return proc
@@ -1451,44 +1456,54 @@ class ArchSourceCollector:
         allow_git_proto_fallback: bool = False,
     ) -> str:
         """Fetch an exact git tag or commit into the bare cache repo; return verified object ref."""
+        if not frag_val or frag_val.startswith("-"):
+            raise SourceCollectionError(f"unsafe git ref {frag_val!r} for {context}")
+        if frag_kind == "commit" and not HEX_COMMIT_RE.fullmatch(frag_val):
+            raise SourceCollectionError(f"invalid git commit {frag_val!r} for {context}")
+        if frag_kind not in ("tag", "commit"):
+            raise SourceCollectionError(f"unsupported git ref kind {frag_kind!r} for {context}")
+
         remotes: list[str] = ["origin"]
         if allow_git_proto_fallback and base_url.startswith("https://"):
             remotes.append("git://" + base_url[len("https://") :])
 
-        with lock:
-            if frag_kind == "tag":
-                ref_name = f"refs/tags/{frag_val}"
-                has_ref = subprocess.run(
-                    ["git", "-C", str(repo_dir), "rev-parse", "--verify", "--quiet", f"{ref_name}^{{commit}}"],
-                    capture_output=True,
-                    check=False,
-                )
-                if has_ref.returncode != 0:
-                    fetched = False
-                    last_err = ""
-                    for remote in remotes:
-                        attempts = [
-                            ["git", "-C", str(repo_dir), "fetch", "--no-tags", "--depth=1", remote, f"{ref_name}:{ref_name}"],
-                            ["git", "-C", str(repo_dir), "fetch", "--no-tags", remote, f"{ref_name}:{ref_name}"],
-                            ["git", "-C", str(repo_dir), "fetch", "--tags", remote],
-                        ]
-                        for cmd in attempts:
-                            p = self._run_git_fetch_with_retry(cmd, base_url or remote)
-                            if p.returncode == 0:
-                                chk = subprocess.run(
-                                    ["git", "-C", str(repo_dir), "rev-parse", "--verify", "--quiet", f"{ref_name}^{{commit}}"],
-                                    capture_output=True,
-                                    check=False,
-                                )
-                                if chk.returncode == 0:
-                                    fetched = True
-                                    break
-                            last_err = p.stderr.strip()
-                        if fetched:
-                            break
-                    if not fetched:
-                        raise SourceCollectionError(f"git tag fetch failed for {context} ({frag_val}): {last_err}")
+        if frag_kind == "tag":
+            ref_name = f"refs/tags/{frag_val}"
+            check_cmd = ["git", "-C", str(repo_dir), "rev-parse", "--verify", "--quiet", f"{ref_name}^{{commit}}"]
 
+            def _attempts_for(remote: str) -> list[list[str]]:
+                return [
+                    ["git", "-C", str(repo_dir), "fetch", "--no-tags", "--depth=1", "--", remote, f"{ref_name}:{ref_name}"],
+                    ["git", "-C", str(repo_dir), "fetch", "--no-tags", "--", remote, f"{ref_name}:{ref_name}"],
+                    ["git", "-C", str(repo_dir), "fetch", "--tags", "--", remote],
+                ]
+        else:
+            check_cmd = ["git", "-C", str(repo_dir), "cat-file", "-e", f"{frag_val}^{{commit}}"]
+
+            def _attempts_for(remote: str) -> list[list[str]]:
+                return [
+                    ["git", "-C", str(repo_dir), "fetch", "--no-tags", "--depth=1", "--", remote, frag_val],
+                    ["git", "-C", str(repo_dir), "fetch", "--no-tags", "--", remote, frag_val],
+                    ["git", "-C", str(repo_dir), "fetch", "--tags", "--", remote, "+refs/heads/*:refs/remotes/origin/*"],
+                ]
+
+        with lock:
+            if subprocess.run(check_cmd, capture_output=True, check=False).returncode != 0:
+                fetched = False
+                last_err = ""
+                for remote in remotes:
+                    for cmd in _attempts_for(remote):
+                        p = self._run_vcs_net_with_retry(cmd, base_url or remote)
+                        if p.returncode == 0 and subprocess.run(check_cmd, capture_output=True, check=False).returncode == 0:
+                            fetched = True
+                            break
+                        last_err = p.stderr.strip()
+                    if fetched:
+                        break
+                if not fetched:
+                    raise SourceCollectionError(f"git {frag_kind} fetch failed for {context} ({frag_val}): {last_err}")
+
+            if frag_kind == "tag":
                 # Anti-forgery check matching makepkg's git.sh.
                 tag_check = subprocess.check_output(
                     ["git", "-C", str(repo_dir), "tag", "-l", "--format=%(tag)", "--", frag_val],
@@ -1496,50 +1511,70 @@ class ArchSourceCollector:
                 ).strip()
                 if tag_check and tag_check != frag_val:
                     raise SourceCollectionError(f"forged git tag for {context}: expected {frag_val!r}, got {tag_check!r}")
-                subprocess.run(
-                    ["git", "-C", str(repo_dir), "rev-parse", "--verify", "--quiet", f"{ref_name}^{{commit}}"],
-                    check=True,
-                    capture_output=True,
-                )
                 return ref_name
 
-            if frag_kind == "commit":
-                has_obj = subprocess.run(
-                    ["git", "-C", str(repo_dir), "cat-file", "-e", f"{frag_val}^{{commit}}"],
-                    capture_output=True,
-                    check=False,
-                )
-                if has_obj.returncode != 0:
-                    fetched = False
-                    last_err = ""
-                    for remote in remotes:
-                        attempts = [
-                            ["git", "-C", str(repo_dir), "fetch", "--no-tags", "--depth=1", remote, frag_val],
-                            ["git", "-C", str(repo_dir), "fetch", "--no-tags", remote, frag_val],
-                            ["git", "-C", str(repo_dir), "fetch", "--tags", remote, "+refs/heads/*:refs/remotes/origin/*"],
-                        ]
-                        for cmd in attempts:
-                            p = self._run_git_fetch_with_retry(cmd, base_url or remote)
-                            if p.returncode == 0:
-                                chk = subprocess.run(
-                                    ["git", "-C", str(repo_dir), "cat-file", "-e", f"{frag_val}^{{commit}}"],
-                                    capture_output=True,
-                                    check=False,
-                                )
-                                if chk.returncode == 0:
-                                    fetched = True
-                                    break
-                            last_err = p.stderr.strip()
-                        if fetched:
-                            break
-                    if not fetched:
-                        raise SourceCollectionError(f"git commit fetch failed for {context} ({frag_val}): {last_err}")
-                return subprocess.check_output(
-                    ["git", "-C", str(repo_dir), "rev-parse", f"{frag_val}^{{commit}}"],
-                    text=True,
-                ).strip()
+            return subprocess.check_output(
+                ["git", "-C", str(repo_dir), "rev-parse", "--verify", f"{frag_val}^{{commit}}"],
+                text=True,
+            ).strip()
 
-            raise SourceCollectionError(f"unsupported git ref kind {frag_kind!r} for {context}")
+    @staticmethod
+    def _stream_archive_to_zst(
+        vcs_cmd: list[str],
+        out_zst: Path,
+        algos: set[str],
+        *,
+        env: dict[str, str],
+        label: str,
+    ) -> dict[str, str]:
+        """Stream uncompressed tar from `vcs_cmd` while hashing raw tar bytes and compressing to zst."""
+        hashers = {algo: hashlib.new(algo) for algo in algos}
+        tmp_zst = out_zst.parent / f".{out_zst.name}.part.{os.getpid()}.{threading.get_ident()}"
+        vcs_proc = subprocess.Popen(vcs_cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        zstd_proc = subprocess.Popen(
+            ["zstd", "-q", "-T0", "-o", str(tmp_zst)],
+            stdin=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        assert vcs_proc.stdout is not None and zstd_proc.stdin is not None
+        try:
+            while True:
+                chunk = vcs_proc.stdout.read(1024 * 1024)
+                if not chunk:
+                    break
+                for h in hashers.values():
+                    h.update(chunk)
+                zstd_proc.stdin.write(chunk)
+            zstd_proc.stdin.close()
+            vcs_err = vcs_proc.stderr.read().decode("utf-8", errors="replace") if vcs_proc.stderr else ""
+            zstd_err = zstd_proc.stderr.read().decode("utf-8", errors="replace") if zstd_proc.stderr else ""
+            vcs_rc = vcs_proc.wait()
+            zstd_rc = zstd_proc.wait()
+            if vcs_rc != 0:
+                raise SourceCollectionError(f"{label} failed: {vcs_err.strip()}")
+            if zstd_rc != 0:
+                raise SourceCollectionError(f"zstd compression failed for {out_zst.name}: {zstd_err.strip()}")
+            os.replace(tmp_zst, out_zst)
+        except Exception:
+            tmp_zst.unlink(missing_ok=True)
+            for proc in (vcs_proc, zstd_proc):
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+                try:
+                    proc.wait(timeout=5)
+                except (OSError, subprocess.TimeoutExpired):
+                    pass
+            raise
+        finally:
+            for stream in (vcs_proc.stdout, vcs_proc.stderr, zstd_proc.stdin, zstd_proc.stderr):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
+        return {algo: h.hexdigest() for algo, h in hashers.items()}
 
     def _archive_and_hash_git(
         self,
@@ -1554,70 +1589,25 @@ class ArchSourceCollector:
         """Run `git -c core.abbrev=no archive --format tar <ref>`, hash raw tar bytes, compress to zst,
         and inspect any `.gitmodules` + `160000 commit` gitlink entries.
         """
-        hashers = {algo: hashlib.new(algo) for algo in algos}
-        tmp_zst = out_zst.parent / f".{out_zst.name}.part.{os.getpid()}.{threading.get_ident()}"
+        if not ref or ref.startswith("-"):
+            raise SourceCollectionError(f"unsafe git archive ref: {ref!r}")
         git_cmd = ["git", "-c", "core.abbrev=no", "-C", str(repo_dir), "archive", "--format", "tar"]
         if prefix:
             git_cmd.append(f"--prefix={prefix}")
-        git_cmd.append(ref)
+        git_cmd.extend([ref, "--"])
 
         with lock:
             _sanitize_git_attributes(repo_dir)
-            git_proc = subprocess.Popen(
-                git_cmd,
-                env=_clean_git_env(),
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
+            digests = self._stream_archive_to_zst(
+                git_cmd, out_zst, algos, env=_clean_git_env(), label=f"git archive ({ref})"
             )
-            zstd_proc = subprocess.Popen(
-                ["zstd", "-q", "-T0", "-o", str(tmp_zst)],
-                stdin=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-            )
-            assert git_proc.stdout is not None and zstd_proc.stdin is not None
-            try:
-                while True:
-                    chunk = git_proc.stdout.read(1024 * 1024)
-                    if not chunk:
-                        break
-                    for h in hashers.values():
-                        h.update(chunk)
-                    zstd_proc.stdin.write(chunk)
-                zstd_proc.stdin.close()
-                git_err = git_proc.stderr.read().decode("utf-8", errors="replace") if git_proc.stderr else ""
-                zstd_err = zstd_proc.stderr.read().decode("utf-8", errors="replace") if zstd_proc.stderr else ""
-                git_rc = git_proc.wait()
-                zstd_rc = zstd_proc.wait()
-                if git_rc != 0:
-                    raise SourceCollectionError(f"git archive failed for {ref}: {git_err.strip()}")
-                if zstd_rc != 0:
-                    raise SourceCollectionError(f"zstd compression failed for {out_zst.name}: {zstd_err.strip()}")
-                os.replace(tmp_zst, out_zst)
-            except Exception:
-                tmp_zst.unlink(missing_ok=True)
-                try:
-                    git_proc.kill()
-                except OSError:
-                    pass
-                try:
-                    zstd_proc.kill()
-                except OSError:
-                    pass
-                raise
-            finally:
-                for stream in (git_proc.stdout, git_proc.stderr, zstd_proc.stdin, zstd_proc.stderr):
-                    if stream is not None:
-                        try:
-                            stream.close()
-                        except OSError:
-                            pass
 
             # Collect pinned gitlink submodules (`160000 commit <sha> <path>`) + `.gitmodules`,
             # as well as GNU bootstrap's pinned `GNULIB_REVISION=<40-char-sha>` in `bootstrap.conf`
             # (used by GNU packages like inetutils when gnulib is supplied via `GNULIB_REFDIR`).
             submodules: list[dict[str, str]] = []
             ls_out = subprocess.check_output(
-                ["git", "-C", str(repo_dir), "ls-tree", "-r", ref],
+                ["git", "-C", str(repo_dir), "ls-tree", "-r", ref, "--"],
                 text=True,
                 errors="replace",
             )
@@ -1680,25 +1670,7 @@ class ArchSourceCollector:
                             }
                         )
 
-        return {algo: h.hexdigest() for algo, h in hashers.items()}, submodules
-
-    def _run_hg_net_with_retry(
-        self, cmd: list[str], base_url: str, *, retries: int = 4
-    ) -> subprocess.CompletedProcess[str]:
-        sem = self._get_host_semaphore(base_url)
-        last_proc: subprocess.CompletedProcess[str] | None = None
-        for attempt in range(1, retries + 1):
-            with sem:
-                proc = subprocess.run(cmd, env=_clean_hg_env(), capture_output=True, text=True, check=False)
-            last_proc = proc
-            if proc.returncode == 0:
-                return proc
-            if attempt < retries and TRANSIENT_GIT_ERR_RE.search(proc.stderr):
-                time.sleep(min(30.0, 2.5**attempt))
-                continue
-            return proc
-        assert last_proc is not None
-        return last_proc
+        return digests, submodules
 
     def _archive_and_hash_hg(
         self,
@@ -1720,7 +1692,7 @@ class ArchSourceCollector:
             raise SourceCollectionError(
                 f"mercurial (`hg`) is required to archive hg+ source for {context} ({base_url})"
             )
-        if frag_kind not in ("tag", "revision") or not frag_val:
+        if frag_kind not in ("tag", "revision") or not frag_val or frag_val.startswith("-"):
             raise SourceCollectionError(f"hg+ source for {context} must pin #tag= or #revision= (got {frag_kind!r})")
 
         key = f"hg:{base_url}:{dest_name}"
@@ -1728,77 +1700,39 @@ class ArchSourceCollector:
         cache_root = self.work_dir / "hg-cache" / hashlib.sha256(base_url.encode("utf-8")).hexdigest()[:24]
         cache_root.mkdir(parents=True, exist_ok=True)
         repo_dir = cache_root / dest_name
-        hashers = {algo: hashlib.new(algo) for algo in algos}
-        tmp_zst = out_zst.parent / f".{out_zst.name}.part.{os.getpid()}.{threading.get_ident()}"
+        hg_env = _clean_hg_env()
 
         with lock:
             if not (repo_dir / ".hg").is_dir():
-                p = self._run_hg_net_with_retry([hg_bin, "clone", "-U", "--", base_url, str(repo_dir)], base_url)
+                p = self._run_vcs_net_with_retry(
+                    [hg_bin, "clone", "-U", "--", base_url, str(repo_dir)], base_url, env=hg_env
+                )
                 if p.returncode != 0:
                     raise SourceCollectionError(f"hg clone failed for {context} ({base_url}): {p.stderr.strip()}")
             else:
                 chk = subprocess.run(
                     [hg_bin, "--repository", str(repo_dir), "log", "-r", frag_val, "--template", "{node}"],
-                    env=_clean_hg_env(),
+                    env=hg_env,
                     capture_output=True,
                     text=True,
                     check=False,
                 )
                 if chk.returncode != 0:
-                    p = self._run_hg_net_with_retry(
-                        [hg_bin, "--repository", str(repo_dir), "pull", "--", base_url], base_url
+                    p = self._run_vcs_net_with_retry(
+                        [hg_bin, "--repository", str(repo_dir), "pull", "--", base_url], base_url, env=hg_env
                     )
                     if p.returncode != 0:
                         raise SourceCollectionError(f"hg pull failed for {context} ({base_url}): {p.stderr.strip()}")
 
-            hg_proc = subprocess.Popen(
-                [hg_bin, "--repository", str(repo_dir), "archive", "--type", "tar", "--rev", frag_val, "-"],
-                env=_clean_hg_env(),
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
+            digests = self._stream_archive_to_zst(
+                [hg_bin, "--repository", str(repo_dir), "archive", "--type", "tar", "--rev", frag_val, "--", "-"],
+                out_zst,
+                algos,
+                env=hg_env,
+                label=f"hg archive ({context})",
             )
-            zstd_proc = subprocess.Popen(
-                ["zstd", "-q", "-T0", "-o", str(tmp_zst)],
-                stdin=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-            )
-            assert hg_proc.stdout is not None and zstd_proc.stdin is not None
-            try:
-                while True:
-                    chunk = hg_proc.stdout.read(1024 * 1024)
-                    if not chunk:
-                        break
-                    for h in hashers.values():
-                        h.update(chunk)
-                    zstd_proc.stdin.write(chunk)
-                zstd_proc.stdin.close()
-                hg_err = hg_proc.stderr.read().decode("utf-8", errors="replace") if hg_proc.stderr else ""
-                zstd_err = zstd_proc.stderr.read().decode("utf-8", errors="replace") if zstd_proc.stderr else ""
-                if hg_proc.wait() != 0:
-                    raise SourceCollectionError(f"hg archive failed for {context}: {hg_err.strip()}")
-                if zstd_proc.wait() != 0:
-                    raise SourceCollectionError(f"zstd compression failed for {out_zst.name}: {zstd_err.strip()}")
-                os.replace(tmp_zst, out_zst)
-            except Exception:
-                tmp_zst.unlink(missing_ok=True)
-                try:
-                    hg_proc.kill()
-                except OSError:
-                    pass
-                try:
-                    zstd_proc.kill()
-                except OSError:
-                    pass
-                raise
-            finally:
-                for stream in (hg_proc.stdout, hg_proc.stderr, zstd_proc.stdin, zstd_proc.stderr):
-                    if stream is not None:
-                        try:
-                            stream.close()
-                        except OSError:
-                            pass
 
-        return {algo: h.hexdigest() for algo, h in hashers.items()}, hg_bin
+        return digests, hg_bin
 
     def _match_submodule_commit(
         self,
@@ -1858,6 +1792,49 @@ class ArchSourceCollector:
 
         return None
 
+    @staticmethod
+    def _finalize_archived_package(
+        *,
+        pkgbase: str,
+        version: str,
+        safe_dir: str,
+        classification: str,
+        origin: str,
+        origin_ref: str,
+        origin_url: str,
+        pkg_stage: Path,
+        binaries: tuple[str, ...],
+        licenses: tuple[str, ...],
+        files: list[dict[str, Any]],
+    ) -> ArchivedPackageResult:
+        meta = {
+            "pkgbase": pkgbase,
+            "version": version,
+            "classification": classification,
+            "origin": origin,
+            "origin_ref": origin_ref,
+            "origin_url": origin_url,
+            "binaries": list(binaries),
+            "licenses": list(licenses),
+            "files": files,
+        }
+        (pkg_stage / "SOURCE-METADATA.json").write_text(
+            json.dumps(meta, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+        )
+        return ArchivedPackageResult(
+            pkgbase=pkgbase,
+            version=version,
+            safe_dir_name=safe_dir,
+            classification=classification,
+            origin=origin,
+            origin_ref=origin_ref,
+            origin_url=origin_url,
+            stage_dir=pkg_stage,
+            binaries=binaries,
+            licenses=licenses,
+            files=files,
+        )
+
     def collect_package(
         self,
         pkgbase: str,
@@ -1896,29 +1873,15 @@ class ArchSourceCollector:
                 "sha256": sha256_file(dest_file),
                 "source_kind": "local-allsource",
             }
-            meta = {
-                "pkgbase": pkgbase,
-                "version": version,
-                "classification": classification,
-                "origin": "local",
-                "origin_ref": local_match.name,
-                "origin_url": "local",
-                "binaries": list(binaries),
-                "licenses": list(licenses),
-                "files": [file_entry],
-            }
-            (pkg_stage / "SOURCE-METADATA.json").write_text(
-                json.dumps(meta, indent=2, sort_keys=True) + "\n", encoding="utf-8"
-            )
-            return ArchivedPackageResult(
+            return self._finalize_archived_package(
                 pkgbase=pkgbase,
                 version=version,
-                safe_dir_name=safe_dir,
+                safe_dir=safe_dir,
                 classification=classification,
                 origin="local",
                 origin_ref=local_match.name,
                 origin_url="local",
-                stage_dir=pkg_stage,
+                pkg_stage=pkg_stage,
                 binaries=binaries,
                 licenses=licenses,
                 files=[file_entry],
@@ -1930,7 +1893,6 @@ class ArchSourceCollector:
         origin_ref = ""
         origin_url = ""
         parsed: ParsedPkgbuild | None = None
-        official_src_tar: Path | None = None
 
         alarm_res = self._resolve_alarm_recipe(pkgbase, version, repo_hint, pkg_stage)
         if alarm_res is not None:
@@ -1946,24 +1908,27 @@ class ArchSourceCollector:
                 origin_ref = tag
                 origin_url = gl_url
             else:
-                official_src_tar = self._fetch_official_sources_archive(pkgbase, version)
-                if official_src_tar is None:
+                official_res = self._fetch_official_sources_archive(pkgbase, version)
+                if official_res is None:
                     raise SourceCollectionError(
                         f"could not resolve exact recipe for {pkgbase}={version} from ALARM, Arch GitLab, "
                         f"or sources.archlinux.org"
                     )
+                official_src_tar, official_remote_name = official_res
                 with tarfile.open(official_src_tar, mode="r:gz") as tf:
-                    _safe_extract_tar(tf, pkg_stage, strip_components=1, allow_symlinks=True)
+                    _safe_extract_tar(tf, pkg_stage, strip_components=1)
                 pb_path = pkg_stage / "PKGBUILD"
-                parsed = parse_pkgbuild(pb_path.read_text(encoding="utf-8", errors="replace"), label=official_src_tar.name)
+                parsed = parse_pkgbuild(
+                    pb_path.read_text(encoding="utf-8", errors="replace"), label=official_remote_name
+                )
                 if parsed.pkgbase != pkgbase or parsed.full_version != version:
                     raise SourceCollectionError(
-                        f"official source archive {official_src_tar.name} mismatch: "
+                        f"official source archive {official_remote_name} mismatch: "
                         f"got {parsed.pkgbase}={parsed.full_version}, expected {pkgbase}={version}"
                     )
                 origin = "sources.archlinux.org"
-                origin_ref = official_src_tar.name
-                origin_url = f"{self.sources_base_url}/{quote(official_src_tar.name, safe='')}"
+                origin_ref = official_remote_name
+                origin_url = f"{self.sources_base_url}/{quote(official_remote_name, safe='')}"
 
         assert parsed is not None
         source_entries = parse_source_entries(parsed, allow_local_vcs=self.allow_local_vcs)
@@ -1975,12 +1940,15 @@ class ArchSourceCollector:
         for entry in source_entries:
             context = f"{pkgbase}={version} ({entry.dest})"
             if entry.kind == "local":
-                fpath = (pkg_stage / entry.dest).resolve()
+                raw_path = pkg_stage / entry.dest
+                if raw_path.is_symlink():
+                    raise SourceCollectionError(f"local source must not be a symlink: {context}")
+                fpath = raw_path.resolve()
                 try:
                     fpath.relative_to(pkg_stage.resolve())
                 except ValueError as exc:
                     raise SourceCollectionError(f"local source escapes recipe dir: {context}") from exc
-                if not fpath.is_file() or fpath.is_symlink():
+                if not fpath.is_file():
                     raise SourceCollectionError(f"missing local source file {entry.dest!r} in {context}")
                 if entry.checksums:
                     digests = compute_file_digests(fpath, set(entry.checksums) | {"sha256"})
@@ -2125,55 +2093,66 @@ class ArchSourceCollector:
                     }
                 )
 
-        # Pass 2: bare `git+` sources (pinned via parent repo's `160000 commit` gitlink
-        # or GNU bootstrap's `bootstrap.conf:GNULIB_REVISION`).
-        for entry in bare_git_entries:
-            context = f"{pkgbase}={version} (submodule {entry.dest})"
-            sub = self._match_submodule_commit(entry, discovered_submodules, parsed.raw_text)
-            if sub is None or not HEX40_RE.fullmatch(sub["commit"]):
+        # Pass 2: fixed-point resolution of bare `git+` sources (pinned via parent repo's
+        # `160000 commit` gitlink or GNU bootstrap's `bootstrap.conf:GNULIB_REVISION`) so
+        # nested submodules resolve cleanly regardless of declaration order in `source=()`.
+        pending_bare = list(bare_git_entries)
+        while pending_bare:
+            still_pending: list[SourceEntry] = []
+            made_progress = False
+            for entry in pending_bare:
+                context = f"{pkgbase}={version} (submodule {entry.dest})"
+                sub = self._match_submodule_commit(entry, discovered_submodules, parsed.raw_text)
+                if sub is None or not HEX40_RE.fullmatch(sub["commit"]):
+                    still_pending.append(entry)
+                    continue
+                made_progress = True
+                sub_commit = sub["commit"]
+                out_name = f"{entry.dest}-{sub_commit[:12]}.tar.zst"
+                out_path = pkg_stage / out_name
+                bundled_git = pkg_stage / entry.dest
+                sub_algos = set(entry.checksums)
+                if bundled_git.is_dir() and (bundled_git / "HEAD").is_file():
+                    sub_digests, nested_subs = self._archive_and_hash_git(
+                        bundled_git, threading.Lock(), sub_commit, out_path, sub_algos
+                    )
+                    shutil.rmtree(bundled_git)
+                else:
+                    repo_dir, lock = self._ensure_bare_git_repo(entry.vcs_base_url)
+                    ref = self._fetch_git_ref(
+                        repo_dir,
+                        lock,
+                        "commit",
+                        sub_commit,
+                        context,
+                        base_url=entry.vcs_base_url,
+                        allow_git_proto_fallback=True,
+                    )
+                    sub_digests, nested_subs = self._archive_and_hash_git(repo_dir, lock, ref, out_path, sub_algos)
+                if entry.checksums:
+                    _verify_checksums(sub_digests, entry.checksums, context)
+                discovered_submodules.extend(nested_subs)
+                out_path.chmod(0o644)
+                verified_files.append(
+                    {
+                        "filename": out_name,
+                        "size": out_path.stat().st_size,
+                        "sha256": sha256_file(out_path),
+                        "source_kind": "git-submodule-archive",
+                        "url": entry.vcs_base_url,
+                        "submodule_path": sub["path"],
+                        "commit": sub_commit,
+                        "pin_source": sub.get("pin_source", "gitlink"),
+                        **({"verified_checksums": entry.checksums} if entry.checksums else {}),
+                    }
+                )
+            if not made_progress:
+                unresolved = still_pending[0]
                 raise SourceCollectionError(
-                    f"bare git+ source {entry.raw!r} in {pkgbase}={version} could not be matched to a pinned "
+                    f"bare git+ source {unresolved.raw!r} in {pkgbase}={version} could not be matched to a pinned "
                     f"parent gitlink or bootstrap.conf commit; refusing floating HEAD"
                 )
-            sub_commit = sub["commit"]
-            out_name = f"{entry.dest}-{sub_commit[:12]}.tar.zst"
-            out_path = pkg_stage / out_name
-            bundled_git = pkg_stage / entry.dest
-            sub_algos = set(entry.checksums)
-            if bundled_git.is_dir() and (bundled_git / "HEAD").is_file():
-                sub_digests, nested_subs = self._archive_and_hash_git(
-                    bundled_git, threading.Lock(), sub_commit, out_path, sub_algos
-                )
-                shutil.rmtree(bundled_git)
-            else:
-                repo_dir, lock = self._ensure_bare_git_repo(entry.vcs_base_url)
-                ref = self._fetch_git_ref(
-                    repo_dir,
-                    lock,
-                    "commit",
-                    sub_commit,
-                    context,
-                    base_url=entry.vcs_base_url,
-                    allow_git_proto_fallback=True,
-                )
-                sub_digests, nested_subs = self._archive_and_hash_git(repo_dir, lock, ref, out_path, sub_algos)
-            if entry.checksums:
-                _verify_checksums(sub_digests, entry.checksums, context)
-            discovered_submodules.extend(nested_subs)
-            out_path.chmod(0o644)
-            verified_files.append(
-                {
-                    "filename": out_name,
-                    "size": out_path.stat().st_size,
-                    "sha256": sha256_file(out_path),
-                    "source_kind": "git-submodule-archive",
-                    "url": entry.vcs_base_url,
-                    "submodule_path": sub["path"],
-                    "commit": sub_commit,
-                    "pin_source": sub.get("pin_source", "gitlink"),
-                    **({"verified_checksums": entry.checksums} if entry.checksums else {}),
-                }
-            )
+            pending_bare = still_pending
 
         # Record any additional recipe files (PKGBUILD, .SRCINFO, .install, keys/, etc.).
         recorded_names = {f["filename"] for f in verified_files}
@@ -2190,29 +2169,15 @@ class ArchSourceCollector:
                 )
         verified_files.sort(key=lambda item: item["filename"])
 
-        meta = {
-            "pkgbase": pkgbase,
-            "version": version,
-            "classification": classification,
-            "origin": origin,
-            "origin_ref": origin_ref,
-            "origin_url": origin_url,
-            "binaries": list(binaries),
-            "licenses": list(licenses),
-            "files": verified_files,
-        }
-        (pkg_stage / "SOURCE-METADATA.json").write_text(
-            json.dumps(meta, indent=2, sort_keys=True) + "\n", encoding="utf-8"
-        )
-        return ArchivedPackageResult(
+        return self._finalize_archived_package(
             pkgbase=pkgbase,
             version=version,
-            safe_dir_name=safe_dir,
+            safe_dir=safe_dir,
             classification=classification,
             origin=origin,
             origin_ref=origin_ref,
             origin_url=origin_url,
-            stage_dir=pkg_stage,
+            pkg_stage=pkg_stage,
             binaries=binaries,
             licenses=licenses,
             files=verified_files,
@@ -2265,12 +2230,13 @@ class ArchSourceCollector:
                 last_err = exc
 
         if allow_arch_sources_fallback:
-            src_tar = self._fetch_official_sources_archive(pkgbase, version)
-            if src_tar is not None:
+            src_res = self._fetch_official_sources_archive(pkgbase, version)
+            if src_res is not None:
+                src_tar, _ = src_res
                 with tempfile.TemporaryDirectory(prefix="hp-srcfb-") as td:
                     tmp_dir = Path(td)
                     with tarfile.open(src_tar, mode="r:gz") as tf:
-                        _safe_extract_tar(tf, tmp_dir, strip_components=1, allow_symlinks=True)
+                        _safe_extract_tar(tf, tmp_dir, strip_components=1)
                     cand = tmp_dir / entry.dest
                     if cand.is_file() and not cand.is_symlink():
                         shutil.copy2(cand, dest_path)
@@ -2399,12 +2365,16 @@ class ArchSourceCollector:
 
 
 def _dir_total_bytes(path: Path) -> int:
-    total = 0
+    # Account for root directory entry + all files/dirs/symlinks with 512-byte tar rounding + PAX header overhead.
+    total = 1536
     for p in path.rglob("*"):
         if not p.is_symlink() and p.is_file():
-            # Include ~1 KiB tar header/padding overhead per member.
-            total += p.stat().st_size + 1024
-    return total + 4096
+            sz = p.stat().st_size
+            padded = ((sz + 511) // 512) * 512
+            total += padded + 1536
+        else:
+            total += 1536
+    return total
 
 
 def _add_path_deterministic(tf: tarfile.TarFile, src_path: Path, arcname: str) -> None:
@@ -2446,21 +2416,27 @@ def pack_source_archives(
         raise ValueError(f"max_archive_bytes must be in (0, {GITHUB_HARD_ASSET_LIMIT})")
 
     ordered = sorted(archived_results, key=lambda r: (r.pkgbase, r.version))
+    # Reserve space for tar EOF blocks (10 KiB) + MANIFEST.json in archive 1 (scales with package count).
+    trailer_reserve = 10240
+    manifest_reserve = max(8192, len(ordered) * 768 + 4096)
+    first_group_reserve = trailer_reserve + manifest_reserve
+
     groups: list[list[ArchivedPackageResult]] = []
     current_group: list[ArchivedPackageResult] = []
-    current_bytes = 65536  # reserve space for MANIFEST.json and tar trailer
+    current_bytes = first_group_reserve
 
     for res in ordered:
         pkg_bytes = _dir_total_bytes(res.stage_dir)
-        if pkg_bytes > max_archive_bytes:
+        min_reserve = first_group_reserve if (not groups and not current_group) else trailer_reserve
+        if pkg_bytes + min_reserve > max_archive_bytes:
             raise SourceCollectionError(
-                f"single package {res.pkgbase}={res.version} ({pkg_bytes} bytes) exceeds "
-                f"max_archive_bytes ({max_archive_bytes} bytes)"
+                f"single package {res.pkgbase}={res.version} ({pkg_bytes} bytes + {min_reserve} reserve) "
+                f"exceeds max_archive_bytes ({max_archive_bytes} bytes)"
             )
         if current_group and current_bytes + pkg_bytes > max_archive_bytes:
             groups.append(current_group)
             current_group = []
-            current_bytes = 65536
+            current_bytes = trailer_reserve
         current_group.append(res)
         current_bytes += pkg_bytes
     if current_group:
@@ -2509,9 +2485,14 @@ def pack_source_archives(
         + "\n"
     ).encode("utf-8")
 
-    # Remove any stale source archive parts from output_dir before writing new ones.
-    for old in output_dir.glob(f"rootfs-arch-source-{device}*.tar"):
-        old.unlink()
+    # Remove only stale source archive(s) belonging to THIS exact device codename.
+    single_old = output_dir / f"rootfs-arch-source-{device}.tar"
+    if single_old.exists():
+        single_old.unlink()
+    part_pat = re.compile(rf"^rootfs-arch-source-{re.escape(device)}-part\d+\.tar$")
+    for old in output_dir.glob(f"rootfs-arch-source-{device}-part*.tar"):
+        if part_pat.fullmatch(old.name):
+            old.unlink()
 
     emitted: list[tuple[Path, str, int]] = []
     for idx, (grp, arch_name) in enumerate(zip(groups, archive_names), 1):
@@ -2536,9 +2517,9 @@ def pack_source_archives(
                     _add_path_deterministic(tf, path, f"{base_arc}/{rel}")
 
         size = arch_path.stat().st_size
-        if size == 0 or size >= GITHUB_HARD_ASSET_LIMIT:
+        if size == 0 or size > max_archive_bytes or size >= GITHUB_HARD_ASSET_LIMIT:
             raise SourceCollectionError(
-                f"archive {arch_path.name} size ({size} bytes) is empty or exceeds GitHub 2 GiB asset limit"
+                f"archive {arch_path.name} size ({size} bytes) is empty or exceeds limit ({max_archive_bytes} bytes)"
             )
         emitted.append((arch_path, sha256_file(arch_path), size))
 
@@ -2719,6 +2700,9 @@ def _collect_local_only(
     packages: list[PackageRecord],
     output_dir: Path,
     sources_dir: Path | None,
+    *,
+    git_sha: str = "",
+    repo_url: str = "",
 ) -> dict[str, Any]:
     """Local development fallback (`--mode local-only`): archives only local PKGBUILDs."""
     sources = sorted(sources_dir.iterdir()) if sources_dir and sources_dir.is_dir() else []
@@ -2732,18 +2716,24 @@ def _collect_local_only(
         "",
         "\t".join((*COLUMNS, "PKGBUILD")),
     ]
-    repo_base = os.environ.get("GITHUB_SERVER_URL", "https://github.com").rstrip("/")
-    repo_slug = os.environ.get("GITHUB_REPOSITORY", "dbech/headless-phone").strip("/")
-    repo_sha = os.environ.get("GITHUB_SHA", "").strip() or "master"
+    if repo_url:
+        base_repo_url = repo_url.rstrip("/")
+    else:
+        repo_base = os.environ.get("GITHUB_SERVER_URL", "https://github.com").rstrip("/")
+        repo_slug = os.environ.get("GITHUB_REPOSITORY", "dbech/headless-phone").strip("/")
+        base_repo_url = f"{repo_base}/{repo_slug}"
+    repo_sha = (git_sha or os.environ.get("GITHUB_SHA", "")).strip() or "master"
     for rec in packages:
         if rec.name.startswith("headless-phone-") and rec.url:
             recipe = rec.url
         elif rec.name == "headless-btop" and rec.repo == "headless-phone":
-            recipe = f"{repo_base}/{repo_slug}/tree/{repo_sha}/packages/btop"
+            recipe = f"{base_repo_url}/tree/{repo_sha}/packages/btop"
         else:
             recipe = f"https://archlinuxarm.org/packages/aarch64/{quote(rec.name, safe='')}/files"
+        no_epoch = rec.version.split(":", 1)[-1]
+        prefixes = (f"{rec.pkgbase}-{rec.version}.src.tar.", f"{rec.pkgbase}-{no_epoch}.src.tar.")
         for src in sources:
-            if src.name.startswith(f"{rec.pkgbase}-{rec.version}.src.tar."):
+            if src.name.startswith(prefixes):
                 recipe = src.name
                 break
         lines.append(
@@ -2788,7 +2778,6 @@ def collect(
     sources_dir: Path | None,
     *,
     mode: str = "full",
-    include_permissive: bool = False,
     work_dir: Path | None = None,
     jobs: int = 6,
     max_archive_bytes: int = DEFAULT_MAX_ARCHIVE_BYTES,
@@ -2814,9 +2803,6 @@ def collect(
     packages = read_manifest(manifest)
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    if mode == "local-only":
-        return _collect_local_only(device, packages, output_dir, sources_dir)
-
     by_pkgbase: dict[str, list[PackageRecord]] = {}
     for rec in packages:
         by_pkgbase.setdefault(rec.pkgbase, []).append(rec)
@@ -2839,8 +2825,13 @@ def collect(
         )
         cls, lic_ids = classify_pkgbase(base, recs, is_local=has_local)
         classifications[base] = (cls, lic_ids)
-        if cls in ARCHIVED_CLASSIFICATIONS or (include_permissive and cls == "permissive"):
+        if cls in ARCHIVED_CLASSIFICATIONS:
             to_archive.append((base, ver, recs, cls))
+
+    if mode == "local-only":
+        return _collect_local_only(
+            device, packages, output_dir, sources_dir, git_sha=git_sha, repo_url=repo_url
+        )
 
     if not to_archive:
         raise SourceCollectionError("zero packages selected for corresponding-source archival")
@@ -2962,7 +2953,6 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--sources-dir", type=Path)
     parser.add_argument("--mode", choices=("full", "local-only"), default="full")
-    parser.add_argument("--include-permissive", action="store_true")
     parser.add_argument("--work-dir", type=Path)
     parser.add_argument("--jobs", type=int, default=6)
     parser.add_argument("--max-archive-bytes", type=int, default=DEFAULT_MAX_ARCHIVE_BYTES)
@@ -2988,7 +2978,6 @@ def main(argv: list[str] | None = None) -> int:
         args.output_dir,
         args.sources_dir,
         mode=args.mode,
-        include_permissive=args.include_permissive,
         work_dir=args.work_dir,
         jobs=args.jobs,
         max_archive_bytes=args.max_archive_bytes,

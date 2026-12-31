@@ -1,11 +1,12 @@
 import { useEffect, useRef, useState, type ReactNode, type SetStateAction } from "react";
-import { fetchArchiveSha256, isKnownFrigateIncompatibleTag, rootfsForDistro, type ReleaseSummary } from "../api/releases";
+import { fetchArchiveSha256, rootfsForDistro, type ReleaseSummary } from "../api/releases";
 import { parseSshKeysBlock } from "../config/ssh-key";
 import {
   CHARGE_PRESET_VALUES,
   DEFAULT_WIFI_AP_IP_CIDR,
   expectedFactoryUserForRelease,
   FACTORY_USER,
+  isCompatibleFrigateTag,
   isPossibleFactoryUser,
   isXun,
   LEGACY_FACTORY_USER,
@@ -17,7 +18,6 @@ import {
   resolveChargeThresholds,
   resolveTargetUsername,
   supportsFlameFrigateForRef,
-  supportsRangoFrigateForRef,
   type ChargeLimitPreset,
   type ConfigValidationResult,
   type HeadlessConfig,
@@ -76,14 +76,6 @@ interface Props {
   releases?: ReleaseSummary[];
 }
 
-function isCompatibleFrigateTag(tag: string, deviceSoc: string): boolean {
-  if (!PINNED_REF_RE.test(tag) || isKnownFrigateIncompatibleTag(tag)) return false;
-  const soc = deviceSoc.toLowerCase();
-  if (soc === "sm8150" && supportsFlameFrigateForRef(tag) === false) return false;
-  if (soc === "lga" && supportsRangoFrigateForRef(tag) === false) return false;
-  return true;
-}
-
 export function FirstBootSettings({
   device,
   distro = DEFAULT_DISTRO,
@@ -101,9 +93,9 @@ export function FirstBootSettings({
   const set = <K extends keyof HeadlessConfig>(key: K, value: HeadlessConfig[K]) =>
     onChange((cur) => ({ ...cur, [key]: value }));
   const setFrigate = (patch: Partial<HeadlessConfig["frigate"]>) =>
-    onChange((cur) => ({ ...cur, frigate: { ...cur.frigate, ...patch } }));
+    onChangeRef.current((cur) => ({ ...cur, frigate: { ...cur.frigate, ...patch } }));
   const setKismet = (patch: Partial<HeadlessConfig["kismet"]>) =>
-    onChange((cur) => ({ ...cur, kismet: { ...cur.kismet, ...patch } }));
+    onChangeRef.current((cur) => ({ ...cur, kismet: { ...cur.kismet, ...patch } }));
   const setKde = (patch: Partial<HeadlessConfig["kdeDesktop"]>) =>
     onChangeRef.current((cur) => ({ ...cur, kdeDesktop: { ...cur.kdeDesktop, ...patch } }));
   const setT3os = (patch: Partial<HeadlessConfig["t3os"]>) =>
@@ -338,7 +330,13 @@ export function FirstBootSettings({
                 <Field
                   id="cfg-psk"
                   label="Passphrase"
-                  hint={config.wifiMode === "ap" ? '8–63 ASCII characters (no double quotes ").' : undefined}
+                  hint={
+                    config.wifiMode === "ap"
+                      ? distro === "arch"
+                        ? '8–63 ASCII characters (no double quotes ").'
+                        : '8–63 ASCII characters (no double quotes " or backslashes \\).'
+                      : undefined
+                  }
                 >
                   <PasswordInput
                     id="cfg-psk"
@@ -721,9 +719,7 @@ export function FirstBootSettings({
                           ? "Tensor G5 (rango) Frigate support requires v0.4.0+ or a matching commit SHA."
                           : "Must match the selected rootfs release series (v0.2.x vs v0.3.0+)."
                     }
-                    onUpdate={(patch) => {
-                      onChangeRef.current((cur) => ({ ...cur, frigate: { ...cur.frigate, ...patch } }));
-                    }}
+                    onUpdate={setFrigate}
                     onResolvingChange={setFrigateResolving}
                   />
                 </div>
@@ -797,9 +793,7 @@ export function FirstBootSettings({
                       defaultRef={defaultKismetRef}
                       refPlaceholder={kismetRefPlaceholder}
                       refHint="Release tag (>= v0.5.0) or 40-char commit SHA with examples/kismet/setup.sh."
-                      onUpdate={(patch) => {
-                        onChangeRef.current((cur) => ({ ...cur, kismet: { ...cur.kismet, ...patch } }));
-                      }}
+                      onUpdate={setKismet}
                       onResolvingChange={setKismetResolving}
                     />
                   </div>

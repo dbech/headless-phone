@@ -30,13 +30,10 @@ def parse_symbol(line: str) -> str | None:
 
 def merge_defconfig(base_text: str, fragment_text: str) -> tuple[str, int, int]:
     overrides: dict[str, str] = {}
-    order: list[str] = []
     for raw in fragment_text.splitlines():
         sym = parse_symbol(raw)
         if sym is None:
             continue
-        if sym not in overrides:
-            order.append(sym)
         overrides[sym] = raw.strip()
 
     replaced = 0
@@ -54,7 +51,7 @@ def merge_defconfig(base_text: str, fragment_text: str) -> tuple[str, int, int]:
         out_lines.append(raw)
 
     added = 0
-    new_lines = [overrides[sym] for sym in order if sym not in seen]
+    new_lines = [val for sym, val in overrides.items() if sym not in seen]
     if new_lines:
         out_lines.append("")
         out_lines.append("# --- headless-phone fragment additions ---")

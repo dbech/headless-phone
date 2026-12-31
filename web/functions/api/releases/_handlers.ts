@@ -29,6 +29,12 @@ import {
   type PagesEnv,
 } from "./_shared";
 
+import type { DeviceReleaseBundle, ReleaseAssetInfo, ReleaseSummary } from "./_types";
+
+export type NormalizedAsset = ReleaseAssetInfo;
+export type NormalizedDeviceRelease = DeviceReleaseBundle;
+export type NormalizedRelease = ReleaseSummary;
+
 interface GitHubReleaseAsset {
   id: number;
   name: string;
@@ -48,39 +54,6 @@ interface GitHubRelease {
   html_url: string;
   target_commitish: string;
   assets: GitHubReleaseAsset[];
-}
-
-export interface NormalizedAsset {
-  id: number;
-  name: string;
-  size: number;
-  updatedAt: string;
-  proxyUrl: string;
-  githubUrl: string;
-  digest: string | null;
-}
-
-export interface NormalizedDeviceRelease {
-  codename: string;
-  bootBundle: NormalizedAsset | null;
-  rootfsByDistro: Record<DistroId, NormalizedAsset | null>;
-  /** @deprecated Rolling-deploy compatibility alias for rootfsByDistro.debian. */
-  rootfs?: NormalizedAsset | null;
-  /** @deprecated Rolling-deploy compatibility alias for rootfsByDistro.arch. */
-  archRootfs?: NormalizedAsset | null;
-  licenseDocs: NormalizedAsset[];
-  sourceArchives: Array<{ name: string; size: number; githubUrl: string }>;
-}
-
-export interface NormalizedRelease {
-  tag: string;
-  name: string;
-  prerelease: boolean;
-  publishedAt: string;
-  htmlUrl: string;
-  targetCommitish: string;
-  checksums: NormalizedAsset | null;
-  devices: Record<string, NormalizedDeviceRelease>;
 }
 
 const BOOT_RE = /^headless-phone-boot-([a-z0-9_-]+)\.tar\.zst$/;
@@ -233,20 +206,27 @@ export function normalizeGitHubReleases(raw: GitHubRelease[]): NormalizedRelease
   return out;
 }
 
-export async function handleReleasesIndex(
+interface CachedHandlerDeps {
+  fetchImpl?: typeof fetch;
+  cache?: Cache | null;
+  waitUntil?: (p: Promise<unknown>) => void;
+}
+
+function rejectDisallowedMethod(request: Request): Response | null {
+  if (request.method === "GET" || request.method === "HEAD") return null;
+  const resp = jsonError(405, "Method Not Allowed");
+  resp.headers.set("Allow", "GET, HEAD");
+  return resp;
+}
+
+async function serveCachedJson(
   request: Request,
-  env: PagesEnv,
-  deps?: {
-    fetchImpl?: typeof fetch;
-    cache?: Cache | null;
-    waitUntil?: (p: Promise<unknown>) => void;
-  }
+  cacheKeyUrl: string,
+  deps: CachedHandlerDeps | undefined,
+  buildPayload: () => Promise<Response | { payload: string; cacheControl: string }>
 ): Promise<Response> {
-  if (request.method !== "GET" && request.method !== "HEAD") {
-    const resp = jsonError(405, "Method Not Allowed");
-    resp.headers.set("Allow", "GET, HEAD");
-    return resp;
-  }
+  const methodErr = rejectDisallowedMethod(request);
+  if (methodErr) return methodErr;
 
   const cache =
     deps?.cache !== undefined
@@ -254,9 +234,7 @@ export async function handleReleasesIndex(
       : typeof caches !== "undefined"
         ? ((caches as unknown as { default?: Cache }).default ?? null)
         : null;
-  const canonicalCacheKey = new Request("https://headless-phone-cache.internal/api/releases/v2", {
-    method: "GET",
-  });
+  const canonicalCacheKey = new Request(cacheKeyUrl, { method: "GET" });
 
   if (cache) {
     const hit = await cache.match(canonicalCacheKey);
@@ -269,54 +247,18 @@ export async function handleReleasesIndex(
     }
   }
 
-  const ghHeaders = new Headers({
-    Accept: "application/vnd.github+json",
-    "User-Agent": USER_AGENT,
-    "X-GitHub-Api-Version": "2022-11-28",
-  });
-  // GITHUB_TOKEN is strictly isolated to api.github.com metadata calls.
-  if (env.GITHUB_TOKEN) {
-    ghHeaders.set("Authorization", `Bearer ${env.GITHUB_TOKEN}`);
-  }
-
-  const doFetch = deps?.fetchImpl ?? fetch;
-  const upstreamUrl = `https://api.github.com/repos/${GITHUB_OWNER}/${GITHUB_REPO}/releases?per_page=15`;
-  // Manual redirect mode ensures GITHUB_TOKEN is never automatically forwarded across redirects.
-  const upstream = await doFetch(upstreamUrl, {
-    method: "GET",
-    redirect: "manual",
-    headers: ghHeaders,
-  });
-
-  if (upstream.status >= 300 && upstream.status < 400) {
-    await upstream.body?.cancel().catch(() => undefined);
-    return jsonError(502, "Unexpected redirect from GitHub Releases API");
-  }
-
-  if (!upstream.ok) {
-    return jsonError(
-      upstream.status === 403 || upstream.status === 429 ? 503 : 502,
-      `GitHub Releases API returned HTTP ${upstream.status}`
-    );
-  }
-
-  const raw = (await upstream.json()) as GitHubRelease[];
-  const releases = normalizeGitHubReleases(Array.isArray(raw) ? raw : []);
-  const payload = JSON.stringify({
-    repository: `${GITHUB_OWNER}/${GITHUB_REPO}`,
-    fetchedAt: new Date().toISOString(),
-    releases,
-  });
+  const built = await buildPayload();
+  if (built instanceof Response) return built;
 
   const headers = applyFunctionSecurityHeaders(
     new Headers({
       "Content-Type": "application/json; charset=utf-8",
-      "Cache-Control": "public, max-age=300, must-revalidate",
+      "Cache-Control": built.cacheControl,
     })
   );
 
   if (cache) {
-    const putPromise = cache.put(canonicalCacheKey, new Response(payload, { status: 200, headers }));
+    const putPromise = cache.put(canonicalCacheKey, new Response(built.payload, { status: 200, headers }));
     if (deps?.waitUntil) {
       deps.waitUntil(putPromise);
     } else {
@@ -324,10 +266,57 @@ export async function handleReleasesIndex(
     }
   }
 
-  if (request.method === "HEAD") {
-    return new Response(null, { status: 200, headers });
-  }
-  return new Response(payload, { status: 200, headers });
+  return new Response(request.method === "HEAD" ? null : built.payload, { status: 200, headers });
+}
+
+export async function handleReleasesIndex(
+  request: Request,
+  env: PagesEnv,
+  deps?: CachedHandlerDeps
+): Promise<Response> {
+  return serveCachedJson(request, "https://headless-phone-cache.internal/api/releases/v2", deps, async () => {
+    const ghHeaders = new Headers({
+      Accept: "application/vnd.github+json",
+      "User-Agent": USER_AGENT,
+      "X-GitHub-Api-Version": "2022-11-28",
+    });
+    // GITHUB_TOKEN is strictly isolated to api.github.com metadata calls.
+    if (env.GITHUB_TOKEN) {
+      ghHeaders.set("Authorization", `Bearer ${env.GITHUB_TOKEN}`);
+    }
+
+    const doFetch = deps?.fetchImpl ?? fetch;
+    const upstreamUrl = `https://api.github.com/repos/${GITHUB_OWNER}/${GITHUB_REPO}/releases?per_page=15`;
+    // Manual redirect mode ensures GITHUB_TOKEN is never automatically forwarded across redirects.
+    const upstream = await doFetch(upstreamUrl, {
+      method: "GET",
+      redirect: "manual",
+      headers: ghHeaders,
+    });
+
+    if (upstream.status >= 300 && upstream.status < 400) {
+      await upstream.body?.cancel().catch(() => undefined);
+      return jsonError(502, "Unexpected redirect from GitHub Releases API");
+    }
+
+    if (!upstream.ok) {
+      return jsonError(
+        upstream.status === 403 || upstream.status === 429 ? 503 : 502,
+        `GitHub Releases API returned HTTP ${upstream.status}`
+      );
+    }
+
+    const raw = (await upstream.json()) as GitHubRelease[];
+    const releases = normalizeGitHubReleases(Array.isArray(raw) ? raw : []);
+    return {
+      payload: JSON.stringify({
+        repository: `${GITHUB_OWNER}/${GITHUB_REPO}`,
+        fetchedAt: new Date().toISOString(),
+        releases,
+      }),
+      cacheControl: "public, max-age=300, must-revalidate",
+    };
+  });
 }
 
 export async function handleReleaseAsset(
@@ -338,11 +327,8 @@ export async function handleReleaseAsset(
     useFixedLengthStream?: boolean;
   }
 ): Promise<Response> {
-  if (request.method !== "GET" && request.method !== "HEAD") {
-    const resp = jsonError(405, "Method Not Allowed");
-    resp.headers.set("Allow", "GET, HEAD");
-    return resp;
-  }
+  const methodErr = rejectDisallowedMethod(request);
+  if (methodErr) return methodErr;
 
   const tag = params.tag ?? "";
   const asset = params.asset ?? "";
@@ -365,7 +351,7 @@ export async function handleReleaseAsset(
   let upstream: Response;
   try {
     upstream = await fetchWithValidatedRedirects(targetUrl, {
-      method: request.method,
+      method: request.method === "HEAD" ? "HEAD" : "GET",
       fetchImpl: deps?.fetchImpl,
     });
   } catch (err) {
@@ -443,142 +429,97 @@ const MAX_SOURCE_ARCHIVE_BYTES = 32 * 1024 * 1024;
 export async function handleArchiveSha256(
   request: Request,
   params: { ref?: string },
-  deps?: {
-    fetchImpl?: typeof fetch;
-    cache?: Cache | null;
-    waitUntil?: (p: Promise<unknown>) => void;
-  }
+  deps?: CachedHandlerDeps
 ): Promise<Response> {
-  if (request.method !== "GET" && request.method !== "HEAD") {
-    const resp = jsonError(405, "Method Not Allowed");
-    resp.headers.set("Allow", "GET, HEAD");
-    return resp;
-  }
+  const methodErr = rejectDisallowedMethod(request);
+  if (methodErr) return methodErr;
 
   const ref = (params.ref ?? "").trim();
   if (!ARCHIVE_REF_RE.test(ref)) {
     return jsonError(400, "Invalid archive ref (expected a release tag like v0.6.0 or a 40-char lowercase commit SHA)");
   }
 
-  const cache =
-    deps?.cache !== undefined
-      ? deps.cache
-      : typeof caches !== "undefined"
-        ? ((caches as unknown as { default?: Cache }).default ?? null)
-        : null;
-  const canonicalCacheKey = new Request(
-    `https://headless-phone-cache.internal/api/archive-sha256/v1/${encodeURIComponent(ref)}`,
-    { method: "GET" }
-  );
-
-  if (cache) {
-    const hit = await cache.match(canonicalCacheKey);
-    if (hit) {
-      if (request.method === "HEAD") {
-        await hit.body?.cancel().catch(() => undefined);
-        return new Response(null, { status: hit.status, headers: hit.headers });
-      }
-      return hit;
+  const cacheKeyUrl = `https://headless-phone-cache.internal/api/archive-sha256/v1/${encodeURIComponent(ref)}`;
+  return serveCachedJson(request, cacheKeyUrl, deps, async () => {
+    const archiveUrl = `https://github.com/${GITHUB_OWNER}/${GITHUB_REPO}/archive/${encodeURIComponent(ref)}.tar.gz`;
+    let upstream: Response;
+    try {
+      upstream = await fetchWithValidatedRedirects(archiveUrl, {
+        method: "GET",
+        fetchImpl: deps?.fetchImpl,
+        allowedHosts: ALLOWED_ARCHIVE_REDIRECT_HOSTS,
+        acceptEncoding: "identity",
+      });
+    } catch (err) {
+      return jsonError(502, err instanceof Error ? err.message : "Upstream redirect validation failed");
     }
-  }
 
-  const archiveUrl = `https://github.com/${GITHUB_OWNER}/${GITHUB_REPO}/archive/${encodeURIComponent(ref)}.tar.gz`;
-  let upstream: Response;
-  try {
-    upstream = await fetchWithValidatedRedirects(archiveUrl, {
-      method: "GET",
-      fetchImpl: deps?.fetchImpl,
-      allowedHosts: ALLOWED_ARCHIVE_REDIRECT_HOSTS,
-      acceptEncoding: "identity",
-    });
-  } catch (err) {
-    return jsonError(502, err instanceof Error ? err.message : "Upstream redirect validation failed");
-  }
-
-  if (!upstream.ok) {
-    await upstream.body?.cancel().catch(() => undefined);
-    return jsonError(
-      upstream.status === 404 ? 404 : 502,
-      upstream.status === 404
-        ? `Source archive for '${ref}' was not found on GitHub`
-        : `Upstream GitHub archive returned HTTP ${upstream.status}`
-    );
-  }
-
-  const contentEncoding = (upstream.headers.get("Content-Encoding") ?? "").trim().toLowerCase();
-  if (contentEncoding && contentEncoding !== "identity") {
-    await upstream.body?.cancel().catch(() => undefined);
-    return jsonError(502, `Unexpected Content-Encoding '${contentEncoding}' on upstream source archive`);
-  }
-
-  const declaredLenHeader = (upstream.headers.get("Content-Length") ?? "").trim();
-  if (/^[0-9]+$/.test(declaredLenHeader)) {
-    const declaredLen = Number.parseInt(declaredLenHeader, 10);
-    if (declaredLen > MAX_SOURCE_ARCHIVE_BYTES) {
+    if (!upstream.ok) {
       await upstream.body?.cancel().catch(() => undefined);
-      return jsonError(502, `Source archive for '${ref}' exceeds ${MAX_SOURCE_ARCHIVE_BYTES}-byte safety limit`);
+      return jsonError(
+        upstream.status === 404 ? 404 : 502,
+        upstream.status === 404
+          ? `Source archive for '${ref}' was not found on GitHub`
+          : `Upstream GitHub archive returned HTTP ${upstream.status}`
+      );
     }
-  }
 
-  if (!upstream.body) {
-    return jsonError(502, "Upstream archive returned an empty body");
-  }
+    const contentEncoding = (upstream.headers.get("Content-Encoding") ?? "").trim().toLowerCase();
+    if (contentEncoding && contentEncoding !== "identity") {
+      await upstream.body?.cancel().catch(() => undefined);
+      return jsonError(502, `Unexpected Content-Encoding '${contentEncoding}' on upstream source archive`);
+    }
 
-  const hasher = sha256.create();
-  let totalBytes = 0;
-  const reader = upstream.body.getReader();
-  try {
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (!value || value.byteLength === 0) continue;
-      totalBytes += value.byteLength;
-      if (totalBytes > MAX_SOURCE_ARCHIVE_BYTES) {
-        await reader.cancel().catch(() => undefined);
+    const declaredLenHeader = (upstream.headers.get("Content-Length") ?? "").trim();
+    if (/^[0-9]+$/.test(declaredLenHeader)) {
+      const declaredLen = Number.parseInt(declaredLenHeader, 10);
+      if (declaredLen > MAX_SOURCE_ARCHIVE_BYTES) {
+        await upstream.body?.cancel().catch(() => undefined);
         return jsonError(502, `Source archive for '${ref}' exceeds ${MAX_SOURCE_ARCHIVE_BYTES}-byte safety limit`);
       }
-      hasher.update(value);
     }
-  } catch (err) {
-    await reader.cancel().catch(() => undefined);
-    return jsonError(502, err instanceof Error ? err.message : "Failed while streaming GitHub archive");
-  } finally {
-    reader.releaseLock();
-  }
 
-  if (totalBytes === 0) {
-    return jsonError(502, `Source archive for '${ref}' was empty`);
-  }
+    if (!upstream.body) {
+      return jsonError(502, "Upstream archive returned an empty body");
+    }
 
-  const digestHex = bytesToHex(hasher.digest());
-  const payload = JSON.stringify({
-    ref,
-    archiveUrl,
-    sha256: digestHex,
-    bytes: totalBytes,
+    const hasher = sha256.create();
+    let totalBytes = 0;
+    const reader = upstream.body.getReader();
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value || value.byteLength === 0) continue;
+        totalBytes += value.byteLength;
+        if (totalBytes > MAX_SOURCE_ARCHIVE_BYTES) {
+          await reader.cancel().catch(() => undefined);
+          return jsonError(502, `Source archive for '${ref}' exceeds ${MAX_SOURCE_ARCHIVE_BYTES}-byte safety limit`);
+        }
+        hasher.update(value);
+      }
+    } catch (err) {
+      await reader.cancel().catch(() => undefined);
+      return jsonError(502, err instanceof Error ? err.message : "Failed while streaming GitHub archive");
+    } finally {
+      reader.releaseLock();
+    }
+
+    if (totalBytes === 0) {
+      return jsonError(502, `Source archive for '${ref}' was empty`);
+    }
+
+    const digestHex = bytesToHex(hasher.digest());
+    return {
+      payload: JSON.stringify({
+        ref,
+        archiveUrl,
+        sha256: digestHex,
+        bytes: totalBytes,
+      }),
+      cacheControl: COMMIT_SHA_RE.test(ref)
+        ? "public, max-age=86400, immutable"
+        : "public, max-age=3600, must-revalidate",
+    };
   });
-
-  const cacheControl = COMMIT_SHA_RE.test(ref)
-    ? "public, max-age=86400, immutable"
-    : "public, max-age=3600, must-revalidate";
-  const headers = applyFunctionSecurityHeaders(
-    new Headers({
-      "Content-Type": "application/json; charset=utf-8",
-      "Cache-Control": cacheControl,
-    })
-  );
-
-  if (cache) {
-    const putPromise = cache.put(canonicalCacheKey, new Response(payload, { status: 200, headers }));
-    if (deps?.waitUntil) {
-      deps.waitUntil(putPromise);
-    } else {
-      await putPromise;
-    }
-  }
-
-  if (request.method === "HEAD") {
-    return new Response(null, { status: 200, headers });
-  }
-  return new Response(payload, { status: 200, headers });
 }

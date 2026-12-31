@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { fetchReleaseSha256Map, formatBytes, rootfsForDistro, type ReleaseSummary } from "../api/releases";
 import {
+  buildConfigOptionsForDevice,
   DEFAULT_WIFI_AP_IP_CIDR,
   expectedFactoryUserForRelease,
   FACTORY_USER,
@@ -17,7 +18,13 @@ import {
   type FastbootLogEntry,
   type WebUsbFastbootClient,
 } from "../fastboot/client";
-import { assertValidBootImageSet, type SlotName } from "../fastboot/guardrails";
+import {
+  assertValidBootImageSet,
+  getRequiredBootPartitionSpecs,
+  type BootImageSetPayloads,
+  type BootLayoutFlags,
+  type SlotName,
+} from "../fastboot/guardrails";
 import {
   assertLivePartitionsPresent,
   buildValidatedSlotBoundFlashPlan,
@@ -101,22 +108,16 @@ function makeLog(level: FastbootLogEntry["level"], message: string): FastbootLog
 }
 
 export function formatBootSetLogEntry(
-  device: Pick<DeviceProfile, "hasInitBoot" | "hasVendorBoot" | "hasVendorKernelBoot" | "hasDtbo">,
+  device: BootLayoutFlags,
   bootResult: BootBundleResult,
   isLooseLocal: boolean
 ): { level: FastbootLogEntry["level"]; message: string } {
-  const parts = [`boot.img=${formatBytes(bootResult.bootImg.byteLength)}`];
-  if (device.hasInitBoot && bootResult.initBootImg) {
-    parts.push(`init_boot.img=${formatBytes(bootResult.initBootImg.byteLength)}`);
-  }
-  if (device.hasVendorBoot && bootResult.vendorBootImg) {
-    parts.push(`vendor_boot.img=${formatBytes(bootResult.vendorBootImg.byteLength)}`);
-  }
-  if (device.hasVendorKernelBoot && bootResult.vendorKernelBootImg) {
-    parts.push(`vendor_kernel_boot.img=${formatBytes(bootResult.vendorKernelBootImg.byteLength)}`);
-  }
-  if (device.hasDtbo && bootResult.dtboImg) {
-    parts.push(`dtbo.img=${formatBytes(bootResult.dtboImg.byteLength)}`);
+  const parts: string[] = [];
+  for (const spec of getRequiredBootPartitionSpecs(device)) {
+    const data = bootResult[spec.payloadKey];
+    if (data) {
+      parts.push(`${spec.filename}=${formatBytes(data.byteLength)}`);
+    }
   }
   if (isLooseLocal) {
     return {
@@ -178,6 +179,7 @@ export function InstallStep(props: Props) {
   const [progress, setProgress] = useState<ProgressState | null>(null);
   const [rate, setRate] = useState<number | null>(null);
   const cancelledRef = useRef(false);
+  const inFlightRef = useRef(false);
   const stagingAbortRef = useRef<AbortController | null>(null);
   const activationAttemptedRef = useRef(false);
   const rateSample = useRef<{ key: string; t: number; bytes: number } | null>(null);
@@ -224,6 +226,7 @@ export function InstallStep(props: Props) {
   };
 
   const handleStart = async () => {
+    if (inFlightRef.current) return;
     const pf = preflight;
     if (
       !pf ||
@@ -236,6 +239,7 @@ export function InstallStep(props: Props) {
       setErrorMsg("Preflight checks, USB session, or confirmations are incomplete. Go back to Connect.");
       return;
     }
+    inFlightRef.current = true;
     const workerClient = props.workerClient();
     const stagingAbort = new AbortController();
     stagingAbortRef.current = stagingAbort;
@@ -274,35 +278,28 @@ export function InstallStep(props: Props) {
       // 2. Boot images
       let bootResult: BootBundleResult;
       let isLooseLocalBoot = false;
+      let bootBundleSource: Parameters<ImagePipelineClient["prepareBootBundle"]>[0]["source"] | null = null;
       if (imageSelection.mode === "release" && devBundle?.bootBundle) {
         const expectedSha = releaseSums?.get(devBundle.bootBundle.name);
         if (!expectedSha) throw new Error(`SHA256SUMS.txt missing digest for ${devBundle.bootBundle.name}`);
         log("info", `Streaming & verifying ${devBundle.bootBundle.name}...`);
         report("boot:start", "Downloading boot images…");
-        bootResult = await workerClient.prepareBootBundle(
-          {
-            source: {
-              kind: "url",
-              url: devBundle.bootBundle.proxyUrl,
-              expectedSize: devBundle.bootBundle.size,
-              expectedSha256: expectedSha,
-            },
-            expectedDevice: device.codename,
-            connectedProduct: pf.product,
-            partitionLimits: device.partitionLimits,
-            requireInitBoot: device.hasInitBoot,
-            requireVendorBoot: device.hasVendorBoot,
-            requireVendorKernelBoot: device.hasVendorKernelBoot,
-            requireDtbo: device.hasDtbo,
-          },
-          onPipelineProgress("boot images")
-        );
+        bootBundleSource = {
+          kind: "url",
+          url: devBundle.bootBundle.proxyUrl,
+          expectedSize: devBundle.bootBundle.size,
+          expectedSha256: expectedSha,
+        };
       } else if (imageSelection.local.bootBundleFile) {
         log("info", `Extracting local boot bundle ${imageSelection.local.bootBundleFile.name}...`);
         report("boot:start", "Extracting boot images…");
+        bootBundleSource = { kind: "file", file: imageSelection.local.bootBundleFile };
+      }
+
+      if (bootBundleSource) {
         bootResult = await workerClient.prepareBootBundle(
           {
-            source: { kind: "file", file: imageSelection.local.bootBundleFile },
+            source: bootBundleSource,
             expectedDevice: device.codename,
             connectedProduct: pf.product,
             partitionLimits: device.partitionLimits,
@@ -315,27 +312,24 @@ export function InstallStep(props: Props) {
         );
       } else {
         isLooseLocalBoot = true;
-        const b = imageSelection.local.bootImgFile;
-        const ib = device.hasInitBoot ? imageSelection.local.initBootImgFile : null;
-        const vb = device.hasVendorBoot ? imageSelection.local.vendorBootImgFile : null;
-        const vkb = device.hasVendorKernelBoot ? imageSelection.local.vendorKernelBootImgFile : null;
-        const dt = device.hasDtbo ? imageSelection.local.dtboImgFile : null;
-        const missingLocal: string[] = [];
-        if (!b) missingLocal.push("boot.img");
-        if (device.hasInitBoot && !ib) missingLocal.push("init_boot.img");
-        if (device.hasVendorBoot && !vb) missingLocal.push("vendor_boot.img");
-        if (device.hasVendorKernelBoot && !vkb) missingLocal.push("vendor_kernel_boot.img");
-        if (device.hasDtbo && !dt) missingLocal.push("dtbo.img");
+        const requiredSpecs = getRequiredBootPartitionSpecs(device);
+        const missingLocal = requiredSpecs
+          .filter((spec) => !imageSelection.local[spec.localFileKey])
+          .map((spec) => spec.filename);
         if (missingLocal.length > 0) {
           throw new Error(`Missing required local boot image(s): ${missingLocal.join(", ")}.`);
         }
         report("local-boot", "Reading boot images…");
+        const payloads: Partial<BootImageSetPayloads> = {};
+        for (const spec of requiredSpecs) {
+          payloads[spec.payloadKey] = new Uint8Array(await imageSelection.local[spec.localFileKey]!.arrayBuffer());
+        }
         bootResult = {
-          bootImg: new Uint8Array(await b!.arrayBuffer()),
-          initBootImg: ib ? new Uint8Array(await ib.arrayBuffer()) : undefined,
-          vendorBootImg: vb ? new Uint8Array(await vb.arrayBuffer()) : undefined,
-          vendorKernelBootImg: vkb ? new Uint8Array(await vkb.arrayBuffer()) : undefined,
-          dtboImg: dt ? new Uint8Array(await dt.arrayBuffer()) : undefined,
+          bootImg: payloads.bootImg!,
+          initBootImg: payloads.initBootImg,
+          vendorBootImg: payloads.vendorBootImg,
+          vendorKernelBootImg: payloads.vendorKernelBootImg,
+          dtboImg: payloads.dtboImg,
           innerVerified: false,
           innerSha256: {},
         };
@@ -358,23 +352,14 @@ export function InstallStep(props: Props) {
           : 4 * 1024 * 1024 * 1024;
         const deviceSupportsFrigate = supportsFrigatePreset(device);
         const deviceSupportsInternalCameras = supportsFrigateInternalCamera(device);
+        const releaseTag = imageSelection.mode === "release" ? (selectedRelease?.tag ?? null) : null;
         const seedFiles = config.customize
           ? buildNoCloudSeed(config, {
-              deviceCodename: device.codename,
-              deviceSoc: device.soc,
-              allowedCameraIds: device.cameras.map((c) => c.id),
-              frigateSupported: deviceSupportsFrigate,
-              frigateInternalCameraSupported: deviceSupportsInternalCameras,
-              kismetSupported: device.supportsKismet,
-              distro,
-              kdeDesktopSupported: device.supportsKdeDesktop,
-              supportsChargeLimit: device.supportsChargeLimit,
-              selectedReleaseTag: imageSelection.mode === "release" ? selectedRelease?.tag ?? null : null,
+              ...buildConfigOptionsForDevice(device, { distro, selectedReleaseTag: releaseTag }),
               maskSecrets: false,
             })
           : undefined;
-        const knownFactoryUser =
-          imageSelection.mode === "release" ? expectedFactoryUserForRelease(selectedRelease?.tag) : null;
+        const knownFactoryUser = releaseTag ? expectedFactoryUserForRelease(releaseTag) : null;
         const seedAccountCheck = config.customize
           ? {
               username: resolveTargetUsername(config.username, knownFactoryUser),
@@ -392,51 +377,42 @@ export function InstallStep(props: Props) {
             : undefined;
 
         const rootfs = rootfsForDistro(devBundle, distro);
+        let userdataSource: Parameters<ImagePipelineClient["prepareUserdata"]>[0]["source"];
         if (imageSelection.mode === "release" && rootfs) {
           const expectedSha = releaseSums?.get(rootfs.name);
           if (!expectedSha) throw new Error(`SHA256SUMS.txt missing digest for ${rootfs.name}`);
           log("info", `Streaming ${rootfs.name} (${formatBytes(rootfs.size)}) into OPFS...`);
           report("rootfs:start", "Downloading rootfs…");
-          userdataResult = await workerClient.prepareUserdata(
-            {
-              source: {
-                kind: "url",
-                url: rootfs.proxyUrl,
-                format: "simg.zst",
-                expectedSize: rootfs.size,
-                expectedSha256: expectedSha,
-              },
-              maxLogicalBytes: maxLogical,
-              maxDownloadSize: pf.maxDownloadSize,
-              expectedDevice: device.codename,
-              expectedDistro: distro,
-              seedFiles,
-              seedAccountCheck,
-              requireFrigateCaps,
-            },
-            onPipelineProgress("rootfs")
-          );
+          userdataSource = {
+            kind: "url",
+            url: rootfs.proxyUrl,
+            format: "simg.zst",
+            expectedSize: rootfs.size,
+            expectedSha256: expectedSha,
+          };
         } else if (imageSelection.mode === "local" && imageSelection.local.userdataFile) {
           const fmt = detectLocalUserdataFormat(imageSelection.local.userdataFile);
           if (!fmt) throw new Error("Unsupported local userdata image extension");
           log("info", `Staging local ${imageSelection.local.userdataFile.name} (${fmt}) into OPFS...`);
           report("rootfs:start", "Reading rootfs…");
-          userdataResult = await workerClient.prepareUserdata(
-            {
-              source: { kind: "file", file: imageSelection.local.userdataFile, format: fmt },
-              maxLogicalBytes: maxLogical,
-              maxDownloadSize: pf.maxDownloadSize,
-              expectedDevice: device.codename,
-              expectedDistro: distro,
-              seedFiles,
-              seedAccountCheck,
-              requireFrigateCaps,
-            },
-            onPipelineProgress("rootfs")
-          );
+          userdataSource = { kind: "file", file: imageSelection.local.userdataFile, format: fmt };
         } else {
           throw new Error("No userdata rootfs image selected.");
         }
+
+        userdataResult = await workerClient.prepareUserdata(
+          {
+            source: userdataSource,
+            maxLogicalBytes: maxLogical,
+            maxDownloadSize: pf.maxDownloadSize,
+            expectedDevice: device.codename,
+            expectedDistro: distro,
+            seedFiles,
+            seedAccountCheck,
+            requireFrigateCaps,
+          },
+          onPipelineProgress("rootfs")
+        );
 
         if (cancelledRef.current) throw new Error("Cancelled by user");
         log(
@@ -573,6 +549,7 @@ export function InstallStep(props: Props) {
         onUncertainDisconnect();
       }
     } finally {
+      inFlightRef.current = false;
       stagingAbortRef.current = null;
       setPhase("idle");
       onFlashingChange(false);
@@ -830,9 +807,7 @@ function Completion({ device, releases, imageSelection, config, outcome, onReset
       <StepTitle title="Installation complete">
         {outcome.rebooted
           ? `Slot ${outcome.slot} is active and the phone is booting ${os}. ${bootOnly ? "Boot images updated." : "First boot takes about a minute."}`
-          : device.usbVendorId === "0fce"
-            ? `Slot ${outcome.slot} is active. Reboot or power-cycle the phone to boot ${os}.`
-            : `Slot ${outcome.slot} is active. Select Start on the bootloader screen to boot ${os}.`}
+          : `Slot ${outcome.slot} is active. ${device.manualRebootHint ?? "Select Start on the bootloader screen to boot"} ${os}.`}
       </StepTitle>
 
       <section className="space-y-2">

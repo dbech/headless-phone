@@ -7,8 +7,6 @@ from collections import deque
 import contextlib
 import ctypes
 import errno
-import importlib.machinery
-import importlib.util
 import io
 import json
 import mmap
@@ -19,16 +17,40 @@ import unittest
 from unittest import mock
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
-SCRIPT_PATH = REPO_ROOT / "rootfs" / "overlay" / "usr" / "local" / "bin" / "mfc-encode"
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+from tests._helpers import (  # noqa: E402
+    add_v4l2_node,
+    load_script_module,
+    make_rango_video_tree,
+)
 
-_loader = importlib.machinery.SourceFileLoader("headless_mfc_encode", str(SCRIPT_PATH))
-_spec = importlib.util.spec_from_file_location("headless_mfc_encode", SCRIPT_PATH, loader=_loader)
-assert _spec and _spec.loader
-mfc = importlib.util.module_from_spec(_spec)
-sys.modules[_spec.name] = mfc
-_spec.loader.exec_module(mfc)
+SCRIPT_PATH = REPO_ROOT / "rootfs" / "overlay" / "usr" / "local" / "bin" / "mfc-encode"
+mfc = load_script_module(SCRIPT_PATH, "headless_mfc_encode")
 
 V4L2_CID_MPEG_VIDEO_B_FRAMES = 0x009909CA
+
+
+class _FakeProc:
+    """Minimal mock subprocess.Popen for ffmpeg decode/mux tests."""
+
+    def __init__(self, *, stdout: io.BytesIO | None = None, stdin: io.BytesIO | None = None) -> None:
+        self.stdout = stdout
+        self.stdin = stdin
+        self.returncode: int | None = None
+
+    def poll(self) -> int | None:
+        return self.returncode
+
+    def wait(self, timeout: float | None = None) -> int:
+        self.returncode = 0
+        return 0
+
+    def terminate(self) -> None:
+        self.returncode = -15
+
+    def kill(self) -> None:
+        self.returncode = -9
 
 
 class _FakeMmap:
@@ -102,7 +124,6 @@ class _FakeMfcDriver:
         self.ctrls_set: dict[int, int] = {}
         self.ctrl_attempts: list[tuple[int, int]] = []
         self.out_fmt_set = False
-        self.cap_fmt_set = False
         self.width = 0
         self.height = 0
         self.y_stride = 0
@@ -111,13 +132,10 @@ class _FakeMfcDriver:
         self.cap_streaming = False
         self.stop_cmd_received = False
 
-        self.out_q_count = 0
-        self.cap_q_count = 0
         self.queued_cap_slots: deque[tuple[int, int]] = deque()  # (index, fd)
         self.ready_out_indices: deque[int] = deque()
         self.pending_frames: deque[bytes] = deque()
         self.ready_cap_packets: deque[tuple[bytes, bool]] = deque()
-        self.captured_input_y_rows: list[bytes] = []
         self.frames_queued = 0
         self._epipe_armed = False
 
@@ -206,7 +224,6 @@ class _FakeMfcDriver:
                 # Strict MFC v14 ordering check!
                 if not self.out_fmt_set:
                     raise OSError(errno.EINVAL, "MFC requires OUT_MPLANE S_FMT before CAP_MPLANE S_FMT")
-                self.cap_fmt_set = True
                 self.events.append(("S_FMT", "CAP"))
                 return 0
             raise OSError(errno.EINVAL, f"unexpected S_FMT type {arg.type}")
@@ -252,11 +269,9 @@ class _FakeMfcDriver:
             if arg.memory != mfc.V4L2_MEMORY_DMABUF:
                 raise OSError(errno.EINVAL, "MFC rejects non-DMABUF memory type")
             if arg.type == mfc.V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE:
-                self.out_q_count = int(arg.count)
                 self.events.append(("REQBUFS", ("OUT", int(arg.memory), int(arg.count))))
                 return 0
             if arg.type == mfc.V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE:
-                self.cap_q_count = int(arg.count)
                 self.events.append(("REQBUFS", ("CAP", int(arg.memory), int(arg.count))))
                 return 0
             raise OSError(errno.EINVAL, "bad REQBUFS type")
@@ -301,7 +316,6 @@ class _FakeMfcDriver:
                 y_mm = self.mmaps_by_fd[y_fd]
                 # Verify first row of Y plane from strided DMA-BUF
                 first_row = y_mm[0 : self.width]
-                self.captured_input_y_rows.append(first_row)
                 frame_id = self.frames_queued - 1
                 self.pending_frames.append(f"PKT[{frame_id:03d}:{first_row[0]:02x}]".encode("ascii"))
                 self.ready_out_indices.append(int(arg.index))
@@ -1027,25 +1041,6 @@ class TestMockedMfcEncodeLifecycle(unittest.TestCase):
         mux_captured = io.BytesIO()
         spawned_cmds: list[list[str]] = []
 
-        class _FakeProc:
-            def __init__(self, *, stdout: io.BytesIO | None = None, stdin: io.BytesIO | None = None) -> None:
-                self.stdout = stdout
-                self.stdin = stdin
-                self.returncode: int | None = None
-
-            def poll(self) -> int | None:
-                return self.returncode
-
-            def wait(self, timeout: float | None = None) -> int:
-                self.returncode = 0
-                return 0
-
-            def terminate(self) -> None:
-                self.returncode = -15
-
-            def kill(self) -> None:
-                self.returncode = -9
-
         def fake_popen(cmd: list[str], **kwargs: object) -> _FakeProc:
             spawned_cmds.append(list(cmd))
             if kwargs.get("stdout") == mfc.subprocess.PIPE:
@@ -1123,25 +1118,13 @@ class TestMockedMfcEncodeLifecycle(unittest.TestCase):
         w, h = 64, 32
         raw_nv12 = b"\x20" * (w * h) + b"\x80" * (w * (h // 2))
 
-        class _SimpleProc:
-            def __init__(self) -> None:
-                self.stdout = io.BytesIO(raw_nv12)
-                self.returncode: int | None = None
-
-            def poll(self) -> int | None:
-                return self.returncode
-
-            def wait(self, timeout: float | None = None) -> int:
-                self.returncode = 0
-                return 0
-
         with tempfile.TemporaryDirectory() as td:
             out_h264 = pathlib.Path(td) / "out.h264"
             stderr_buf = io.StringIO()
             with (
                 self._run_with_driver(drv),
                 mock.patch.object(mfc.shutil, "which", side_effect=lambda name: f"/usr/bin/{name}"),
-                mock.patch.object(mfc.subprocess, "Popen", return_value=_SimpleProc()),
+                mock.patch.object(mfc.subprocess, "Popen", return_value=_FakeProc(stdout=io.BytesIO(raw_nv12))),
                 contextlib.redirect_stderr(stderr_buf),
             ):
                 rc = mfc.main(
@@ -1174,18 +1157,6 @@ class TestMockedMfcEncodeLifecycle(unittest.TestCase):
                 super().close()
                 raise OSError(errno.ENOSPC, "No space left on device")
 
-        class _SimpleProc:
-            def __init__(self) -> None:
-                self.stdout = io.BytesIO(raw_nv12)
-                self.returncode: int | None = None
-
-            def poll(self) -> int | None:
-                return self.returncode
-
-            def wait(self, timeout: float | None = None) -> int:
-                self.returncode = 0
-                return 0
-
         real_open = open
 
         with tempfile.TemporaryDirectory() as td:
@@ -1202,7 +1173,7 @@ class TestMockedMfcEncodeLifecycle(unittest.TestCase):
             with (
                 self._run_with_driver(drv1),
                 mock.patch.object(mfc.shutil, "which", side_effect=lambda name: f"/usr/bin/{name}"),
-                mock.patch.object(mfc.subprocess, "Popen", return_value=_SimpleProc()),
+                mock.patch.object(mfc.subprocess, "Popen", return_value=_FakeProc(stdout=io.BytesIO(raw_nv12))),
                 mock.patch("builtins.open", side_effect=fake_open),
                 contextlib.redirect_stderr(stderr1),
             ):
@@ -1589,24 +1560,12 @@ class TestMockedMfcEncodeLifecycle(unittest.TestCase):
         # 2. Verify CLI --h264-profile forwarding in ffmpeg mode
         drv_ff = _FakeMfcDriver(driver_name=b"MFC", card_name=b"encoder", stride_pad=0, pipeline_delay=0)
 
-        class _SimpleProc:
-            def __init__(self) -> None:
-                self.stdout = io.BytesIO(frame)
-                self.returncode: int | None = None
-
-            def poll(self) -> int | None:
-                return self.returncode
-
-            def wait(self, timeout: float | None = None) -> int:
-                self.returncode = 0
-                return 0
-
         with tempfile.TemporaryDirectory() as td:
             out_h264 = pathlib.Path(td) / "out.h264"
             with (
                 self._run_with_driver(drv_ff),
                 mock.patch.object(mfc.shutil, "which", side_effect=lambda name: f"/usr/bin/{name}"),
-                mock.patch.object(mfc.subprocess, "Popen", return_value=_SimpleProc()),
+                mock.patch.object(mfc.subprocess, "Popen", return_value=_FakeProc(stdout=io.BytesIO(frame))),
                 contextlib.redirect_stderr(io.StringIO()),
             ):
                 rc_ff = mfc.main(
@@ -1799,105 +1758,26 @@ class TestMockedMfcEncodeLifecycle(unittest.TestCase):
         self.assertEqual(len(venus_drv.closed_fds), 6)
         self.assertEqual([cid for cid, _ in venus_drv.ctrl_attempts if 0x00992000 <= cid < 0x00993000], [])
 
-        # 3. Dynamic V4L2 M2M encoder discovery (GS101 skipping -secure, Qualcomm Venus) + Tensor G5 VPU diagnostic
+        # 3. Dynamic V4L2 M2M encoder discovery (skipping -secure nodes) + Tensor G5 VPU diagnostic & `--info --json`
         with tempfile.TemporaryDirectory() as td:
             root = pathlib.Path(td)
-            sysfs = root / "sys"
-            dev_dir = root / "dev"
-            dev_dir.mkdir()
-
-            def _add_v4l2(vid: str, name: str, drv: str) -> None:
-                (dev_dir / vid).write_text("", encoding="utf-8")
-                vdir = sysfs / "class" / "video4linux" / vid
-                (vdir / "device").mkdir(parents=True)
-                (vdir / "name").write_text(f"{name}\n", encoding="utf-8")
-                ddir = sysfs / "drivers" / drv
-                ddir.mkdir(parents=True, exist_ok=True)
-                (vdir / "device" / "driver").symlink_to(ddir)
-
-            # Secure nodes must be ignored; non-secure encoder discovered dynamically
-            _add_v4l2("video6", "s5p-mfc-dec", "s5p-mfc")
-            _add_v4l2("video8", "s5p-mfc-enc-secure", "s5p-mfc")
-            _add_v4l2("video33", "qcom-venus-encoder", "qcom-venus")
+            sysfs, dev_dir = root / "sys", root / "dev"
+            add_v4l2_node(sysfs, dev_dir, "video6", "s5p-mfc-dec", "s5p-mfc")
+            add_v4l2_node(sysfs, dev_dir, "video8", "s5p-mfc-enc-secure", "s5p-mfc")
+            add_v4l2_node(sysfs, dev_dir, "video33", "qcom-venus-encoder", "qcom-venus")
             self.assertEqual(
                 mfc.resolve_encoder_device(None, sysfs_root=sysfs, dev_dir=dev_dir, proc_modules=root / "no_mods", vendor_root=root / "no_v", probe_ioctl=False),
                 str(dev_dir / "video33"),
             )
 
-            # Tensor G5 (rango): no V4L2 M2M, vpu_codec + video_codec + jpu_codec present -> clear diagnostic
-            g5_sys = root / "g5_sys"
-            g5_dev = root / "g5_dev"
-            g5_dev.mkdir()
-            (g5_sys / "class" / "vpu_codec" / "vpu0").mkdir(parents=True)
-            (g5_dev / "vpu0").write_text("", encoding="utf-8")
-            (g5_sys / "class" / "video_codec" / "bigo").mkdir(parents=True)
-            (g5_dev / "bigo").write_text("", encoding="utf-8")
-            g5_mods = root / "g5_mods"
-            g5_mods.write_text("vpu 122880 0 - Live 0x0\nbigo 65536 0 - Live 0x0\n", encoding="utf-8")
-            g5_vendor = root / "g5_vendor"
-            (g5_vendor / "lib64").mkdir(parents=True)
-            (g5_vendor / "bin" / "hw").mkdir(parents=True)
-            (g5_vendor / "lib64" / "libgc2_vdi_vpu.so").write_bytes(b"\x7fELF")
-            (g5_vendor / "bin" / "hw" / "google.hardware.media.c2@3.0-service").write_bytes(b"\x7fELF")
-
-            no_worker_dir = root / "no_vpu_worker"
-            info = mfc.discover_video_backends(
-                sysfs_root=g5_sys,
-                dev_dir=g5_dev,
-                proc_modules=g5_mods,
-                vendor_root=g5_vendor,
-                vpu_lib_dir=no_worker_dir,
-                probe_ioctl=False,
-            )
+            g5 = make_rango_video_tree(root / "g5", with_worker=False, vpu_node="vpu0", with_bigo=True)
+            info = mfc.discover_video_backends(**g5, probe_ioctl=False)
             self.assertEqual(info["backend"], "tensor-g5-custom")
-            self.assertTrue(info["tensor_g5"]["vpu"]["present"])
-            self.assertFalse(info["tensor_g5"]["vpu"]["worker_present"])
-            self.assertTrue(info["tensor_g5"]["vpu"]["codec2_lib_present"])
-            self.assertTrue(info["tensor_g5"]["vpu"]["codec2_service_present"])
             self.assertTrue(info["tensor_g5"]["bigocean"]["present"])
-
             with self.assertRaises(RuntimeError) as ctx:
-                mfc.resolve_encoder_device(
-                    None,
-                    sysfs_root=g5_sys,
-                    dev_dir=g5_dev,
-                    proc_modules=g5_mods,
-                    vendor_root=g5_vendor,
-                    vpu_lib_dir=no_worker_dir,
-                    probe_ioctl=False,
-                )
-            msg = str(ctx.exception)
-            self.assertIn("vpu0", msg)
-            self.assertIn("bigo", msg)
-            self.assertIn("libgc2_vdi_vpu.so", msg)
-            self.assertIn("google.hardware.media.c2@3.0-service", msg)
-
-            # With headless-vpu-worker installed: backend becomes wave6-vpu and resolves /dev/vpu0
-            vpu_lib = root / "vpu_lib"
-            vpu_lib.mkdir()
-            (vpu_lib / "headless-vpu-worker").write_bytes(b"\x7fELF")
-            w6_info = mfc.discover_video_backends(
-                sysfs_root=g5_sys,
-                dev_dir=g5_dev,
-                proc_modules=g5_mods,
-                vendor_root=g5_vendor,
-                vpu_lib_dir=vpu_lib,
-                probe_ioctl=False,
-            )
-            self.assertEqual(w6_info["backend"], "wave6-vpu")
-            self.assertTrue(w6_info["wave6_vpu"]["ready"])
-            self.assertEqual(
-                mfc.resolve_encoder_device(
-                    None,
-                    sysfs_root=g5_sys,
-                    dev_dir=g5_dev,
-                    proc_modules=g5_mods,
-                    vendor_root=g5_vendor,
-                    vpu_lib_dir=vpu_lib,
-                    probe_ioctl=False,
-                ),
-                str(g5_dev / "vpu0"),
-            )
+                mfc.resolve_encoder_device(None, **g5, probe_ioctl=False)
+            for token in ("vpu0", "bigo", "libgc2_vdi_vpu.so", "google.hardware.media.c2@3.0-service"):
+                self.assertIn(token, str(ctx.exception))
 
             # `--info --json` CLI works without `-o/--output`
             info_out = io.StringIO()

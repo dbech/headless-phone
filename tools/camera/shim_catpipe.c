@@ -15,18 +15,12 @@
  * License: AGPL-3.0-only
  */
 
-#include <stddef.h>
-#include <stdint.h>
+#include "../_bionic_common.h"
 
-#define RTLD_NOW 2
 #define MAX_SKIP_HANDLES 64
 #define MAX_SKIP_TYPES 16
 #define DEFAULT_SEGMENTER_NODE_TYPE 11
 #define INT_MAX_LL 2147483647
-
-extern void *dlopen(const char *filename, int flags);
-extern void *dlsym(void *handle, const char *symbol);
-extern char *getenv(const char *name);
 
 static void *g_catpipe = NULL;
 static uint64_t (*g_real_create)(int) = NULL;
@@ -98,9 +92,6 @@ static void parse_skip_types_locked(void) {
         }
         if (has_digit && !bad) {
             g_skip_types[g_skip_type_count++] = val;
-        }
-        while (*p && *p != ',') {
-            p++;
         }
     }
 }

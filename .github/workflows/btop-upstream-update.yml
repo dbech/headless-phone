@@ -77,16 +77,14 @@ jobs:
 
           if [[ "${GITHUB_EVENT_NAME}" == "schedule" ]]; then
             BRANCH="chore/btop-${NEW_TAG}"
-            EXISTING_PR="$(gh pr list --head "${BRANCH}" --base master --state open --json number,isCrossRepository | \
-              python3 -c 'import json, sys; print(next((str(p["number"]) for p in json.load(sys.stdin) if not p.get("isCrossRepository")), ""))')"
+            EXISTING_PR="$(python3 .github/actions/scripts/gh-btop-lookup.py pr "${BRANCH}")"
             if [[ -n "${EXISTING_PR}" ]]; then
               echo "Open PR #${EXISTING_PR} already exists for ${NEW_TAG}; skipping scheduled rebuild."
               echo "should_run=false" >> "${GITHUB_OUTPUT}"
               exit 0
             fi
             ISSUE_TITLE="btop: upstream ${NEW_TAG} requires patch/build update"
-            EXISTING_ISSUE="$(gh issue list --state all --search "\"${ISSUE_TITLE}\" in:title" --limit 100 --json number,title,author | \
-              ISSUE_TITLE="${ISSUE_TITLE}" python3 -c 'import json, os, sys; want = os.environ["ISSUE_TITLE"]; bots = {"app/github-actions", "github-actions[bot]", "github-actions"}; print(next((str(i["number"]) for i in json.load(sys.stdin) if i.get("title") == want and (i.get("author") or {}).get("login") in bots), ""))')"
+            EXISTING_ISSUE="$(python3 .github/actions/scripts/gh-btop-lookup.py issue "${ISSUE_TITLE}")"
             if [[ -n "${EXISTING_ISSUE}" ]]; then
               echo "Issue #${EXISTING_ISSUE} already recorded for ${NEW_TAG}; skipping scheduled rebuild."
               echo "should_run=false" >> "${GITHUB_OUTPUT}"
@@ -156,19 +154,8 @@ jobs:
 
           docker pull "${BTOP_BUILD_CONTAINER_IMAGE}"
 
-          mkdir -p "${RUNNER_TEMP}/alarm-cache" "${RUNNER_TEMP}/btop-cache"
-          ALARM_URL="https://mirrors.dotsrc.org/archlinuxarm/os/ArchLinuxARM-aarch64-latest.tar.gz"
-          ALARM_TAR="${RUNNER_TEMP}/alarm-cache/ArchLinuxARM-aarch64-latest.tar.gz"
-          ALARM_SIG="${ALARM_TAR}.sig"
-          curl -fsSL --retry 3 -o "${ALARM_SIG}.tmp" "${ALARM_URL}.sig"
-          curl -fsSL --retry 3 -o "${ALARM_TAR}.tmp" "${ALARM_URL}"
-          mv -f "${ALARM_SIG}.tmp" "${ALARM_SIG}"
-          mv -f "${ALARM_TAR}.tmp" "${ALARM_TAR}"
-
-          GPG_TMP="$(mktemp -d /tmp/alarm-prefetch-gpg-XXXXXX)"
-          trap 'rm -rf "${GPG_TMP}"' EXIT
-          gpg --batch --dearmor < rootfs/arch/keys/alarm-builder.asc > "${GPG_TMP}/alarm.gpg"
-          gpgv --keyring "${GPG_TMP}/alarm.gpg" "${ALARM_SIG}" "${ALARM_TAR}"
+          mkdir -p "${RUNNER_TEMP}/btop-cache"
+          bash .github/actions/scripts/alarm-chroot.sh fetch "${RUNNER_TEMP}/alarm-cache" --force
 
       - name: Test-build Debian .deb and Arch .pkg.tar.zst on arm64
         id: build
@@ -182,62 +169,21 @@ jobs:
           cat > "${BUILD_SCRIPT}" <<'BUILD_EOF'
           #!/usr/bin/env bash
           set -euo pipefail
-          # shellcheck source=/dev/null
-          source packages/btop/VERSIONS.env
 
-          echo "=== Python unit tests (APT, Pacman, Arch, Updater) ==="
-          python3 -m unittest \
+          echo "=== Python unit tests (APT, Pacman, Arch, Recipe Reuse, Updater) ==="
+          python3 tools/run_tests.py --fail-on-skip --timing -v \
             tests/test_apt_repo.py \
             tests/test_pacman_repo.py \
             tests/test_arch_rootfs.py \
-            tests/test_btop_upstream_update.py -v
+            tests/test_btop_recipe_reuse.py \
+            tests/test_btop_upstream_update.py
 
-          echo "=== C++23 tests & Debian arm64 .deb build ==="
-          mkdir -p "${PWD}/out/packages/btop" "${PWD}/out/packages/btop-arch" \
-            "${RUNNER_TEMP}/alarm-cache" "${RUNNER_TEMP}/btop-cache"
-          HOST_UID="$(id -u)"
-          HOST_GID="$(id -g)"
-
-          docker run --rm \
-            -v "${PWD}:/work" \
-            -e HOST_UID="${HOST_UID}" \
-            -e HOST_GID="${HOST_GID}" \
-            "${BTOP_BUILD_CONTAINER_IMAGE}" \
-            bash -euo pipefail -c '
-              export DEBIAN_FRONTEND=noninteractive
-              apt-get -o Acquire::Retries=3 update -qq
-              apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
-                ca-certificates curl file make patch python3 \
-                g++-14 binutils dpkg-dev >/dev/null
-
-              g++-14 -std=c++23 -Wall -Wextra -Wpedantic -Werror -O2 \
-                /work/tests/test_btop_pixel.cpp -o /tmp/test_btop_pixel
-              /tmp/test_btop_pixel
-              rm -f /tmp/test_btop_pixel
-
-              bash /work/packages/btop/build-deb.sh /work/out/packages/btop
-              chown -R "${HOST_UID}:${HOST_GID}" /work/out/packages/btop
-            '
-
-          TMP_EXT="$(mktemp -d /tmp/btop-update-smoke-XXXXXX)"
-          trap 'rm -rf "${TMP_EXT}"' EXIT
-          DEB_FILE="${PWD}/out/packages/btop/btop_${BTOP_DEB_VERSION}_arm64.deb"
-          test -s "${DEB_FILE}"
-          dpkg-deb -x "${DEB_FILE}" "${TMP_EXT}"
-          VER_OUT="$("${TMP_EXT}/usr/bin/btop" --version)"
-          VER_CLEAN="$(printf '%s\n' "${VER_OUT}" | sed -E 's/\x1b\[[0-9;]*[[:alpha:]]//g')"
-          echo "${VER_CLEAN}"
-          grep -Eq "^btop version: ${BTOP_UPSTREAM_VERSION}([+[:space:]]|\$)" <<<"${VER_CLEAN}"
-          grep -Fq "GPU_SUPPORT=true" <<<"${VER_CLEAN}"
+          echo "=== C++23 tests & Debian arm64 .deb build + smoke test ==="
+          bash .github/actions/scripts/btop-ci-build.sh debian-build
+          bash .github/actions/scripts/btop-ci-build.sh debian-smoke
 
           echo "=== Arch Linux ARM aarch64 .pkg.tar.zst build & smoke test ==="
-          sudo env \
-            BOOTSTRAP_MODE=root \
-            ALARM_CACHE="${RUNNER_TEMP}/alarm-cache" \
-            TARBALL_CACHE="${RUNNER_TEMP}/btop-cache" \
-            bash packages/btop/build-arch-pkg.sh "${PWD}/out/packages/btop-arch"
-          sudo chown -R "$(id -u):$(id -g)" "${PWD}/out/packages/btop-arch"
-          test -s "${PWD}/out/packages/btop-arch/headless-btop-${BTOP_UPSTREAM_VERSION}-${BTOP_ARCH_PKGREL}-aarch64.pkg.tar.zst"
+          bash .github/actions/scripts/btop-ci-build.sh arch-build
           BUILD_EOF
           chmod 0755 "${BUILD_SCRIPT}"
 
@@ -499,8 +445,7 @@ jobs:
           Merging this PR into \`master\` will trigger **Package Repositories (APT & Pacman / Cloudflare R2)** to sign and publish updated Debian APT and Arch Pacman repositories to Cloudflare R2.
           EOF
 
-          EXISTING_PR="$(gh pr list --head "${BRANCH}" --base master --state open --json number,isCrossRepository,headRefName | \
-            BRANCH="${BRANCH}" python3 -c 'import json, os, sys; want = os.environ["BRANCH"]; print(next((str(p["number"]) for p in json.load(sys.stdin) if not p.get("isCrossRepository") and p.get("headRefName") == want), ""))')"
+          EXISTING_PR="$(python3 .github/actions/scripts/gh-btop-lookup.py pr "${BRANCH}")"
           if [[ -n "${EXISTING_PR}" ]]; then
             gh pr edit "${EXISTING_PR}" --title "${TITLE}" --body-file "${BODY_FILE}"
             echo "Updated existing PR #${EXISTING_PR}."
@@ -523,8 +468,7 @@ jobs:
           [[ "${NEW_TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Invalid tag: ${NEW_TAG}" >&2; exit 1; }
           TITLE="btop: upstream ${NEW_TAG} requires patch/build update"
 
-          EXISTING_ISSUE="$(gh issue list --state all --search "\"${TITLE}\" in:title" --limit 100 --json number,title,author | \
-            ISSUE_TITLE="${TITLE}" python3 -c 'import json, os, sys; want = os.environ["ISSUE_TITLE"]; bots = {"app/github-actions", "github-actions[bot]", "github-actions"}; print(next((str(i["number"]) for i in json.load(sys.stdin) if i.get("title") == want and (i.get("author") or {}).get("login") in bots), ""))')"
+          EXISTING_ISSUE="$(python3 .github/actions/scripts/gh-btop-lookup.py issue "${TITLE}")"
           if [[ -n "${EXISTING_ISSUE}" ]]; then
             echo "Issue #${EXISTING_ISSUE} already exists for ${NEW_TAG}; skipping duplicate."
             exit 0

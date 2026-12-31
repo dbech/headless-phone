@@ -35,24 +35,21 @@ from __future__ import annotations
 import argparse
 import importlib.util
 import json
-import os
 import pathlib
 import re
 import subprocess
 import sys
-import tempfile
 import time
 from typing import Any
-
-try:
-    import fcntl
-except ImportError:  # pragma: no cover
-    fcntl = None  # type: ignore[assignment]
 
 EXIT_DEFERRED = 75  # sysexits.h EX_TEMPFAIL: retryable offline deferral
 LOG_PREFIX = "[mark-boot-ok]"
 STATE_DIR = pathlib.Path("/var/lib/headless-phone")
-PROC_BOOT_ID_PATH = pathlib.Path("/proc/sys/kernel/random/boot_id")
+BOOT_CTL_CANDIDATES: tuple[str, ...] = (
+    "/usr/sbin/boot-ctl",
+    "/usr/bin/boot-ctl",
+    "/usr/local/sbin/boot-ctl",
+)
 
 
 def _load_bootctrl() -> Any:
@@ -77,40 +74,6 @@ def _load_bootctrl() -> Any:
 
 _bc = _load_bootctrl()
 
-# Re-export bootctrl constants for full backwards compatibility.
-BCB_OFFSET = _bc.BCB_OFFSET
-BCB_SIZE = _bc.BCB_SIZE
-BOOT_CTRL_MAGIC = _bc.BOOT_CTRL_MAGIC
-BOOT_CTRL_VERSION = _bc.BOOT_CTRL_VERSION
-
-DEVINFO_SIZE = _bc.DEVINFO_SIZE
-DEVINFO_MAGIC = _bc.DEVINFO_MAGIC
-DEVINFO_EXPECTED_MAJOR = _bc.DEVINFO_EXPECTED_MAJOR
-DEVINFO_MIN_MINOR = _bc.DEVINFO_MIN_MINOR
-DEVINFO_AB_OFFSET = _bc.DEVINFO_AB_OFFSET
-DEVINFO_FLAG_UNBOOTABLE = _bc.DEVINFO_FLAG_UNBOOTABLE
-DEVINFO_FLAG_SUCCESSFUL = _bc.DEVINFO_FLAG_SUCCESSFUL
-DEVINFO_FLAG_ACTIVE = _bc.DEVINFO_FLAG_ACTIVE
-DEVINFO_FLAG_FASTBOOT_OK = _bc.DEVINFO_FLAG_FASTBOOT_OK
-
-GPT_HEADER_SIGNATURE = _bc.GPT_HEADER_SIGNATURE
-GPT_MIN_HEADER_SIZE = _bc.GPT_MIN_HEADER_SIZE
-GPT_MIN_ENTRY_SIZE = _bc.GPT_MIN_ENTRY_SIZE
-GPT_MAX_ENTRY_SIZE = _bc.GPT_MAX_ENTRY_SIZE
-GPT_MAX_ENTRIES = _bc.GPT_MAX_ENTRIES
-GPT_ATTR_OFFSET = _bc.GPT_ATTR_OFFSET
-GPT_AB_FLAG_OFFSET = _bc.GPT_AB_FLAG_OFFSET
-GPT_AB_PRIORITY_MASK = _bc.GPT_AB_PRIORITY_MASK
-GPT_AB_FLAG_ACTIVE = _bc.GPT_AB_FLAG_ACTIVE
-GPT_AB_TRIES_SHIFT = _bc.GPT_AB_TRIES_SHIFT
-GPT_AB_TRIES_MASK = _bc.GPT_AB_TRIES_MASK
-GPT_AB_FLAG_SUCCESSFUL = _bc.GPT_AB_FLAG_SUCCESSFUL
-GPT_AB_FLAG_UNBOOTABLE = _bc.GPT_AB_FLAG_UNBOOTABLE
-BLKSSZGET = _bc.BLKSSZGET
-
-SLOT_SUFFIX_RE = _bc.SLOT_SUFFIX_RE
-BOOTLOADER_RE = _bc.BOOTLOADER_RE
-
 # Virtual/container/overlay interfaces ignored during the routerless fallback check
 # (when no default route exists). Docker default bridges are `docker*` and `br-<12 hex>`.
 DOCKER_BRIDGE_RE = re.compile(r"^br-[0-9a-f]{12}$")
@@ -129,115 +92,6 @@ VIRTUAL_IFACE_PREFIXES = (
     "dummy",
     "kube",
 )
-
-
-def parse_slot_suffix_text(text: str) -> set[str]:
-    return _bc.parse_slot_suffix_text(text)
-
-
-def parse_bootloader_text(text: str) -> set[str]:
-    return _bc.parse_bootloader_text(text)
-
-
-def read_slot_suffix(sources: tuple[str, ...] = ("/proc/cmdline", "/proc/bootconfig")) -> str | None:
-    return _bc.read_slot_suffix(sources=sources, log_prefix=LOG_PREFIX)
-
-
-def read_bootloader_version_detailed(
-    sources: tuple[str, ...] = ("/proc/cmdline", "/proc/bootconfig"),
-) -> tuple[str | None, str]:
-    return _bc.read_bootloader_version_detailed(sources=sources, log_prefix=LOG_PREFIX)
-
-
-def read_bootloader_version(sources: tuple[str, ...] = ("/proc/cmdline", "/proc/bootconfig")) -> str | None:
-    return _bc.read_bootloader_version(sources=sources, log_prefix=LOG_PREFIX)
-
-
-def read_active_bootchain_digests(
-    slot: int | str,
-    boot_device: str = "",
-) -> tuple[str | None, str | None, str]:
-    return _bc.read_active_bootchain_digests(slot, boot_device=boot_device, log_prefix=LOG_PREFIX)
-
-
-def read_active_abl_elf_sha256(slot: int | str, boot_device: str = "") -> tuple[str | None, str]:
-    return _bc.read_active_abl_elf_sha256(slot, boot_device=boot_device, log_prefix=LOG_PREFIX)
-
-
-def read_config() -> dict[str, str]:
-    return _bc.read_config()
-
-
-def find_unique_part_block_device(partname: str, boot_device: str = "") -> pathlib.Path | None:
-    return _bc.find_unique_part_block_device(partname, boot_device=boot_device, log_prefix=LOG_PREFIX)
-
-
-def validate_devinfo_bytes(raw: bytes, slot: int) -> tuple[bool, str]:
-    return _bc.validate_devinfo_bytes(raw, slot)
-
-
-def check_bootloader_allowlist(
-    allowlist_csv: str,
-    bootloader: str | None,
-    allow_unverified: bool = False,
-    *,
-    allow_abl_sha256_csv: str = "",
-    allow_xbl_sha256_csv: str = "",
-    abl_sha256: str | None = None,
-    xbl_sha256: str | None = None,
-    bootloader_status: str = "",
-) -> tuple[bool, str]:
-    return _bc.check_bootloader_allowlist(
-        allowlist_csv,
-        bootloader,
-        allow_unverified=allow_unverified,
-        allow_abl_sha256_csv=allow_abl_sha256_csv,
-        allow_xbl_sha256_csv=allow_xbl_sha256_csv,
-        abl_sha256=abl_sha256,
-        xbl_sha256=xbl_sha256,
-        bootloader_status=bootloader_status,
-    )
-
-
-def parse_gpt_header(raw: bytes, sector_size: int, expected_lba: int | None = None) -> tuple[dict | None, str]:
-    return _bc.parse_gpt_header(raw, sector_size=sector_size, expected_lba=expected_lba)
-
-
-def detect_gpt_sector_size(fd: int, disk_path: pathlib.Path | None = None) -> int | None:
-    return _bc.detect_gpt_sector_size(fd, disk_path=disk_path)
-
-
-def find_parent_disk_for_part(part_dev: pathlib.Path) -> pathlib.Path | None:
-    return _bc.find_parent_disk_for_part(part_dev)
-
-
-def mark_devinfo(slot: int, boot_device: str, inspect_only: bool) -> int:
-    return _bc.mark_devinfo(slot, boot_device=boot_device, inspect_only=inspect_only, log_prefix=LOG_PREFIX)
-
-
-def mark_bcb(slot: int, boot_device: str, inspect_only: bool) -> int:
-    return _bc.mark_bcb(slot, boot_device=boot_device, inspect_only=inspect_only, log_prefix=LOG_PREFIX)
-
-
-def mark_gpt_ab_fd(
-    fd: int,
-    slot: int,
-    inspect_only: bool,
-    sector_size: int,
-    label: str = "<disk>",
-) -> int:
-    return _bc.mark_gpt_ab_fd(
-        fd,
-        slot=slot,
-        inspect_only=inspect_only,
-        sector_size=sector_size,
-        label=label,
-        log_prefix=LOG_PREFIX,
-    )
-
-
-def mark_gpt_ab(slot: int, boot_device: str, inspect_only: bool) -> int:
-    return _bc.mark_gpt_ab(slot, boot_device=boot_device, inspect_only=inspect_only, log_prefix=LOG_PREFIX)
 
 
 def _is_virtual_non_uplink(ifname: str) -> bool:
@@ -341,207 +195,34 @@ def wait_for_network_and_ssh_ready(wait_seconds: int) -> tuple[bool, str]:
         time.sleep(1.0)
 
 
-def _read_boot_id() -> str | None:
-    try:
-        raw = PROC_BOOT_ID_PATH.read_text(encoding="utf-8", errors="replace").strip()
-        return raw or None
-    except OSError:
-        return None
+def _find_boot_ctl() -> str | None:
+    for cand in BOOT_CTL_CANDIDATES:
+        if pathlib.Path(cand).is_file():
+            return cand
+    return None
 
 
-def _bc_state_allows_reconcile(bc_state: dict[str, Any] | None, slot_idx: int) -> bool:
-    if not isinstance(bc_state, dict) or not bc_state.get("valid"):
-        return False
-    if bc_state.get("active_slot") != slot_idx:
-        return False
-    meta = bc_state.get("meta")
-    if isinstance(meta, dict):
-        if meta.get("boot_lun_consistent") is False or meta.get("boot_lun_error"):
-            return False
-    return True
-
-
-def _reconcile_pending_update_journal(
-    slot: int | str,
-    *,
-    state_dir: pathlib.Path | None = None,
-    bc_state: dict[str, Any] | None = None,
-    boot_id: str | None = None,
-) -> None:
-    """Promote a surviving switched/switching native boot-ctl pending-update.json into
-    last-update.json before clearing it so rollback survives a prior ENOSPC.
-
-    Serialized with `boot-ctl` via `<state_dir>/update.lock` (non-blocking), restricted
-    strictly to native `boot-ctl` journals (`policy == "inactive-ab"`, no legacy `slot_policy`),
-    and enforces the same `boot_id`, live UFS Boot LUN consistency, and `operation="rollback"`
-    invariants as `boot-ctl`.
-    """
-    sdir = state_dir if state_dir is not None else STATE_DIR
-    pending_path = sdir / "pending-update.json"
-    if not pending_path.is_file():
+def _run_boot_ctl_best_effort(args: list[str], *, label: str) -> None:
+    boot_ctl = _find_boot_ctl()
+    if boot_ctl is None:
         return
     try:
-        slot_idx = _bc.normalize_slot(slot)
-        slot_name = _bc.slot_to_name(slot_idx)
-    except ValueError:
-        return
-    if bc_state is not None and not _bc_state_allows_reconcile(bc_state, slot_idx):
-        return
-
-    lock_path = sdir / "update.lock"
-    lock_fd: int | None = None
-    try:
-        lock_fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR | getattr(os, "O_BINARY", 0), 0o600)
-        if fcntl is not None:
-            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError:
-        if lock_fd is not None:
-            try:
-                os.close(lock_fd)
-            except OSError:
-                pass
-        return
-
-    try:
-        if not pending_path.is_file():
-            return
-        try:
-            pending_obj = json.loads(pending_path.read_text(encoding="utf-8"))
-        except (OSError, UnicodeDecodeError, ValueError):
-            return
-        # Only reconcile recognized native boot-ctl journals; preserve legacy os-upgrade
-        # ('slot_policy') journals and half-written ('writing') records untouched.
-        if (
-            not isinstance(pending_obj, dict)
-            or pending_obj.get("policy") != "inactive-ab"
-            or "slot_policy" in pending_obj
-            or pending_obj.get("status") == "writing"
-        ):
-            return
-
-        # Never promote or clear an unconfirmed 'switching' journal from the current (or unknown)
-        # boot session — mirror boot-ctl's same-boot durability invariant.
-        if pending_obj.get("status") == "switching":
-            cur_boot = boot_id if boot_id is not None else _read_boot_id()
-            rec_boot = str(pending_obj.get("boot_id") or "").strip() or None
-            if (not rec_boot) or (not cur_boot) or (rec_boot == cur_boot):
-                return
-
-        # Never clear an unrebooted switch moving AWAY from the currently running slot
-        # (e.g., BCB when the running slot is already marked successful_boot=1).
-        if (
-            pending_obj.get("from_slot") == slot_name
-            and pending_obj.get("to_slot") in ("a", "b")
-            and pending_obj.get("to_slot") != slot_name
-        ):
-            return
-
-        if (
-            pending_obj.get("status") in ("switching", "switched")
-            and pending_obj.get("to_slot") == slot_name
-            and pending_obj.get("from_slot") in ("a", "b")
-            and pending_obj.get("from_slot") != slot_name
-        ):
-            last_path = sdir / "last-update.json"
-            is_rb = pending_obj.get("operation") == "rollback"
-            already_recorded = False
-            if last_path.is_file():
-                try:
-                    last_obj = json.loads(last_path.read_text(encoding="utf-8"))
-                    if isinstance(last_obj, dict) and last_obj.get("policy") == "inactive-ab":
-                        if is_rb:
-                            already_recorded = (
-                                last_obj.get("status") == "rolled-back"
-                                and last_obj.get("rolled_back_to_slot") == slot_name
-                                and last_obj.get("created_at") == pending_obj.get("created_at")
-                            )
-                        else:
-                            already_recorded = (
-                                last_obj.get("to_slot") == slot_name
-                                and last_obj.get("from_slot") == pending_obj.get("from_slot")
-                                and last_obj.get("created_at") == pending_obj.get("created_at")
-                            )
-                except (OSError, UnicodeDecodeError, ValueError):
-                    already_recorded = False
-            if not already_recorded:
-                if is_rb:
-                    promoted = {
-                        **pending_obj,
-                        "status": "rolled-back",
-                        "rolled_back_to_slot": slot_name,
-                    }
-                else:
-                    promoted = {**pending_obj, "status": "switched"}
-                payload = (json.dumps(promoted, indent=2, sort_keys=True) + "\n").encode("utf-8")
-                tmp_path: pathlib.Path | None = None
-                try:
-                    fd, tmp_name = tempfile.mkstemp(prefix=".last-update.", suffix=".tmp", dir=str(sdir))
-                    tmp_path = pathlib.Path(tmp_name)
-                    with os.fdopen(fd, "wb") as fp:
-                        os.fchmod(fp.fileno(), 0o644)
-                        fp.write(payload)
-                        fp.flush()
-                        os.fsync(fp.fileno())
-                    os.replace(tmp_path, last_path)
-                    tmp_path = None
-                except OSError as exc:
-                    if tmp_path is not None:
-                        try:
-                            tmp_path.unlink(missing_ok=True)
-                        except OSError:
-                            pass
-                    print(
-                        f"{LOG_PREFIX} WARN: failed to promote pending-update.json to last-update.json: {exc}",
-                        file=sys.stderr,
-                    )
-                    return
-            try:
-                dfd = os.open(str(sdir), os.O_RDONLY)
-                try:
-                    os.fsync(dfd)
-                finally:
-                    os.close(dfd)
-            except OSError as exc:
-                print(
-                    f"{LOG_PREFIX} WARN: failed to sync {sdir} before retiring pending-update.json: {exc}",
-                    file=sys.stderr,
-                )
-                return
-
-        try:
-            pending_path.unlink(missing_ok=True)
-            try:
-                dfd = os.open(str(sdir), os.O_RDONLY)
-                try:
-                    os.fsync(dfd)
-                finally:
-                    os.close(dfd)
-            except OSError:
-                pass
-        except OSError:
-            pass
-    finally:
-        if fcntl is not None:
-            try:
-                fcntl.flock(lock_fd, fcntl.LOCK_UN)
-            except OSError:
-                pass
-        try:
-            os.close(lock_fd)
-        except OSError:
-            pass
+        res = subprocess.run([boot_ctl, *args], capture_output=True, text=True, check=False, timeout=15)
+        if res.returncode != 0:
+            detail = (res.stderr or res.stdout or "").strip()
+            print(
+                f"{LOG_PREFIX} WARN: boot-ctl {label} exited {res.returncode}"
+                + (f": {detail}" if detail else ""),
+                file=sys.stderr,
+            )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        print(f"{LOG_PREFIX} WARN: boot-ctl {label} skipped: {exc}", file=sys.stderr)
 
 
 def _sync_apt_pins_best_effort() -> None:
     if not pathlib.Path("/etc/apt/apt.conf.d").is_dir():
         return
-    for cand in ("/usr/sbin/boot-ctl", "/usr/bin/boot-ctl", "/usr/local/sbin/boot-ctl"):
-        if pathlib.Path(cand).is_file():
-            try:
-                subprocess.run([cand, "sync-apt-pins"], check=False, timeout=15)
-            except (OSError, subprocess.TimeoutExpired) as exc:
-                print(f"[mark-boot-ok] WARN: boot-ctl sync-apt-pins skipped: {exc}", file=sys.stderr)
-            break
+    _run_boot_ctl_best_effort(["sync-apt-pins"], label="sync-apt-pins")
 
 
 def _find_bootctrl_none_sentinel(state_dir: pathlib.Path | None = None) -> pathlib.Path | None:
@@ -588,8 +269,8 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
-    cfg = read_config()
-    suffix = read_slot_suffix()
+    cfg = _bc.read_config()
+    suffix = _bc.read_slot_suffix(log_prefix=LOG_PREFIX)
     backend = args.backend or cfg["BOOTCTRL_BACKEND"]
     if backend == "devinfo" and not args.inspect and args.backend is None:
         sentinel = _find_bootctrl_none_sentinel()
@@ -602,7 +283,7 @@ def main(argv: list[str] | None = None) -> int:
         # Re-read bootctrl.conf after observing no sentinel so a concurrent postinst
         # that restored BOOTCTRL_BACKEND=none and removed the sentinel between the
         # initial read and the sentinel check cannot leave us using stale devinfo.
-        cfg = read_config()
+        cfg = _bc.read_config()
         backend = cfg["BOOTCTRL_BACKEND"]
         if backend == "devinfo":
             sentinel = _find_bootctrl_none_sentinel()
@@ -641,14 +322,16 @@ def main(argv: list[str] | None = None) -> int:
     slot = 0 if suffix == "_a" else 1
 
     if backend in ("devinfo", "gpt-ab", "bcb") and not args.inspect:
-        bl_val, bl_status = read_bootloader_version_detailed()
+        bl_val, bl_status = _bc.read_bootloader_version_detailed(log_prefix=LOG_PREFIX)
         abl_sha: str | None = None
         xbl_sha: str | None = None
         if bl_val is None and bl_status == "absent" and allow_abl_sha256.strip() and allow_xbl_sha256.strip():
-            abl_sha, xbl_sha, bc_detail = read_active_bootchain_digests(slot, boot_device=boot_device)
+            abl_sha, xbl_sha, bc_detail = _bc.read_active_bootchain_digests(
+                slot, boot_device=boot_device, log_prefix=LOG_PREFIX
+            )
             if abl_sha is None or xbl_sha is None:
                 print(f"{LOG_PREFIX} ERROR: {bc_detail}", file=sys.stderr)
-        bl_ok, bl_reason = check_bootloader_allowlist(
+        bl_ok, bl_reason = _bc.check_bootloader_allowlist(
             allow_bootloaders,
             bl_val,
             allow_unverified=args.allow_unverified_bootloader,
@@ -672,18 +355,20 @@ def main(argv: list[str] | None = None) -> int:
 
     rc = 1
     if backend == "devinfo":
-        rc = mark_devinfo(slot, boot_device=boot_device, inspect_only=args.inspect)
+        rc = _bc.mark_devinfo(slot, boot_device=boot_device, inspect_only=args.inspect, log_prefix=LOG_PREFIX)
     elif backend == "gpt-ab":
-        rc = mark_gpt_ab(slot, boot_device=boot_device, inspect_only=args.inspect)
+        rc = _bc.mark_gpt_ab(slot, boot_device=boot_device, inspect_only=args.inspect, log_prefix=LOG_PREFIX)
     elif backend == "bcb":
-        rc = mark_bcb(slot, boot_device=boot_device, inspect_only=args.inspect)
+        rc = _bc.mark_bcb(slot, boot_device=boot_device, inspect_only=args.inspect, log_prefix=LOG_PREFIX)
 
     if rc == 0 and not args.inspect:
-        # Reconcile and clear stale pending-update.json once booted and confirmed on to_slot
-        # with consistent bootctrl/UFS state, and refresh Debian apt autoremove kernel pins.
+        # Delegate native pending-update.json reconciliation (including pending-flash retirement)
+        # and Debian apt autoremove pin refresh to boot-ctl.
         if (STATE_DIR / "pending-update.json").is_file():
-            bc_state = _bc.inspect(backend, boot_device=boot_device)
-            _reconcile_pending_update_journal(_bc.slot_to_name(slot), bc_state=bc_state)
+            _run_boot_ctl_best_effort(
+                ["reconcile-pending", "--slot", _bc.slot_to_name(slot)],
+                label="reconcile-pending",
+            )
         _sync_apt_pins_best_effort()
     return rc
 

@@ -90,6 +90,40 @@ COMMON_CFLAGS=(
   "-D_WASI_EMULATED_PROCESS_CLOCKS"
 )
 
+compile_parallel() {
+  local label="$1" obj_dir="$2" out_var="$3"
+  shift 3
+  local -a extra_cflags=()
+  while (( $# > 0 )) && [[ "$1" != "--" ]]; do
+    extra_cflags+=("$1")
+    shift
+  done
+  shift # skip "--"
+
+  local -n out_objs="${out_var}"
+  out_objs=()
+  local -a pids=()
+  local src base obj
+  for src in "$@"; do
+    base="$(basename "${src}" .c)"
+    obj="${obj_dir}/${base}.o"
+    out_objs+=("${obj}")
+    while (( $(jobs -pr | wc -l) >= WASM_JOBS )); do
+      wait -n || true
+    done
+    "${CC}" "${COMMON_CFLAGS[@]}" "${extra_cflags[@]}" -c "${src}" -o "${obj}" &
+    pids+=("$!")
+  done
+  local fail=0 pid
+  for pid in "${pids[@]}"; do
+    wait "${pid}" || fail=1
+  done
+  if (( fail != 0 )); then
+    echo "ERROR: one or more ${label} WASM compilation jobs failed" >&2
+    exit 1
+  fi
+}
+
 echo "=== Building zstd-stream.wasm (zstd ${ZSTD_VER}) ==="
 ZSTD_OBJ_DIR="${WORK_ROOT}/obj/zstd"
 rm -rf "${ZSTD_OBJ_DIR}"
@@ -110,33 +144,14 @@ ZSTD_DEC_SRCS=(
   "${ZSTD_SRC}/lib/decompress/zstd_decompress_block.c"
 )
 
-ZSTD_OBJS=()
-ZSTD_PIDS=()
-for src in "${ZSTD_COMMON_SRCS[@]}" "${ZSTD_DEC_SRCS[@]}" "${SCRIPT_DIR}/zstd_stream.c"; do
-  base="$(basename "${src}" .c)"
-  obj="${ZSTD_OBJ_DIR}/${base}.o"
-  ZSTD_OBJS+=("${obj}")
-  while (( $(jobs -pr | wc -l) >= WASM_JOBS )); do
-    wait -n || true
-  done
-  "${CC}" "${COMMON_CFLAGS[@]}" \
-    -I"${ZSTD_SRC}/lib" \
-    -I"${ZSTD_SRC}/lib/common" \
-    -I"${ZSTD_SRC}/lib/decompress" \
-    -DZSTD_DISABLE_ASM=1 \
-    -DZSTD_LEGACY_SUPPORT=0 \
-    -DZSTD_MULTITHREAD=0 \
-    -c "${src}" -o "${obj}" &
-  ZSTD_PIDS+=("$!")
-done
-ZSTD_FAIL=0
-for pid in "${ZSTD_PIDS[@]}"; do
-  wait "${pid}" || ZSTD_FAIL=1
-done
-if (( ZSTD_FAIL != 0 )); then
-  echo "ERROR: one or more zstd WASM compilation jobs failed" >&2
-  exit 1
-fi
+compile_parallel "zstd" "${ZSTD_OBJ_DIR}" ZSTD_OBJS \
+  -I"${ZSTD_SRC}/lib" \
+  -I"${ZSTD_SRC}/lib/common" \
+  -I"${ZSTD_SRC}/lib/decompress" \
+  -DZSTD_DISABLE_ASM=1 \
+  -DZSTD_LEGACY_SUPPORT=0 \
+  -DZSTD_MULTITHREAD=0 \
+  -- "${ZSTD_COMMON_SRCS[@]}" "${ZSTD_DEC_SRCS[@]}" "${SCRIPT_DIR}/zstd_stream.c"
 
 "${CC}" "${COMMON_CFLAGS[@]}" \
   -mexec-model=reactor \
@@ -318,36 +333,17 @@ E2FS_SRCS=(
   "${E2FS_SRC}/lib/ext2fs/version.c"
 )
 
-E2FS_OBJS=()
-E2FS_PIDS=()
-for src in "${E2FS_SRCS[@]}" "${SCRIPT_DIR}/ext4_seed.c"; do
-  base="$(basename "${src}" .c)"
-  obj="${E2FS_BUILD}/${base}.o"
-  E2FS_OBJS+=("${obj}")
-  while (( $(jobs -pr | wc -l) >= WASM_JOBS )); do
-    wait -n || true
-  done
-  "${CC}" "${COMMON_CFLAGS[@]}" \
-    -DHAVE_CONFIG_H \
-    -I"${E2FS_BUILD}/inc" \
-    -I"${E2FS_BUILD}/inc/ext2fs" \
-    -I"${E2FS_SRC}/lib" \
-    -I"${E2FS_SRC}/lib/ext2fs" \
-    -I"${E2FS_SRC}/lib/et" \
-    -Wno-unused-parameter \
-    -Wno-sign-compare \
-    -Wno-deprecated-declarations \
-    -c "${src}" -o "${obj}" &
-  E2FS_PIDS+=("$!")
-done
-E2FS_FAIL=0
-for pid in "${E2FS_PIDS[@]}"; do
-  wait "${pid}" || E2FS_FAIL=1
-done
-if (( E2FS_FAIL != 0 )); then
-  echo "ERROR: one or more e2fsprogs WASM compilation jobs failed" >&2
-  exit 1
-fi
+compile_parallel "e2fsprogs" "${E2FS_BUILD}" E2FS_OBJS \
+  -DHAVE_CONFIG_H \
+  -I"${E2FS_BUILD}/inc" \
+  -I"${E2FS_BUILD}/inc/ext2fs" \
+  -I"${E2FS_SRC}/lib" \
+  -I"${E2FS_SRC}/lib/ext2fs" \
+  -I"${E2FS_SRC}/lib/et" \
+  -Wno-unused-parameter \
+  -Wno-sign-compare \
+  -Wno-deprecated-declarations \
+  -- "${E2FS_SRCS[@]}" "${SCRIPT_DIR}/ext4_seed.c"
 
 "${AR}" rcs "${E2FS_BUILD}/libext2fs_wasm.a" "${E2FS_OBJS[@]}"
 
@@ -357,6 +353,7 @@ fi
   -Wl,--export=malloc \
   -Wl,--export=free \
   -Wl,--export=headless_probe_rootfs_capabilities \
+  -Wl,--export=headless_read_regular_file \
   -Wl,--export=headless_inject_nocloud_seed \
   -Wl,--export=headless_last_error_ptr \
   -Wl,--export=headless_last_error_len \

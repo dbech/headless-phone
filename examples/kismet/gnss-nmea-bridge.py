@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import pathlib
 import select
 import shutil
 import signal
@@ -23,35 +24,24 @@ import socket
 import subprocess
 import sys
 import threading
-import time
-from typing import Any, Callable, Iterable
+from typing import Any, Callable
+
+_THIS_DIR = str(pathlib.Path(__file__).resolve().parent)
+if _THIS_DIR not in sys.path:
+    sys.path.insert(0, _THIS_DIR)
+
+import kismet_config as _kismet_config
 
 DEFAULT_BIND = "127.0.0.1"
 DEFAULT_PORT = 10110
 MAX_CLIENTS = 8
 
+_wait_interruptible = _kismet_config.wait_interruptible
+
 
 def is_valid_nmea_sentence(line: str) -> bool:
-    """Validate standard NMEA 0183 `$...*HH` checksum."""
-    s = line.strip()
-    if not s.startswith("$") or "*" not in s:
-        return False
-    body, csum = s[1:].rsplit("*", 1)
-    if len(csum) != 2 or not body:
-        return False
-    try:
-        expected = int(csum, 16)
-    except ValueError:
-        return False
-    calc = 0
-    for ch in body.encode("ascii", errors="ignore"):
-        calc ^= ch
-    return calc == expected
-
-
-def format_nmea_wire(line: str) -> bytes:
-    """Normalize a verified NMEA sentence to CRLF-terminated ASCII bytes."""
-    return (line.strip() + "\r\n").encode("ascii", errors="ignore")
+    """Validate strict ASCII NMEA 0183 `$...*HH` checksum."""
+    return _kismet_config.verify_nmea_checksum(line) is not None
 
 
 class NmeaTcpBroadcaster:
@@ -75,10 +65,14 @@ class NmeaTcpBroadcaster:
 
     def start(self) -> None:
         srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        srv.bind((self.host, self.port))
-        srv.listen(self.max_clients)
-        srv.setblocking(False)
+        try:
+            srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            srv.bind((self.host, self.port))
+            srv.listen(self.max_clients)
+            srv.setblocking(False)
+        except BaseException:
+            srv.close()
+            raise
         self._sock = srv
         self._stop.clear()
         self._accept_thread = threading.Thread(target=self._accept_loop, name="nmea-accept", daemon=True)
@@ -111,7 +105,7 @@ class NmeaTcpBroadcaster:
         """Broadcast a valid NMEA sentence to all connected clients. Returns client count."""
         if not is_valid_nmea_sentence(line):
             return 0
-        payload = format_nmea_wire(line)
+        payload = (line.strip() + "\r\n").encode("ascii")
         sent_to = 0
         dead: list[socket.socket] = []
         with self._lock:
@@ -122,8 +116,7 @@ class NmeaTcpBroadcaster:
                 except OSError:
                     dead.append(conn)
             for conn in dead:
-                if conn in self._clients:
-                    self._clients.remove(conn)
+                self._clients.remove(conn)
                 try:
                     conn.close()
                 except OSError:
@@ -147,18 +140,6 @@ class NmeaTcpBroadcaster:
             except OSError:
                 pass
             self._sock = None
-
-
-def pump_lines(lines: Iterable[str], broadcaster: NmeaTcpBroadcaster, stop_event: threading.Event) -> int:
-    """Forward valid NMEA lines from an iterator until EOF or stop_event."""
-    forwarded = 0
-    for raw in lines:
-        if stop_event.is_set():
-            break
-        if is_valid_nmea_sentence(raw):
-            broadcaster.broadcast_line(raw)
-            forwarded += 1
-    return forwarded
 
 
 def pump_fd_stream(
@@ -198,21 +179,6 @@ def pump_fd_stream(
         if len(buf) > 16384:
             buf.clear()
     return forwarded
-
-
-def _wait_interruptible(seconds: float, wake_fd: int, is_stopped: Callable[[], bool]) -> None:
-    """Sleep up to `seconds` while waking immediately on wake_fd or is_stopped()."""
-    deadline = time.monotonic() + max(0.0, seconds)
-    while not is_stopped():
-        rem = deadline - time.monotonic()
-        if rem <= 0:
-            break
-        try:
-            rlist, _, _ = select.select([wake_fd], [], [], min(0.25, rem))
-        except (OSError, ValueError):
-            break
-        if rlist:
-            break
 
 
 def _terminate_child(proc: subprocess.Popen[Any]) -> None:
@@ -255,9 +221,7 @@ def run_bridge(
         return 2
 
     sig_stop = [False]
-    wake_r, wake_w = os.pipe()
-    os.set_blocking(wake_r, False)
-    os.set_blocking(wake_w, False)
+    wake = _kismet_config.SignalSafeWake()
 
     def is_stopped() -> bool:
         return sig_stop[0] or (stop_event is not None and stop_event.is_set())
@@ -266,23 +230,20 @@ def run_bridge(
         # Strictly lock-free signal handler: never call threading.Event.set() or
         # acquire any lock from signal context.
         sig_stop[0] = True
-        try:
-            os.write(wake_w, b"\x01")
-        except OSError:
-            pass
+        wake.set()
 
-    prev_int = None
-    prev_term = None
-    if install_signals:
-        prev_int = signal.signal(signal.SIGINT, _on_signal)
-        prev_term = signal.signal(signal.SIGTERM, _on_signal)
-
+    prev_int: Any = None
+    prev_term: Any = None
     broadcaster = NmeaTcpBroadcaster(host=host, port=port)
-    broadcaster.start()
-    print(f"[kismet-gnss] serving NMEA 0183 on tcp://{host}:{broadcaster.bound_port}", flush=True)
-
     spawn = popen_factory or subprocess.Popen
     try:
+        if install_signals:
+            prev_int = signal.signal(signal.SIGINT, _on_signal)
+            prev_term = signal.signal(signal.SIGTERM, _on_signal)
+
+        broadcaster.start()
+        print(f"[kismet-gnss] serving NMEA 0183 on tcp://{host}:{broadcaster.bound_port}", flush=True)
+
         while not is_stopped():
             proc = spawn(
                 [ctl, "nmea", "--duration", "0", "--raw"],
@@ -291,7 +252,7 @@ def run_bridge(
             )
             try:
                 if proc.stdout is not None and not is_stopped():
-                    pump_fd_stream(proc.stdout.fileno(), broadcaster, is_stopped, wake_fd=wake_r)
+                    pump_fd_stream(proc.stdout.fileno(), broadcaster, is_stopped, wake_fd=wake.read_fd)
             finally:
                 _terminate_child(proc)
 
@@ -301,17 +262,14 @@ def run_bridge(
                     file=sys.stderr,
                     flush=True,
                 )
-                _wait_interruptible(restart_delay_s, wake_r, is_stopped)
+                _wait_interruptible(restart_delay_s, wake.read_fd, is_stopped)
     finally:
         broadcaster.close()
-        if install_signals and prev_int is not None and prev_term is not None:
+        if prev_int is not None:
             signal.signal(signal.SIGINT, prev_int)
+        if prev_term is not None:
             signal.signal(signal.SIGTERM, prev_term)
-        for fd in (wake_r, wake_w):
-            try:
-                os.close(fd)
-            except OSError:
-                pass
+        wake.close()
     return 0
 
 

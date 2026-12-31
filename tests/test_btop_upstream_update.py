@@ -5,29 +5,27 @@ from __future__ import annotations
 
 import hashlib
 import http.server
-import importlib.util
 import io
 import json
 import os
 import pathlib
 import shutil
 import subprocess
+import sys
 import tarfile
 import tempfile
 import threading
 import unittest
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from tests._helpers import load_script_module
 
 
 def _load_updater():
-    mod_path = REPO_ROOT / "packages" / "btop" / "update_upstream.py"
-    spec = importlib.util.spec_from_file_location("btop_update_upstream", mod_path)
-    if spec is None or spec.loader is None:
-        raise RuntimeError(f"failed to load {mod_path}")
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
+    return load_script_module("packages/btop/update_upstream.py", "btop_update_upstream")
 
 
 def _make_fake_upstream_tarball(dest: pathlib.Path, version: str, files: dict[str, bytes]) -> str:

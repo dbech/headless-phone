@@ -25,29 +25,7 @@
  * License: AGPL-3.0-only
  */
 
-#include <limits.h>
-#include <stddef.h>
-#include <stdint.h>
-
-#define RTLD_NOW          2
-#define RTLD_GLOBAL       0x100
-#define O_RDONLY          0
-#define SEEK_SET          0
-#define SEEK_END          2
-#define F_OK              0
-#define CLOCK_MONOTONIC   1
-#define EINTR             4
-#define F_DUPFD_CLOEXEC   1030
-#define EFD_CLOEXEC       02000000
-#define POLLIN            0x0001
-#define SYS_exit_group    94
-#define SYS_memfd_create  279
-#define PROP_VALUE_MAX    92
-
-struct timespec {
-    long tv_sec;
-    long tv_nsec;
-};
+#include "../_bionic_common.h"
 
 /* LiteRT-LM C API opaque types & enums (ABI-matched to v1.1.0 / v0.20.1) */
 typedef int LiteRtLmStatusCode;
@@ -69,247 +47,48 @@ typedef struct LiteRtLmLoadedFile LiteRtLmLoadedFile;
 typedef void (*LiteRtLmStreamCallback)(void *callback_data,
                                        const LiteRtLmStreamChunk *chunk);
 
-extern void *dlopen(const char *filename, int flag);
-extern void *dlsym(void *handle, const char *symbol);
-extern const char *dlerror(void);
-extern int fprintf(void *stream, const char *fmt, ...);
-extern int dprintf(int fd, const char *fmt, ...);
-extern int fflush(void *stream);
-extern int strcmp(const char *a, const char *b);
-extern size_t strlen(const char *s);
-extern void *memcpy(void *dst, const void *src, size_t n);
-extern void *memset(void *dst, int c, size_t n);
-extern int atoi(const char *s);
-extern double strtod(const char *nptr, char **endptr);
-extern int open(const char *path, int flags, ...);
-extern int close(int fd);
-extern int dup2(int oldfd, int newfd);
-extern int fcntl(int fd, int cmd, ...);
-extern long lseek(int fd, long offset, int whence);
-extern long read(int fd, void *buf, size_t count);
-extern long write(int fd, const void *buf, size_t count);
-extern int ftruncate(int fd, long length);
-extern int eventfd(unsigned int initval, int flags);
-extern int poll(void *fds, unsigned long nfds, int timeout);
-extern long syscall(long number, ...);
-extern int *__errno(void);
-extern void *malloc(size_t sz);
-extern void *realloc(void *p, size_t sz);
-extern void free(void *p);
-extern char *getenv(const char *name);
-extern int clock_gettime(int clk_id, struct timespec *tp);
-extern void *stderr;
-
 /* -------------------------------------------------------------------------
  * Minimal Android property & ashmem shims exported to vendor/LiteRT libs
  * ------------------------------------------------------------------------- */
 
 static const char *lookup_prop(const char *name) {
     if (!name) return NULL;
-    if (strcmp(name, "ro.board.platform") == 0) {
-        const char *env = getenv("HEADLESS_LM_PLATFORM");
-        if (!env || !env[0]) env = getenv("HEADLESS_TPU_PLATFORM");
-        if (env && env[0] && strlen(env) < PROP_VALUE_MAX) return env;
-        return "laguna";
-    }
-    if (strcmp(name, "ro.hardware") == 0 ||
-        strcmp(name, "ro.product.board") == 0 ||
-        strcmp(name, "ro.product.device") == 0 ||
-        strcmp(name, "ro.product.vendor.device") == 0) {
-        const char *env = getenv("HEADLESS_LM_DEVICE");
-        if (!env || !env[0]) env = getenv("HEADLESS_TPU_DEVICE");
-        if (env && env[0] && strlen(env) < PROP_VALUE_MAX) return env;
-        return "rango";
-    }
-    if (strcmp(name, "ro.soc.model") == 0 ||
-        strcmp(name, "ro.chipname") == 0 ||
-        strcmp(name, "ro.hardware.chipname") == 0) {
-        const char *env = getenv("HEADLESS_LM_SOC_MODEL");
-        if (env && env[0] && strlen(env) < PROP_VALUE_MAX) return env;
-        return "Tensor G5";
-    }
-    if (strcmp(name, "ro.boot.hw.soc.rev") == 0) {
-        const char *env = getenv("HEADLESS_LM_SOC_REV");
-        if (env && env[0] && strlen(env) < PROP_VALUE_MAX) return env;
-        return "2";
-    }
-    if (strcmp(name, "ro.build.version.sdk") == 0) {
-        const char *env = getenv("HEADLESS_LM_SDK_INT");
-        if (env && env[0] && strlen(env) < PROP_VALUE_MAX) return env;
-        return "36";
-    }
-    if (strcmp(name, "ro.build.type") == 0) {
-        return "user";
-    }
-    if (strcmp(name, "ro.arch") == 0) {
-        return "arm64";
+    static const struct {
+        const char *prop;
+        const char *env1;
+        const char *env2;
+        const char *fallback;
+    } kProps[] = {
+        { "ro.board.platform",       "HEADLESS_LM_PLATFORM",  "HEADLESS_TPU_PLATFORM", "laguna"    },
+        { "ro.hardware",             "HEADLESS_LM_DEVICE",    "HEADLESS_TPU_DEVICE",   "rango"     },
+        { "ro.product.board",        "HEADLESS_LM_DEVICE",    "HEADLESS_TPU_DEVICE",   "rango"     },
+        { "ro.product.device",       "HEADLESS_LM_DEVICE",    "HEADLESS_TPU_DEVICE",   "rango"     },
+        { "ro.product.vendor.device","HEADLESS_LM_DEVICE",    "HEADLESS_TPU_DEVICE",   "rango"     },
+        { "ro.soc.model",            "HEADLESS_LM_SOC_MODEL", NULL,                    "Tensor G5" },
+        { "ro.chipname",             "HEADLESS_LM_SOC_MODEL", NULL,                    "Tensor G5" },
+        { "ro.hardware.chipname",    "HEADLESS_LM_SOC_MODEL", NULL,                    "Tensor G5" },
+        { "ro.boot.hw.soc.rev",      "HEADLESS_LM_SOC_REV",   NULL,                    "2"         },
+        { "ro.build.version.sdk",    "HEADLESS_LM_SDK_INT",   NULL,                    "36"        },
+        { "ro.build.type",           NULL,                    NULL,                    "user"      },
+        { "ro.arch",                 NULL,                    NULL,                    "arm64"     },
+    };
+    for (size_t i = 0; i < sizeof(kProps) / sizeof(kProps[0]); i++) {
+        if (strcmp(name, kProps[i].prop) == 0) {
+            const char *env = kProps[i].env1 ? getenv(kProps[i].env1) : NULL;
+            if ((!env || !env[0]) && kProps[i].env2) env = getenv(kProps[i].env2);
+            if (env && env[0] && strlen(env) < PROP_VALUE_MAX) return env;
+            return kProps[i].fallback;
+        }
     }
     return NULL;
 }
 
-int __system_property_get(const char *name, char *value) {
-    const char *v = lookup_prop(name);
-    if (v && value) {
-        size_t len = strlen(v);
-        if (len >= PROP_VALUE_MAX) len = PROP_VALUE_MAX - 1;
-        memcpy(value, v, len);
-        value[len] = '\0';
-        return (int)len;
-    }
-    if (value) value[0] = '\0';
-    return 0;
-}
-
-const void *__system_property_find(const char *name) {
-    return (const void *)lookup_prop(name);
-}
-
-void __system_property_read_callback(
-    const void *pi,
-    void (*cb)(void *cookie, const char *name, const char *value, unsigned serial),
-    void *cookie
-) {
-    if (pi && cb) {
-        cb(cookie, "prop", (const char *)pi, 1);
-    }
-}
-
-int ASharedMemory_create(const char *name, size_t size) {
-    int fd = (int)syscall(SYS_memfd_create, name ? name : "litert_lm", 0U);
-    if (fd >= 0 && size > 0) {
-        if (ftruncate(fd, (long)size) != 0) {
-            close(fd);
-            return -1;
-        }
-    }
-    return fd;
-}
-
-int ASharedMemory_setProt(int fd, int prot) {
-    (void)fd;
-    (void)prot;
-    return 0;
-}
-
-size_t ASharedMemory_getSize(int fd) {
-    long cur = lseek(fd, 0, SEEK_END);
-    if (cur < 0) return 0;
-    lseek(fd, 0, SEEK_SET);
-    return (size_t)cur;
-}
-
-/* -------------------------------------------------------------------------
- * Bionic CRT entry point
- * ------------------------------------------------------------------------- */
-
-typedef struct {
-    void (**preinit)(void);
-    void (**init)(void);
-    void (**fini)(void);
-} structors_array_t;
-
-static void (*null_arr[2])(void) = { (void (*)(void))-1, (void (*)(void))0 };
-const structors_array_t __bionic_structors = { null_arr, null_arr, null_arr };
-
-extern void __libc_init(
-    void *raw_args,
-    void (*onexit)(void),
-    int (*slingshot)(int, char **, char **),
-    const structors_array_t *structors
-);
+BIONIC_DEFINE_SYSTEM_PROPS(lookup_prop)
+BIONIC_DEFINE_ASHMEM("litert_lm")
 
 /* -------------------------------------------------------------------------
  * Utilities
  * ------------------------------------------------------------------------- */
-
-static double now_ms(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec / 1e6;
-}
-
-static int write_exact(int fd, const void *buf, size_t count) {
-    const unsigned char *p = (const unsigned char *)buf;
-    size_t sent = 0;
-    while (sent < count) {
-        long n = write(fd, p + sent, count - sent);
-        if (n < 0) {
-            if (*__errno() == EINTR) continue;
-            return -1;
-        }
-        if (n == 0) return -1;
-        sent += (size_t)n;
-    }
-    return 0;
-}
-
-static int open_proto_fd(void) {
-    int pfd = fcntl(1, F_DUPFD_CLOEXEC, 3);
-    if (pfd < 0) {
-        fprintf(stderr, "[headless-lm-worker] failed to duplicate protocol stdout fd\n");
-        return -1;
-    }
-    if (dup2(2, 1) < 0) {
-        fprintf(stderr, "[headless-lm-worker] failed to redirect stdout to stderr\n");
-        close(pfd);
-        return -1;
-    }
-    return pfd;
-}
-
-static int write_json_escaped(int fd, const char *s) {
-    if (write_exact(fd, "\"", 1) != 0) return -1;
-    if (s) {
-        for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
-            if (*p == '"' || *p == '\\') {
-                char esc[2] = { '\\', (char)*p };
-                if (write_exact(fd, esc, 2) != 0) return -1;
-            } else if (*p == '\n') {
-                if (write_exact(fd, "\\n", 2) != 0) return -1;
-            } else if (*p == '\r') {
-                if (write_exact(fd, "\\r", 2) != 0) return -1;
-            } else if (*p == '\t') {
-                if (write_exact(fd, "\\t", 2) != 0) return -1;
-            } else if (*p < 0x20) {
-                if (dprintf(fd, "\\u%04x", (unsigned)*p) < 0) return -1;
-            } else {
-                if (write_exact(fd, p, 1) != 0) return -1;
-            }
-        }
-    }
-    return write_exact(fd, "\"", 1);
-}
-
-static char *read_text_file(const char *path) {
-    int fd = open(path, O_RDONLY);
-    if (fd < 0) return NULL;
-    long sz = lseek(fd, 0, SEEK_END);
-    if (sz < 0) {
-        close(fd);
-        return NULL;
-    }
-    lseek(fd, 0, SEEK_SET);
-    char *buf = (char *)malloc((size_t)sz + 1);
-    if (!buf) {
-        close(fd);
-        return NULL;
-    }
-    size_t got = 0;
-    while (got < (size_t)sz) {
-        long n = read(fd, buf + got, (size_t)sz - got);
-        if (n < 0) {
-            if (*__errno() == EINTR) continue;
-            free(buf);
-            close(fd);
-            return NULL;
-        }
-        if (n == 0) break;
-        got += (size_t)n;
-    }
-    close(fd);
-    buf[got] = '\0';
-    return buf;
-}
 
 static char *build_user_message_json(const char *prompt) {
     const char *prefix = "{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"";
@@ -324,30 +103,7 @@ static char *build_user_message_json(const char *prompt) {
     memcpy(out + pos, prefix, pre_len);
     pos += pre_len;
     for (size_t i = 0; i < plen; i++) {
-        unsigned char c = (unsigned char)prompt[i];
-        if (c == '"' || c == '\\') {
-            out[pos++] = '\\';
-            out[pos++] = (char)c;
-        } else if (c == '\n') {
-            out[pos++] = '\\';
-            out[pos++] = 'n';
-        } else if (c == '\r') {
-            out[pos++] = '\\';
-            out[pos++] = 'r';
-        } else if (c == '\t') {
-            out[pos++] = '\\';
-            out[pos++] = 't';
-        } else if (c < 0x20) {
-            static const char hex[] = "0123456789abcdef";
-            out[pos++] = '\\';
-            out[pos++] = 'u';
-            out[pos++] = '0';
-            out[pos++] = '0';
-            out[pos++] = hex[(c >> 4) & 0xf];
-            out[pos++] = hex[c & 0xf];
-        } else {
-            out[pos++] = (char)c;
-        }
+        pos += bionic_escape_json_byte((unsigned char)prompt[i], out + pos);
     }
     size_t suf_len = strlen(suffix);
     memcpy(out + pos, suffix, suf_len);
@@ -660,10 +416,9 @@ static const char *model_type_name(int t) {
     }
 }
 
-static void write_benchmark_json(int fd, const lm_api_t *api, LiteRtLmBenchmarkInfo *bi) {
+static int write_benchmark_json(int fd, const lm_api_t *api, LiteRtLmBenchmarkInfo *bi) {
     if (!bi) {
-        write_exact(fd, "null", 4);
-        return;
+        return bionic_write_exact(fd, "null", 4);
     }
     double ttft = 0.0, init_s = 0.0;
     size_t np = 0, nd = 0;
@@ -685,14 +440,14 @@ static void write_benchmark_json(int fd, const lm_api_t *api, LiteRtLmBenchmarkI
         if (api->bench_decode_tps) api->bench_decode_tps(bi, nd - 1, &last_d_tps);
     }
 
-    dprintf(
+    return dprintf(
         fd,
         "{\"init_time_s\":%.4f,\"ttft_s\":%.4f,\"max_num_tokens\":%d,"
         "\"prefill_turns\":%zu,\"decode_turns\":%zu,"
         "\"prefill_tokens\":%zu,\"prefill_tokens_per_sec\":%.2f,"
         "\"decode_tokens\":%zu,\"decode_tokens_per_sec\":%.2f}",
         init_s, ttft, max_tok, np, nd, last_p_toks, last_p_tps, last_d_toks, last_d_tps
-    );
+    ) < 0 ? -1 : 0;
 }
 
 /* -------------------------------------------------------------------------
@@ -714,7 +469,7 @@ static int cmd_inspect(int argc, char **argv) {
         }
     }
 
-    int pfd = open_proto_fd();
+    int pfd = bionic_open_proto_fd("[headless-lm-worker]");
     if (pfd < 0) return 1;
 
     lm_api_t api;
@@ -759,103 +514,112 @@ static int cmd_inspect(int argc, char **argv) {
         api.loaded_file_modality_supported_backends(lf, 0, backends, 8, &n_backends);
     }
 
-    dprintf(pfd, "{\"status\":\"ok\",\"api_version\":\"%d.%d.%d\",\"model_type\":\"%s\","
-                 "\"max_context_tokens\":%u,\"is_dynamic_context\":%s,"
-                 "\"supports_thinking\":%s,\"supports_function_calling\":%s,"
-                 "\"npu_brand\":\"%s\",\"soc_name\":",
-            maj, min, pat, model_type_name(mtype), max_ctx,
-            dyn_ctx ? "true" : "false", think ? "true" : "false", fn_call ? "true" : "false",
-            npu_brand_name(npu_brand));
-    if (soc) write_json_escaped(pfd, soc); else write_exact(pfd, "null", 4);
-    write_exact(pfd, ",\"min_runtime_version\":", 23);
-    if (min_ver) write_json_escaped(pfd, min_ver); else write_exact(pfd, "null", 4);
-    write_exact(pfd, ",\"supported_backends\":[", 23);
-    for (size_t i = 0; i < n_backends && i < 8; i++) {
-        if (i > 0) write_exact(pfd, ",", 1);
-        write_json_escaped(pfd, backend_type_name(backends[i]));
+    int wr_ok = (dprintf(pfd, "{\"status\":\"ok\",\"api_version\":\"%d.%d.%d\",\"model_type\":\"%s\","
+                              "\"max_context_tokens\":%u,\"is_dynamic_context\":%s,"
+                              "\"supports_thinking\":%s,\"supports_function_calling\":%s,"
+                              "\"npu_brand\":\"%s\",\"soc_name\":",
+                         maj, min, pat, model_type_name(mtype), max_ctx,
+                         dyn_ctx ? "true" : "false", think ? "true" : "false", fn_call ? "true" : "false",
+                         npu_brand_name(npu_brand)) >= 0) &&
+                ((soc ? bionic_write_json_escaped(pfd, soc) : bionic_write_exact(pfd, "null", 4)) == 0) &&
+                (bionic_write_exact(pfd, ",\"min_runtime_version\":", 23) == 0) &&
+                ((min_ver ? bionic_write_json_escaped(pfd, min_ver) : bionic_write_exact(pfd, "null", 4)) == 0) &&
+                (bionic_write_exact(pfd, ",\"supported_backends\":[", 23) == 0);
+    for (size_t i = 0; wr_ok && i < n_backends && i < 8; i++) {
+        if (i > 0 && bionic_write_exact(pfd, ",", 1) != 0) wr_ok = 0;
+        else if (bionic_write_json_escaped(pfd, backend_type_name(backends[i])) != 0) wr_ok = 0;
     }
-    write_exact(pfd, "]}\n", 3);
+    if (wr_ok && bionic_write_exact(pfd, "]}\n", 3) != 0) wr_ok = 0;
 
     api.loaded_file_delete(lf);
     close(pfd);
-    return 0;
+    return wr_ok ? 0 : 1;
 }
 
 /* -------------------------------------------------------------------------
  * Shared engine / session builder & streaming callback
  * ------------------------------------------------------------------------- */
 
+enum {
+    STREAM_PROTO_IDLE = 0,
+    STREAM_PROTO_WRITING = 1,
+    STREAM_PROTO_ABANDONED = 2,
+};
+
 typedef struct {
     const lm_api_t *api;
     int proto_fd;
     int done_fd;
-    int stream_chunks;
+    bionic_mutex_t write_mu;
+    int proto_state;
+    int proto_claimed;
     int signaling;
     int is_done;
     int abandoned;
     int timed_out;
+    int write_failed;
     int has_error;
     char *error_msg;
-    char *accum;
-    size_t accum_len;
-    size_t accum_cap;
 } stream_state_t;
 
 static void signal_stream_done(stream_state_t *st) {
     if (!st) return;
     if (__atomic_exchange_n(&st->signaling, 1, __ATOMIC_ACQ_REL) == 0) {
+        __atomic_store_n(&st->is_done, 1, __ATOMIC_RELEASE);
         if (st->done_fd >= 0) {
             uint64_t one = 1;
             (void)write(st->done_fd, &one, sizeof(one));
         }
-        __atomic_store_n(&st->is_done, 1, __ATOMIC_RELEASE);
     }
 }
 
 static void on_stream_chunk(void *cb_data, const LiteRtLmStreamChunk *chunk) {
     stream_state_t *st = (stream_state_t *)cb_data;
     if (!st || !st->api || !chunk) return;
-    if (__atomic_load_n(&st->abandoned, __ATOMIC_ACQUIRE) ||
-        __atomic_load_n(&st->signaling, __ATOMIC_ACQUIRE)) {
+    if (__atomic_load_n(&st->signaling, __ATOMIC_ACQUIRE)) {
         return;
     }
+    int is_abandoned = __atomic_load_n(&st->abandoned, __ATOMIC_ACQUIRE);
 
     const char *err = NULL;
     if (st->api->chunk_get_error && st->api->chunk_get_error(chunk, &err) == 0 && err && err[0]) {
-        st->has_error = 1;
-        size_t elen = strlen(err);
-        char *copy = (char *)malloc(elen + 1);
-        if (copy) {
-            memcpy(copy, err, elen + 1);
-            if (st->error_msg) free(st->error_msg);
-            st->error_msg = copy;
+        if (!is_abandoned) {
+            st->has_error = 1;
+            size_t elen = strlen(err);
+            char *copy = (char *)malloc(elen + 1);
+            if (copy) {
+                memcpy(copy, err, elen + 1);
+                free(st->error_msg);
+                st->error_msg = copy;
+            }
         }
         signal_stream_done(st);
         return;
     }
 
-    const char *txt = NULL;
-    if (st->api->chunk_get_text && st->api->chunk_get_text(chunk, &txt) == 0 && txt && txt[0]) {
-        size_t tlen = strlen(txt);
-        if (st->stream_chunks) {
-            write_exact(st->proto_fd, "{\"event\":\"chunk\",\"text\":", 24);
-            write_json_escaped(st->proto_fd, txt);
-            write_exact(st->proto_fd, "}\n", 2);
-        } else {
-            if (st->accum_len + tlen + 1 > st->accum_cap) {
-                size_t ncap = st->accum_cap ? st->accum_cap * 2 : 4096;
-                while (ncap < st->accum_len + tlen + 1) ncap *= 2;
-                char *nb = (char *)realloc(st->accum, ncap);
-                if (nb) {
-                    st->accum = nb;
-                    st->accum_cap = ncap;
+    if (!is_abandoned) {
+        const char *txt = NULL;
+        if (st->api->chunk_get_text && st->api->chunk_get_text(chunk, &txt) == 0 && txt && txt[0]) {
+            pthread_mutex_lock(&st->write_mu);
+            int expected = STREAM_PROTO_IDLE;
+            if (!__atomic_load_n(&st->abandoned, __ATOMIC_ACQUIRE) &&
+                !__atomic_load_n(&st->write_failed, __ATOMIC_ACQUIRE) &&
+                __atomic_compare_exchange_n(&st->proto_state, &expected, STREAM_PROTO_WRITING,
+                                            0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                if (bionic_write_exact(st->proto_fd, "{\"event\":\"chunk\",\"text\":", 24) != 0 ||
+                    bionic_write_json_escaped(st->proto_fd, txt) != 0 ||
+                    bionic_write_exact(st->proto_fd, "}\n", 2) != 0) {
+                    __atomic_store_n(&st->write_failed, 1, __ATOMIC_RELEASE);
+                    if (st->done_fd >= 0) {
+                        uint64_t one = 1;
+                        (void)write(st->done_fd, &one, sizeof(one));
+                    }
                 }
+                int cur = STREAM_PROTO_WRITING;
+                (void)__atomic_compare_exchange_n(&st->proto_state, &cur, STREAM_PROTO_IDLE,
+                                                  0, __ATOMIC_RELEASE, __ATOMIC_RELAXED);
             }
-            if (st->accum && st->accum_len + tlen + 1 <= st->accum_cap) {
-                memcpy(st->accum + st->accum_len, txt, tlen);
-                st->accum_len += tlen;
-                st->accum[st->accum_len] = '\0';
-            }
+            pthread_mutex_unlock(&st->write_mu);
         }
     }
 
@@ -874,6 +638,33 @@ static double stream_timeout_ms_from_env(void) {
     return 180000.0;
 }
 
+/* Poll st->done_fd up to timeout_ms until st->is_done (or st->write_failed if requested).
+ * Returns: 1 = condition met, 0 = timed out, -1 = poll error. */
+static int poll_done_fd(stream_state_t *st, double timeout_ms, int slice_ms, int stop_on_write_err) {
+    if (st->done_fd < 0) return __atomic_load_n(&st->is_done, __ATOMIC_ACQUIRE) ? 1 : -1;
+    double deadline_ms = bionic_now_ms() + timeout_ms;
+    while (!__atomic_load_n(&st->is_done, __ATOMIC_ACQUIRE)) {
+        if (stop_on_write_err && __atomic_load_n(&st->write_failed, __ATOMIC_ACQUIRE)) {
+            return 1;
+        }
+        double rem = deadline_ms - bionic_now_ms();
+        if (rem <= 0.0) return 0;
+        int wait_ms = (rem > (double)slice_ms) ? slice_ms : (int)rem;
+        if (wait_ms < 1) wait_ms = 1;
+        struct bionic_pollfd pfd = { st->done_fd, POLLIN, 0 };
+        int prc = poll(&pfd, 1, wait_ms);
+        if (prc < 0) {
+            if (*__errno() == EINTR) continue;
+            return -1;
+        }
+        if (prc > 0) {
+            uint64_t val = 0;
+            (void)read(st->done_fd, &val, sizeof(val));
+        }
+    }
+    return 1;
+}
+
 /* Wait with a bounded wall-clock deadline for the async stream's final callback FIRST
  * (preventing an unbounded conv_wait_until_done() hang on a stuck runtime), then settle
  * trailing session cleanup once completion is confirmed. */
@@ -881,65 +672,50 @@ static LiteRtLmStatusCode wait_stream_complete(
     const lm_api_t *api, LiteRtLmConversation *conv, stream_state_t *st
 ) {
     LiteRtLmStatusCode wst = 0;
-    if (st->done_fd >= 0 && !__atomic_load_n(&st->is_done, __ATOMIC_ACQUIRE)) {
-        double deadline_ms = now_ms() + stream_timeout_ms_from_env();
-        while (!__atomic_load_n(&st->is_done, __ATOMIC_ACQUIRE)) {
-            double rem = deadline_ms - now_ms();
-            if (rem <= 0.0) {
-                wst = 4 /* DEADLINE_EXCEEDED */;
-                st->timed_out = 1;
-                break;
-            }
-            int wait_ms = (rem > 1000.0) ? 1000 : (int)rem;
-            if (wait_ms < 1) wait_ms = 1;
-            struct { int fd; short events; short revents; } pfd = { st->done_fd, POLLIN, 0 };
-            int prc = poll(&pfd, 1, wait_ms);
-            if (prc < 0) {
-                if (*__errno() == EINTR) continue;
-                wst = 13 /* INTERNAL */;
-                st->timed_out = 1;
-                break;
-            }
-            if (prc == 0) continue;
-            uint64_t val = 0;
-            (void)read(st->done_fd, &val, sizeof(val));
-        }
-    }
-    if (st->timed_out || !__atomic_load_n(&st->is_done, __ATOMIC_ACQUIRE)) {
-        /* Mark timed_out unconditionally so callers retire the worker without blocking
-         * in upstream conv_delete/SessionAdvanced teardown or reusing a cancelled conversation. */
+    int prc = poll_done_fd(st, stream_timeout_ms_from_env(), 1000, 1);
+    if (prc == 0) {
+        wst = 4 /* DEADLINE_EXCEEDED */;
         st->timed_out = 1;
+    } else if (prc < 0) {
+        wst = 13 /* INTERNAL */;
+        st->timed_out = 1;
+    }
+    int write_err = __atomic_load_n(&st->write_failed, __ATOMIC_ACQUIRE);
+    if (st->timed_out || write_err || !__atomic_load_n(&st->is_done, __ATOMIC_ACQUIRE)) {
+        if (st->timed_out) {
+            /* Mark abandoned & claim proto_state lock-free immediately without locking write_mu,
+             * which an in-flight on_stream_chunk() may hold while blocked in write(2) on a stalled pipe. */
+            __atomic_store_n(&st->abandoned, 1, __ATOMIC_RELEASE);
+            int prev_proto = __atomic_exchange_n(&st->proto_state, STREAM_PROTO_ABANDONED, __ATOMIC_ACQ_REL);
+            st->proto_claimed = (prev_proto == STREAM_PROTO_IDLE);
+        }
         if (api->conv_cancel_process) {
             (void)api->conv_cancel_process(conv);
         }
-        /* Bounded post-cancel grace wait on done_fd; never block unboundedly in conv_wait_until_done(). */
-        if (st->done_fd >= 0) {
-            double cancel_deadline = now_ms() + 2000.0;
-            while (!__atomic_load_n(&st->is_done, __ATOMIC_ACQUIRE)) {
-                double rem = cancel_deadline - now_ms();
-                if (rem <= 0.0) break;
-                int wait_ms = (rem > 250.0) ? 250 : (int)rem;
-                if (wait_ms < 1) wait_ms = 1;
-                struct { int fd; short events; short revents; } pfd = { st->done_fd, POLLIN, 0 };
-                int prc = poll(&pfd, 1, wait_ms);
-                if (prc < 0) {
-                    if (*__errno() == EINTR) continue;
-                    break;
-                }
-                if (prc > 0) {
-                    uint64_t val = 0;
-                    (void)read(st->done_fd, &val, sizeof(val));
-                }
-            }
+        /* Bounded post-cancel grace wait on done_fd; skip waiting when a callback is already
+         * stalled mid-write on proto_fd so stalled-pipe timeouts retire promptly. */
+        if (!st->timed_out || st->proto_claimed) {
+            (void)poll_done_fd(st, 2000.0, 250, 0);
         }
-        __atomic_store_n(&st->abandoned, 1, __ATOMIC_RELEASE);
+        if (!st->timed_out && write_err && __atomic_load_n(&st->is_done, __ATOMIC_ACQUIRE)) {
+            /* Downstream pipe closed and cancel completed cleanly: settle session for normal teardown. */
+            (void)api->conv_wait_until_done(conv);
+            return 1 /* CANCELLED */;
+        }
+        /* Mark timed_out unconditionally so callers retire the worker without blocking
+         * in upstream conv_delete/SessionAdvanced teardown or reusing a cancelled conversation. */
+        if (!st->timed_out) {
+            st->timed_out = 1;
+            __atomic_store_n(&st->abandoned, 1, __ATOMIC_RELEASE);
+            int prev_proto = __atomic_exchange_n(&st->proto_state, STREAM_PROTO_ABANDONED, __ATOMIC_ACQ_REL);
+            st->proto_claimed = (prev_proto == STREAM_PROTO_IDLE);
+        }
         if (wst == 0) wst = 13 /* INTERNAL */;
         /* Never read or mutate callback-owned has_error/error_msg here when is_done is not yet confirmed. */
         return wst;
     }
     /* Terminal callback already fired; drain any trailing post-callback session cleanup. */
-    wst = api->conv_wait_until_done(conv);
-    return wst;
+    return api->conv_wait_until_done(conv);
 }
 
 typedef struct {
@@ -1068,10 +844,10 @@ static LiteRtLmEngine *create_configured_engine(const lm_api_t *api, const run_o
         }
     }
 
-    double t0 = now_ms();
+    double t0 = bionic_now_ms();
     LiteRtLmEngine *engine = NULL;
     st = api->engine_create(settings, &engine);
-    double dt = now_ms() - t0;
+    double dt = bionic_now_ms() - t0;
     api->settings_delete(settings);
     if (out_init_ms) *out_init_ms = dt;
     if (st != 0 || !engine) {
@@ -1174,7 +950,6 @@ static int create_session_config(const lm_api_t *api, const run_opts_t *o, LiteR
 static LiteRtLmConversation *create_configured_conversation(
     const lm_api_t *api, LiteRtLmEngine *engine, const run_opts_t *o
 ) {
-    if (!api->conv_config_create || !api->conv_create) return NULL;
     LiteRtLmConversationConfig *cc = NULL;
     if (api->conv_config_create(&cc) != 0 || !cc) return NULL;
 
@@ -1215,6 +990,170 @@ static LiteRtLmConversation *create_configured_conversation(
     return conv;
 }
 
+static int write_serve_error_event(int pfd, int code, const char *msg) {
+    if (dprintf(pfd, "{\"event\":\"error\",\"code\":%d,\"message\":", code) < 0 ||
+        bionic_write_json_escaped(pfd, msg) != 0 ||
+        bionic_write_exact(pfd, "}\n", 2) != 0) {
+        return -1;
+    }
+    return 0;
+}
+
+/* Execute one conversation turn (streaming or non-streaming) for cmd_generate or cmd_serve.
+ * Returns 0 on success (or recoverable per-turn serve error cleanly emitted), -1 on fatal/IO error. */
+static int run_conversation_turn(
+    const lm_api_t *api,
+    LiteRtLmConversation *conv,
+    const run_opts_t *o,
+    int pfd,
+    const char *msg_json,
+    int is_serve,
+    double init_ms
+) {
+    if (o->stream) {
+        stream_state_t sst;
+        memset(&sst, 0, sizeof(sst));
+        sst.api = api;
+        sst.proto_fd = pfd;
+        sst.done_fd = eventfd(0, EFD_CLOEXEC);
+        if (sst.done_fd < 0) {
+            if (is_serve) {
+                (void)bionic_write_exact(pfd, "{\"event\":\"error\",\"message\":\"eventfd() failed\"}\n", 47);
+            } else {
+                fprintf(stderr, "[headless-lm-worker] eventfd() failed\n");
+            }
+            return -1;
+        }
+        pthread_mutex_init(&sst.write_mu, NULL);
+
+        double t0 = bionic_now_ms();
+        LiteRtLmStatusCode st = api->conv_send_message_stream(conv, msg_json, NULL, NULL, on_stream_chunk, &sst);
+        if (st != 0) {
+            pthread_mutex_destroy(&sst.write_mu);
+            close(sst.done_fd);
+            if (is_serve) {
+                return write_serve_error_event(pfd, st, last_err(api));
+            }
+            fprintf(stderr, "[headless-lm-worker] conversation_send_message_stream failed (%d): %s\n",
+                    st, last_err(api));
+            return -1;
+        }
+
+        LiteRtLmStatusCode wst = wait_stream_complete(api, conv, &sst);
+        double gen_ms = bionic_now_ms() - t0;
+        int finished_cb = __atomic_load_n(&sst.is_done, __ATOMIC_ACQUIRE);
+
+        if (sst.timed_out || !finished_cb) {
+            /* Never access or free callback-owned error_msg or close done_fd/destroy write_mu when
+             * !finished_cb: a late callback may still run before exit_group terminates all threads. */
+            const char *emsg = (finished_cb && sst.has_error && sst.error_msg)
+                                   ? sst.error_msg
+                                   : ((wst == 4) ? "stream timed out waiting for final callback"
+                                                 : "stream ended without final callback");
+            if (is_serve) {
+                int wrote_err = 0;
+                if (sst.proto_claimed && !__atomic_load_n(&sst.write_failed, __ATOMIC_ACQUIRE)) {
+                    struct bionic_pollfd out_pfd = { pfd, POLLOUT, 0 };
+                    int wrc = poll(&out_pfd, 1, 0);
+                    if (wrc > 0 && (out_pfd.revents & POLLOUT) &&
+                        !(out_pfd.revents & (POLLERR | POLLHUP | POLLNVAL))) {
+                        (void)write_serve_error_event(pfd, wst != 0 ? wst : 13, emsg);
+                        wrote_err = 1;
+                    }
+                }
+                if (!wrote_err) {
+                    fprintf(stderr, "[headless-lm-worker] stream timed out (%d): %s; retiring worker without blocking on stdout\n",
+                            wst, emsg);
+                }
+            } else {
+                fprintf(stderr, "[headless-lm-worker] stream timed out (%d): %s; retiring worker without blocking teardown\n",
+                        wst, emsg);
+            }
+            fflush(stderr);
+            close(pfd);
+            syscall(SYS_exit_group, 1);
+        }
+
+        pthread_mutex_destroy(&sst.write_mu);
+        close(sst.done_fd);
+        if (__atomic_load_n(&sst.write_failed, __ATOMIC_ACQUIRE)) {
+            free(sst.error_msg);
+            fprintf(stderr, "[headless-lm-worker] stdout consumer closed mid-stream; cancelling cleanly\n");
+            return -1;
+        }
+        if (sst.has_error || wst != 0) {
+            const char *emsg = sst.error_msg ? sst.error_msg
+                                             : (wst != 0 ? last_err(api) : "incomplete stream");
+            int rc = -1;
+            if (is_serve) {
+                rc = write_serve_error_event(pfd, wst != 0 ? wst : 13, emsg);
+            } else if (sst.has_error) {
+                fprintf(stderr, "[headless-lm-worker] stream error: %s\n", emsg);
+            } else {
+                fprintf(stderr, "[headless-lm-worker] conversation stream did not complete cleanly (%d): %s\n",
+                        wst, emsg);
+            }
+            free(sst.error_msg);
+            return rc;
+        }
+
+        LiteRtLmBenchmarkInfo *bi = NULL;
+        if (o->benchmark && api->conv_get_benchmark_info) {
+            api->conv_get_benchmark_info(conv, &bi);
+        }
+        int wr_err = 0;
+        if (is_serve) {
+            wr_err = (dprintf(pfd, "{\"event\":\"done\",\"status\":\"ok\",\"generate_ms\":%.2f,\"benchmark\":", gen_ms) < 0);
+        } else {
+            wr_err = (dprintf(pfd, "{\"event\":\"done\",\"status\":\"ok\",\"mode\":\"conversation\",\"backend\":") < 0) ||
+                     (bionic_write_json_escaped(pfd, o->backend) != 0) ||
+                     (dprintf(pfd, ",\"init_ms\":%.2f,\"generate_ms\":%.2f,\"benchmark\":", init_ms, gen_ms) < 0);
+        }
+        if (!wr_err) {
+            wr_err = (write_benchmark_json(pfd, api, bi) != 0) ||
+                     (bionic_write_exact(pfd, "}\n", 2) != 0);
+        }
+        if (bi && api->bench_delete) api->bench_delete(bi);
+        return wr_err ? -1 : 0;
+    }
+
+    LiteRtLmJsonResponse *jresp = NULL;
+    double t0 = bionic_now_ms();
+    LiteRtLmStatusCode st = api->conv_send_message(conv, msg_json, NULL, NULL, &jresp);
+    double gen_ms = bionic_now_ms() - t0;
+    if (st != 0 || !jresp) {
+        if (is_serve) {
+            return write_serve_error_event(pfd, st, last_err(api));
+        }
+        fprintf(stderr, "[headless-lm-worker] conversation_send_message failed (%d): %s\n",
+                st, last_err(api));
+        return -1;
+    }
+    const char *resp_json = "{}";
+    api->json_response_get_string(jresp, &resp_json);
+    LiteRtLmBenchmarkInfo *bi = NULL;
+    if (o->benchmark && api->conv_get_benchmark_info) {
+        api->conv_get_benchmark_info(conv, &bi);
+    }
+    int wr_err = 0;
+    if (is_serve) {
+        wr_err = (dprintf(pfd, "{\"event\":\"done\",\"status\":\"ok\",\"generate_ms\":%.2f,\"response_json\":", gen_ms) < 0);
+    } else {
+        wr_err = (dprintf(pfd, "{\"status\":\"ok\",\"mode\":\"conversation\",\"backend\":") < 0) ||
+                 (bionic_write_json_escaped(pfd, o->backend) != 0) ||
+                 (dprintf(pfd, ",\"init_ms\":%.2f,\"generate_ms\":%.2f,\"response_json\":", init_ms, gen_ms) < 0);
+    }
+    if (!wr_err) {
+        wr_err = (bionic_write_json_escaped(pfd, resp_json ? resp_json : "{}") != 0) ||
+                 (bionic_write_exact(pfd, ",\"benchmark\":", 13) != 0) ||
+                 (write_benchmark_json(pfd, api, bi) != 0) ||
+                 (bionic_write_exact(pfd, "}\n", 2) != 0);
+    }
+    if (bi && api->bench_delete) api->bench_delete(bi);
+    api->json_response_delete(jresp);
+    return wr_err ? -1 : 0;
+}
+
 /* -------------------------------------------------------------------------
  * Subcommand: generate
  * ------------------------------------------------------------------------- */
@@ -1227,56 +1166,48 @@ static int cmd_generate(int argc, char **argv) {
     run_opts_t o;
     if (parse_run_opts(argc, argv, &o) != 0) return 2;
 
+    int exit_code = 1;
+    int pfd = -1;
+    lm_api_t api;
+    memset(&api, 0, sizeof(api));
+    LiteRtLmEngine *engine = NULL;
     char *loaded_prompt = NULL;
     char *loaded_msg = NULL;
     char *built_msg = NULL;
+
     if (o.prompt_file) {
-        loaded_prompt = read_text_file(o.prompt_file);
+        loaded_prompt = bionic_read_whole_file(o.prompt_file, 0, NULL);
         if (!loaded_prompt) {
             fprintf(stderr, "[headless-lm-worker] failed to read --prompt-file: %s\n", o.prompt_file);
-            return 1;
+            goto cleanup;
         }
         o.prompt = loaded_prompt;
     }
     if (o.message_file) {
-        loaded_msg = read_text_file(o.message_file);
+        loaded_msg = bionic_read_whole_file(o.message_file, 0, NULL);
         if (!loaded_msg) {
             fprintf(stderr, "[headless-lm-worker] failed to read --message-file: %s\n", o.message_file);
-            if (loaded_prompt) free(loaded_prompt);
-            return 1;
+            goto cleanup;
         }
         o.message_json = loaded_msg;
     }
     if (!o.prompt && !o.message_json) {
         fprintf(stderr, "[headless-lm-worker] --prompt or --message-json is required\n");
-        return 2;
+        exit_code = 2;
+        goto cleanup;
     }
 
-    int pfd = open_proto_fd();
-    if (pfd < 0) {
-        if (loaded_prompt) free(loaded_prompt);
-        if (loaded_msg) free(loaded_msg);
-        return 1;
-    }
+    pfd = bionic_open_proto_fd("[headless-lm-worker]");
+    if (pfd < 0) goto cleanup;
 
-    lm_api_t api;
     if (load_lm_api(&api, o.lib_path) != 0 || validate_api_for_run(&api, o.raw_session, o.stream) != 0) {
-        close(pfd);
-        if (loaded_prompt) free(loaded_prompt);
-        if (loaded_msg) free(loaded_msg);
-        return 1;
+        goto cleanup;
     }
 
     double init_ms = 0.0;
-    LiteRtLmEngine *engine = create_configured_engine(&api, &o, &init_ms);
-    if (!engine) {
-        close(pfd);
-        if (loaded_prompt) free(loaded_prompt);
-        if (loaded_msg) free(loaded_msg);
-        return 1;
-    }
+    engine = create_configured_engine(&api, &o, &init_ms);
+    if (!engine) goto cleanup;
 
-    int exit_code = 1;
     if (o.raw_session) {
         const char *text_in = o.prompt ? o.prompt : o.message_json;
         LiteRtLmSessionConfig *sc = NULL;
@@ -1297,9 +1228,9 @@ static int cmd_generate(int argc, char **argv) {
         }
         const LiteRtLmInputData *inputs[1] = { inp };
         LiteRtLmResponses *resp = NULL;
-        double t0 = now_ms();
+        double t0 = bionic_now_ms();
         st = api.session_generate_content(sess, inputs, 1, &resp);
-        double gen_ms = now_ms() - t0;
+        double gen_ms = bionic_now_ms() - t0;
         api.input_data_delete(inp);
         if (st != 0 || !resp) {
             fprintf(stderr, "[headless-lm-worker] session_generate_content failed (%d): %s\n", st, last_err(&api));
@@ -1315,17 +1246,17 @@ static int cmd_generate(int argc, char **argv) {
         if (o.benchmark && api.session_get_benchmark_info) {
             api.session_get_benchmark_info(sess, &bi);
         }
-        dprintf(pfd, "{\"status\":\"ok\",\"mode\":\"raw\",\"backend\":");
-        write_json_escaped(pfd, o.backend);
-        dprintf(pfd, ",\"init_ms\":%.2f,\"generate_ms\":%.2f,\"text\":", init_ms, gen_ms);
-        write_json_escaped(pfd, out_text ? out_text : "");
-        write_exact(pfd, ",\"benchmark\":", 13);
-        write_benchmark_json(pfd, &api, bi);
-        write_exact(pfd, "}\n", 2);
+        int wr_err = (dprintf(pfd, "{\"status\":\"ok\",\"mode\":\"raw\",\"backend\":") < 0) ||
+                     (bionic_write_json_escaped(pfd, o.backend) != 0) ||
+                     (dprintf(pfd, ",\"init_ms\":%.2f,\"generate_ms\":%.2f,\"text\":", init_ms, gen_ms) < 0) ||
+                     (bionic_write_json_escaped(pfd, out_text ? out_text : "") != 0) ||
+                     (bionic_write_exact(pfd, ",\"benchmark\":", 13) != 0) ||
+                     (write_benchmark_json(pfd, &api, bi) != 0) ||
+                     (bionic_write_exact(pfd, "}\n", 2) != 0);
         if (bi && api.bench_delete) api.bench_delete(bi);
         api.responses_delete(resp);
         api.session_delete(sess);
-        exit_code = 0;
+        if (!wr_err) exit_code = 0;
     } else {
         const char *msg_json = o.message_json;
         if (!msg_json) {
@@ -1338,103 +1269,18 @@ static int cmd_generate(int argc, char **argv) {
         }
         LiteRtLmConversation *conv = create_configured_conversation(&api, engine, &o);
         if (!conv) goto cleanup;
-
-        if (o.stream) {
-            stream_state_t sst;
-            memset(&sst, 0, sizeof(sst));
-            sst.api = &api;
-            sst.proto_fd = pfd;
-            sst.done_fd = eventfd(0, EFD_CLOEXEC);
-            sst.stream_chunks = 1;
-            if (sst.done_fd < 0) {
-                fprintf(stderr, "[headless-lm-worker] eventfd() failed\n");
-                api.conv_delete(conv);
-                goto cleanup;
-            }
-
-            double t0 = now_ms();
-            LiteRtLmStatusCode st = api.conv_send_message_stream(conv, msg_json, NULL, NULL, on_stream_chunk, &sst);
-            if (st != 0) {
-                fprintf(stderr, "[headless-lm-worker] conversation_send_message_stream failed (%d): %s\n", st, last_err(&api));
-                close(sst.done_fd);
-                api.conv_delete(conv);
-                goto cleanup;
-            }
-            LiteRtLmStatusCode wst = wait_stream_complete(&api, conv, &sst);
-            double gen_ms = now_ms() - t0;
-            int finished_cb = __atomic_load_n(&sst.is_done, __ATOMIC_ACQUIRE);
-
-            if (sst.timed_out || !finished_cb) {
-                const char *emsg = (finished_cb && sst.has_error && sst.error_msg)
-                                       ? sst.error_msg
-                                       : ((wst == 4) ? "stream timed out waiting for final callback"
-                                                     : "stream ended without final callback");
-                fprintf(stderr, "[headless-lm-worker] stream timed out (%d): %s; retiring worker without blocking teardown\n",
-                        wst, emsg);
-                fflush(stderr);
-                close(pfd);
-                syscall(SYS_exit_group, 1);
-            }
-            close(sst.done_fd);
-            if (sst.has_error) {
-                fprintf(stderr, "[headless-lm-worker] stream error: %s\n", sst.error_msg ? sst.error_msg : "(unknown)");
-                if (sst.error_msg) free(sst.error_msg);
-                api.conv_delete(conv);
-                goto cleanup;
-            }
-            if (wst != 0) {
-                fprintf(stderr, "[headless-lm-worker] conversation stream did not complete cleanly (%d): %s\n", wst, last_err(&api));
-                api.conv_delete(conv);
-                goto cleanup;
-            }
-            LiteRtLmBenchmarkInfo *bi = NULL;
-            if (o.benchmark && api.conv_get_benchmark_info) {
-                api.conv_get_benchmark_info(conv, &bi);
-            }
-            dprintf(pfd, "{\"event\":\"done\",\"status\":\"ok\",\"mode\":\"conversation\",\"backend\":");
-            write_json_escaped(pfd, o.backend);
-            dprintf(pfd, ",\"init_ms\":%.2f,\"generate_ms\":%.2f,\"benchmark\":", init_ms, gen_ms);
-            write_benchmark_json(pfd, &api, bi);
-            write_exact(pfd, "}\n", 2);
-            if (bi && api.bench_delete) api.bench_delete(bi);
-            api.conv_delete(conv);
-            exit_code = 0;
-        } else {
-            LiteRtLmJsonResponse *jresp = NULL;
-            double t0 = now_ms();
-            LiteRtLmStatusCode st = api.conv_send_message(conv, msg_json, NULL, NULL, &jresp);
-            double gen_ms = now_ms() - t0;
-            if (st != 0 || !jresp) {
-                fprintf(stderr, "[headless-lm-worker] conversation_send_message failed (%d): %s\n", st, last_err(&api));
-                api.conv_delete(conv);
-                goto cleanup;
-            }
-            const char *resp_json = "{}";
-            api.json_response_get_string(jresp, &resp_json);
-            LiteRtLmBenchmarkInfo *bi = NULL;
-            if (o.benchmark && api.conv_get_benchmark_info) {
-                api.conv_get_benchmark_info(conv, &bi);
-            }
-            dprintf(pfd, "{\"status\":\"ok\",\"mode\":\"conversation\",\"backend\":");
-            write_json_escaped(pfd, o.backend);
-            dprintf(pfd, ",\"init_ms\":%.2f,\"generate_ms\":%.2f,\"response_json\":", init_ms, gen_ms);
-            write_json_escaped(pfd, resp_json ? resp_json : "{}");
-            write_exact(pfd, ",\"benchmark\":", 13);
-            write_benchmark_json(pfd, &api, bi);
-            write_exact(pfd, "}\n", 2);
-            if (bi && api.bench_delete) api.bench_delete(bi);
-            api.json_response_delete(jresp);
-            api.conv_delete(conv);
+        if (run_conversation_turn(&api, conv, &o, pfd, msg_json, 0, init_ms) == 0) {
             exit_code = 0;
         }
+        api.conv_delete(conv);
     }
 
 cleanup:
-    api.engine_delete(engine);
-    close(pfd);
-    if (loaded_prompt) free(loaded_prompt);
-    if (loaded_msg) free(loaded_msg);
-    if (built_msg) free(built_msg);
+    if (engine) api.engine_delete(engine);
+    if (pfd >= 0) close(pfd);
+    free(loaded_prompt);
+    free(loaded_msg);
+    free(built_msg);
     return exit_code;
 }
 
@@ -1450,7 +1296,7 @@ static int cmd_serve(int argc, char **argv) {
     run_opts_t o;
     if (parse_run_opts(argc, argv, &o) != 0) return 2;
 
-    int pfd = open_proto_fd();
+    int pfd = bionic_open_proto_fd("[headless-lm-worker]");
     if (pfd < 0) return 1;
 
     lm_api_t api;
@@ -1475,11 +1321,14 @@ static int cmd_serve(int argc, char **argv) {
         return 1;
     }
 
-    dprintf(pfd, "{\"event\":\"ready\",\"backend\":");
-    write_json_escaped(pfd, o.backend);
-    dprintf(pfd, ",\"api_version\":\"%d.%d.%d\",\"init_ms\":%.2f}\n", maj, min, pat, init_ms);
-
     int exit_code = 0;
+    if (dprintf(pfd, "{\"event\":\"ready\",\"backend\":") < 0 ||
+        bionic_write_json_escaped(pfd, o.backend) != 0 ||
+        dprintf(pfd, ",\"api_version\":\"%d.%d.%d\",\"init_ms\":%.2f}\n", maj, min, pat, init_ms) < 0) {
+        exit_code = 1;
+        goto cleanup;
+    }
+
     for (;;) {
         char *line = read_line_fd(0);
         if (!line) break;
@@ -1492,11 +1341,14 @@ static int cmd_serve(int argc, char **argv) {
             api.conv_delete(conv);
             conv = create_configured_conversation(&api, engine, &o);
             if (!conv) {
-                dprintf(pfd, "{\"event\":\"error\",\"message\":\"failed to recreate conversation\"}\n");
+                (void)bionic_write_exact(pfd, "{\"event\":\"error\",\"message\":\"failed to recreate conversation\"}\n", 62);
                 exit_code = 1;
                 break;
             }
-            dprintf(pfd, "{\"event\":\"reset\",\"status\":\"ok\"}\n");
+            if (bionic_write_exact(pfd, "{\"event\":\"reset\",\"status\":\"ok\"}\n", 32) != 0) {
+                exit_code = 1;
+                break;
+            }
             continue;
         }
 
@@ -1506,105 +1358,31 @@ static int cmd_serve(int argc, char **argv) {
             built = build_user_message_json(line);
             if (!built) {
                 free(line);
-                dprintf(pfd, "{\"event\":\"error\",\"message\":\"out of memory\"}\n");
+                (void)bionic_write_exact(pfd, "{\"event\":\"error\",\"message\":\"out of memory\"}\n", 44);
                 exit_code = 1;
                 break;
             }
             msg_json = built;
         }
 
-        if (o.stream) {
-            stream_state_t sst;
-            memset(&sst, 0, sizeof(sst));
-            sst.api = &api;
-            sst.proto_fd = pfd;
-            sst.done_fd = eventfd(0, EFD_CLOEXEC);
-            sst.stream_chunks = 1;
-            if (sst.done_fd < 0) {
-                dprintf(pfd, "{\"event\":\"error\",\"message\":\"eventfd() failed\"}\n");
-                exit_code = 1;
-                if (built) free(built);
-                free(line);
-                break;
-            }
-
-            double t0 = now_ms();
-            LiteRtLmStatusCode st = api.conv_send_message_stream(conv, msg_json, NULL, NULL, on_stream_chunk, &sst);
-            if (st != 0) {
-                close(sst.done_fd);
-                dprintf(pfd, "{\"event\":\"error\",\"code\":%d,\"message\":", st);
-                write_json_escaped(pfd, last_err(&api));
-                write_exact(pfd, "}\n", 2);
-            } else {
-                LiteRtLmStatusCode wst = wait_stream_complete(&api, conv, &sst);
-                double gen_ms = now_ms() - t0;
-                int finished_cb = __atomic_load_n(&sst.is_done, __ATOMIC_ACQUIRE);
-                if (sst.timed_out || !finished_cb) {
-                    /* Never access or free callback-owned error_msg or close done_fd when !finished_cb:
-                     * a late callback may still run concurrently before exit_group terminates all threads. */
-                    const char *emsg = (finished_cb && sst.has_error && sst.error_msg)
-                                           ? sst.error_msg
-                                           : ((wst == 4) ? "stream timed out waiting for final callback"
-                                                         : "stream ended without final callback");
-                    dprintf(pfd, "{\"event\":\"error\",\"code\":%d,\"message\":", wst != 0 ? wst : 13);
-                    write_json_escaped(pfd, emsg);
-                    write_exact(pfd, "}\n", 2);
-                    fflush(stderr);
-                    close(pfd);
-                    syscall(SYS_exit_group, 1);
-                }
-                close(sst.done_fd);
-                if (sst.has_error || wst != 0) {
-                    const char *emsg = sst.error_msg ? sst.error_msg
-                                                     : (wst != 0 ? last_err(&api) : "incomplete stream");
-                    dprintf(pfd, "{\"event\":\"error\",\"code\":%d,\"message\":", wst != 0 ? wst : 13);
-                    write_json_escaped(pfd, emsg);
-                    write_exact(pfd, "}\n", 2);
-                    if (sst.error_msg) free(sst.error_msg);
-                } else {
-                    LiteRtLmBenchmarkInfo *bi = NULL;
-                    if (o.benchmark && api.conv_get_benchmark_info) api.conv_get_benchmark_info(conv, &bi);
-                    dprintf(pfd, "{\"event\":\"done\",\"status\":\"ok\",\"generate_ms\":%.2f,\"benchmark\":", gen_ms);
-                    write_benchmark_json(pfd, &api, bi);
-                    write_exact(pfd, "}\n", 2);
-                    if (bi && api.bench_delete) api.bench_delete(bi);
-                }
-            }
-        } else {
-            LiteRtLmJsonResponse *jresp = NULL;
-            double t0 = now_ms();
-            LiteRtLmStatusCode st = api.conv_send_message(conv, msg_json, NULL, NULL, &jresp);
-            double gen_ms = now_ms() - t0;
-            if (st != 0 || !jresp) {
-                dprintf(pfd, "{\"event\":\"error\",\"code\":%d,\"message\":", st);
-                write_json_escaped(pfd, last_err(&api));
-                write_exact(pfd, "}\n", 2);
-            } else {
-                const char *resp_json = "{}";
-                api.json_response_get_string(jresp, &resp_json);
-                LiteRtLmBenchmarkInfo *bi = NULL;
-                if (o.benchmark && api.conv_get_benchmark_info) api.conv_get_benchmark_info(conv, &bi);
-                dprintf(pfd, "{\"event\":\"done\",\"status\":\"ok\",\"generate_ms\":%.2f,\"response_json\":", gen_ms);
-                write_json_escaped(pfd, resp_json ? resp_json : "{}");
-                write_exact(pfd, ",\"benchmark\":", 13);
-                write_benchmark_json(pfd, &api, bi);
-                write_exact(pfd, "}\n", 2);
-                if (bi && api.bench_delete) api.bench_delete(bi);
-                api.json_response_delete(jresp);
-            }
-        }
-
-        if (built) free(built);
+        int turn_rc = run_conversation_turn(&api, conv, &o, pfd, msg_json, 1, init_ms);
+        free(built);
         free(line);
+        if (turn_rc != 0) {
+            exit_code = 1;
+            break;
+        }
     }
 
-    api.conv_delete(conv);
+cleanup:
+    if (conv) api.conv_delete(conv);
     api.engine_delete(engine);
     close(pfd);
     return exit_code;
 }
 
 int main(int argc, char **argv) {
+    (void)bionic_ignore_sigpipe();
     if (argc < 2) {
         fprintf(stderr, "Usage: headless-lm-worker <inspect|generate|serve> ...\n");
         return 2;
@@ -1616,14 +1394,4 @@ int main(int argc, char **argv) {
     return 2;
 }
 
-__asm__(
-    ".global _start\n"
-    "_start:\n"
-    "  mov x0, sp\n"
-    "  mov x1, #0\n"
-    "  adrp x2, main\n"
-    "  add x2, x2, :lo12:main\n"
-    "  adrp x3, __bionic_structors\n"
-    "  add x3, x3, :lo12:__bionic_structors\n"
-    "  b __libc_init\n"
-);
+BIONIC_DEFINE_CRT_START();

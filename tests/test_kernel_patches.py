@@ -10,6 +10,8 @@ import sys
 import tempfile
 import unittest
 
+from unittest import mock
+
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT))
 
@@ -131,6 +133,42 @@ class TestRepoKernelPatches(unittest.TestCase):
 
 
 class TestApplyPatchesRouting(unittest.TestCase):
+    _ACK_AF_INET_DIFF = (
+        "diff --git a/net/ipv4/af_inet.c b/net/ipv4/af_inet.c\n"
+        "--- a/net/ipv4/af_inet.c\n"
+        "+++ b/net/ipv4/af_inet.c\n"
+        "@@ -1,4 +1,4 @@\n"
+        " static inline int current_has_network(void)\n"
+        " {\n"
+        "-\treturn 0;\n"
+        "+\treturn 1;\n"
+        " }\n"
+    )
+    _VENDOR_BCMDHD_GUARDED_DIFF = (
+        "diff --git a/private/google-modules/wlan/bcm4389/dhd_linux.c "
+        "b/private/google-modules/wlan/bcm4389/dhd_linux.c\n"
+        "--- a/private/google-modules/wlan/bcm4389/dhd_linux.c\n"
+        "+++ b/private/google-modules/wlan/bcm4389/dhd_linux.c\n"
+        "@@ -1,4 +1,5 @@\n"
+        " int dhd_ioctl_entry_local(void *net)\n"
+        " {\n"
+        "+\t/* guarded */\n"
+        " \treturn 0;\n"
+        " }\n"
+    )
+    _VENDOR_BCMDHD_STALE_DIFF = (
+        "diff --git a/private/google-modules/wlan/bcm4389/dhd_linux.c "
+        "b/private/google-modules/wlan/bcm4389/dhd_linux.c\n"
+        "--- a/private/google-modules/wlan/bcm4389/dhd_linux.c\n"
+        "+++ b/private/google-modules/wlan/bcm4389/dhd_linux.c\n"
+        "@@ -1,4 +1,4 @@\n"
+        " int dhd_ioctl_entry_local(void *net)\n"
+        " {\n"
+        "-\treturn 999;\n"
+        "+\treturn -1;\n"
+        " }\n"
+    )
+
     def _write_patch(self, tmp_root: pathlib.Path, name: str, content: str) -> pathlib.Path:
         pf = tmp_root / name
         pf.write_text(content, encoding="utf-8", newline="\n")
@@ -144,29 +182,12 @@ class TestApplyPatchesRouting(unittest.TestCase):
             ack_patch = self._write_patch(
                 root,
                 "0001-ack.patch",
-                "diff --git a/net/ipv4/af_inet.c b/net/ipv4/af_inet.c\n"
-                "--- a/net/ipv4/af_inet.c\n"
-                "+++ b/net/ipv4/af_inet.c\n"
-                "@@ -1,4 +1,4 @@\n"
-                " static inline int current_has_network(void)\n"
-                " {\n"
-                "-\treturn 0;\n"
-                "+\treturn 1;\n"
-                " }\n",
+                self._ACK_AF_INET_DIFF,
             )
             src_patch = self._write_patch(
                 root,
                 "0002-bcmdhd.patch",
-                "diff --git a/private/google-modules/wlan/bcm4389/dhd_linux.c "
-                "b/private/google-modules/wlan/bcm4389/dhd_linux.c\n"
-                "--- a/private/google-modules/wlan/bcm4389/dhd_linux.c\n"
-                "+++ b/private/google-modules/wlan/bcm4389/dhd_linux.c\n"
-                "@@ -1,4 +1,5 @@\n"
-                " int dhd_ioctl_entry_local(void *net)\n"
-                " {\n"
-                "+\t/* guarded */\n"
-                " \treturn 0;\n"
-                " }\n",
+                self._VENDOR_BCMDHD_GUARDED_DIFF,
             )
             manifest = root / "patches-manifest.tsv"
 
@@ -265,16 +286,8 @@ class TestApplyPatchesRouting(unittest.TestCase):
             mixed = self._write_patch(
                 root,
                 "mixed.patch",
-                "diff --git a/net/ipv4/af_inet.c b/net/ipv4/af_inet.c\n"
-                "--- a/net/ipv4/af_inet.c\n"
-                "+++ b/net/ipv4/af_inet.c\n"
-                "@@ -1,4 +1,4 @@\n"
-                " static inline int current_has_network(void)\n"
-                " {\n"
-                "-\treturn 0;\n"
-                "+\treturn 1;\n"
-                " }\n"
-                "diff --git a/private/google-modules/wlan/bcm4389/dhd_linux.c "
+                self._ACK_AF_INET_DIFF
+                + "diff --git a/private/google-modules/wlan/bcm4389/dhd_linux.c "
                 "b/private/google-modules/wlan/bcm4389/dhd_linux.c\n"
                 "--- a/private/google-modules/wlan/bcm4389/dhd_linux.c\n"
                 "+++ b/private/google-modules/wlan/bcm4389/dhd_linux.c\n"
@@ -314,15 +327,7 @@ class TestApplyPatchesRouting(unittest.TestCase):
                 "@@ -1 +1,2 @@\n"
                 " # ack BUILD.bazel\n"
                 "+# extra\n"
-                "diff --git a/net/ipv4/af_inet.c b/net/ipv4/af_inet.c\n"
-                "--- a/net/ipv4/af_inet.c\n"
-                "+++ b/net/ipv4/af_inet.c\n"
-                "@@ -1,4 +1,4 @@\n"
-                " static inline int current_has_network(void)\n"
-                " {\n"
-                "-\treturn 0;\n"
-                "+\treturn 1;\n"
-                " }\n",
+                + self._ACK_AF_INET_DIFF,
             )
             plan = apply_patches.resolve_patch_target(disambiguated, ack_dir, src_dir)
             self.assertEqual(plan.target_key, "ack")
@@ -374,29 +379,12 @@ class TestApplyPatchesRouting(unittest.TestCase):
             good_ack = self._write_patch(
                 root,
                 "0001-good.patch",
-                "diff --git a/net/ipv4/af_inet.c b/net/ipv4/af_inet.c\n"
-                "--- a/net/ipv4/af_inet.c\n"
-                "+++ b/net/ipv4/af_inet.c\n"
-                "@@ -1,4 +1,4 @@\n"
-                " static inline int current_has_network(void)\n"
-                " {\n"
-                "-\treturn 0;\n"
-                "+\treturn 1;\n"
-                " }\n",
+                self._ACK_AF_INET_DIFF,
             )
             stale_src = self._write_patch(
                 root,
                 "0002-stale.patch",
-                "diff --git a/private/google-modules/wlan/bcm4389/dhd_linux.c "
-                "b/private/google-modules/wlan/bcm4389/dhd_linux.c\n"
-                "--- a/private/google-modules/wlan/bcm4389/dhd_linux.c\n"
-                "+++ b/private/google-modules/wlan/bcm4389/dhd_linux.c\n"
-                "@@ -1,4 +1,4 @@\n"
-                " int dhd_ioctl_entry_local(void *net)\n"
-                " {\n"
-                "-\treturn 999;\n"
-                "+\treturn -1;\n"
-                " }\n",
+                self._VENDOR_BCMDHD_STALE_DIFF,
             )
             manifest = root / "manifest.tsv"
             with self.assertRaisesRegex(apply_patches.PatchError, "apply --check failed"):
@@ -451,16 +439,7 @@ class TestApplyPatchesRouting(unittest.TestCase):
             src_patch = self._write_patch(
                 root,
                 "0002-bcmdhd.patch",
-                "diff --git a/private/google-modules/wlan/bcm4389/dhd_linux.c "
-                "b/private/google-modules/wlan/bcm4389/dhd_linux.c\n"
-                "--- a/private/google-modules/wlan/bcm4389/dhd_linux.c\n"
-                "+++ b/private/google-modules/wlan/bcm4389/dhd_linux.c\n"
-                "@@ -1,4 +1,5 @@\n"
-                " int dhd_ioctl_entry_local(void *net)\n"
-                " {\n"
-                "+\t/* guarded */\n"
-                " \treturn 0;\n"
-                " }\n",
+                self._VENDOR_BCMDHD_GUARDED_DIFF,
             )
             manifest = root / "manifest.tsv"
 
@@ -507,15 +486,7 @@ class TestApplyPatchesRouting(unittest.TestCase):
             ack_patch = self._write_patch(
                 root,
                 "0001-ack.patch",
-                "diff --git a/net/ipv4/af_inet.c b/net/ipv4/af_inet.c\n"
-                "--- a/net/ipv4/af_inet.c\n"
-                "+++ b/net/ipv4/af_inet.c\n"
-                "@@ -1,4 +1,4 @@\n"
-                " static inline int current_has_network(void)\n"
-                " {\n"
-                "-\treturn 0;\n"
-                "+\treturn 1;\n"
-                " }\n",
+                self._ACK_AF_INET_DIFF,
             )
 
             with self.assertRaisesRegex(apply_patches.PatchError, "nested directory"):
@@ -538,29 +509,12 @@ class TestApplyPatchesRouting(unittest.TestCase):
             good_ack = self._write_patch(
                 root,
                 "0001-good.patch",
-                "diff --git a/net/ipv4/af_inet.c b/net/ipv4/af_inet.c\n"
-                "--- a/net/ipv4/af_inet.c\n"
-                "+++ b/net/ipv4/af_inet.c\n"
-                "@@ -1,4 +1,4 @@\n"
-                " static inline int current_has_network(void)\n"
-                " {\n"
-                "-\treturn 0;\n"
-                "+\treturn 1;\n"
-                " }\n",
+                self._ACK_AF_INET_DIFF,
             )
             stale_src = self._write_patch(
                 root,
                 "0002-stale.patch",
-                "diff --git a/private/google-modules/wlan/bcm4389/dhd_linux.c "
-                "b/private/google-modules/wlan/bcm4389/dhd_linux.c\n"
-                "--- a/private/google-modules/wlan/bcm4389/dhd_linux.c\n"
-                "+++ b/private/google-modules/wlan/bcm4389/dhd_linux.c\n"
-                "@@ -1,4 +1,4 @@\n"
-                " int dhd_ioctl_entry_local(void *net)\n"
-                " {\n"
-                "-\treturn 999;\n"
-                "+\treturn -1;\n"
-                " }\n",
+                self._VENDOR_BCMDHD_STALE_DIFF,
             )
             manifest = root / "manifest.tsv"
 
@@ -614,15 +568,7 @@ class TestApplyPatchesRouting(unittest.TestCase):
             p_top = self._write_patch(
                 patches_root,
                 "0001-shared.patch",
-                "diff --git a/net/ipv4/af_inet.c b/net/ipv4/af_inet.c\n"
-                "--- a/net/ipv4/af_inet.c\n"
-                "+++ b/net/ipv4/af_inet.c\n"
-                "@@ -1,4 +1,4 @@\n"
-                " static inline int current_has_network(void)\n"
-                " {\n"
-                "-\treturn 0;\n"
-                "+\treturn 1;\n"
-                " }\n",
+                self._ACK_AF_INET_DIFF,
             )
             p_scoped = self._write_patch(
                 patches_root / "grapheneos-6.1",
@@ -684,29 +630,12 @@ class TestApplyPatchesRouting(unittest.TestCase):
             src_patch = self._write_patch(
                 root,
                 "0001-vendor.patch",
-                "diff --git a/private/google-modules/wlan/bcm4389/dhd_linux.c "
-                "b/private/google-modules/wlan/bcm4389/dhd_linux.c\n"
-                "--- a/private/google-modules/wlan/bcm4389/dhd_linux.c\n"
-                "+++ b/private/google-modules/wlan/bcm4389/dhd_linux.c\n"
-                "@@ -1,4 +1,5 @@\n"
-                " int dhd_ioctl_entry_local(void *net)\n"
-                " {\n"
-                "+\t/* guarded */\n"
-                " \treturn 0;\n"
-                " }\n",
+                self._VENDOR_BCMDHD_GUARDED_DIFF,
             )
             ack_patch = self._write_patch(
                 root,
                 "0002-ack.patch",
-                "diff --git a/net/ipv4/af_inet.c b/net/ipv4/af_inet.c\n"
-                "--- a/net/ipv4/af_inet.c\n"
-                "+++ b/net/ipv4/af_inet.c\n"
-                "@@ -1,4 +1,4 @@\n"
-                " static inline int current_has_network(void)\n"
-                " {\n"
-                "-\treturn 0;\n"
-                "+\treturn 1;\n"
-                " }\n",
+                self._ACK_AF_INET_DIFF,
             )
             manifest = root / "manifest.tsv"
 
@@ -761,16 +690,7 @@ class TestApplyPatchesRouting(unittest.TestCase):
             src_patch = self._write_patch(
                 root,
                 "0002-vendor.patch",
-                "diff --git a/private/google-modules/wlan/bcm4389/dhd_linux.c "
-                "b/private/google-modules/wlan/bcm4389/dhd_linux.c\n"
-                "--- a/private/google-modules/wlan/bcm4389/dhd_linux.c\n"
-                "+++ b/private/google-modules/wlan/bcm4389/dhd_linux.c\n"
-                "@@ -1,4 +1,5 @@\n"
-                " int dhd_ioctl_entry_local(void *net)\n"
-                " {\n"
-                "+\t/* guarded */\n"
-                " \treturn 0;\n"
-                " }\n",
+                self._VENDOR_BCMDHD_GUARDED_DIFF,
             )
             manifest = root / "manifest.tsv"
 
@@ -811,16 +731,7 @@ class TestApplyPatchesRouting(unittest.TestCase):
             src_patch = self._write_patch(
                 root,
                 "0002-vendor.patch",
-                "diff --git a/private/google-modules/wlan/bcm4389/dhd_linux.c "
-                "b/private/google-modules/wlan/bcm4389/dhd_linux.c\n"
-                "--- a/private/google-modules/wlan/bcm4389/dhd_linux.c\n"
-                "+++ b/private/google-modules/wlan/bcm4389/dhd_linux.c\n"
-                "@@ -1,4 +1,5 @@\n"
-                " int dhd_ioctl_entry_local(void *net)\n"
-                " {\n"
-                "+\t/* guarded */\n"
-                " \treturn 0;\n"
-                " }\n",
+                self._VENDOR_BCMDHD_GUARDED_DIFF,
             )
             manifest = root / "manifest.tsv"
 
@@ -913,6 +824,152 @@ class TestApplyPatchesRouting(unittest.TestCase):
                 mode="baseline",
             )
             self.assertEqual(child.read_text("utf-8"), "local edit\n")
+
+    def test_validate_rel_path_rejects_dot_and_non_canonical_segments(self) -> None:
+        for bad in ("", ".", "./foo.c", "a/./b.c", "a//b.c", "a/b/", "a/../b.c", "/abs.c", "\\abs.c"):
+            with self.subTest(bad=bad):
+                with self.assertRaises(apply_patches.PatchError):
+                    apply_patches._validate_rel_path(bad, "test.patch")
+        self.assertEqual(
+            apply_patches._validate_rel_path("net/ipv4/af_inet.c", "test.patch"),
+            "net/ipv4/af_inet.c",
+        )
+
+    def test_stale_manifest_unlink_failure_aborts_before_applying_patches(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            src_dir, ack_dir = _make_kleaf_fixture(root)
+            ack_patch = self._write_patch(
+                root,
+                "0001-ack.patch",
+                self._ACK_AF_INET_DIFF,
+            )
+            manifest = root / "manifest.tsv"
+            manifest.write_text("stale\tcommon/ack\tapplied\n", encoding="utf-8")
+
+            with mock.patch.object(pathlib.Path, "unlink", side_effect=PermissionError("read-only")):
+                with self.assertRaisesRegex(apply_patches.PatchError, "failed to clear stale manifest"):
+                    apply_patches.sync_and_apply_patches(
+                        ack_dir=ack_dir,
+                        src_dir=src_dir,
+                        patch_files=[ack_patch],
+                        mode="custom",
+                        manifest_path=manifest,
+                    )
+
+            # Neither repo may be modified when the stale manifest could not be cleared.
+            self.assertEqual(_git(ack_dir, "status", "--porcelain"), "")
+            self.assertEqual(_git(src_dir, "status", "--porcelain"), "")
+
+    def test_kleaf_pre_sync_reset_allows_warm_commit_bump_and_preserves_external_edits(self) -> None:
+        build_sh = (REPO_ROOT / "kernel" / "build.sh").read_text(encoding="utf-8")
+        lines = build_sh.splitlines()
+
+        def _fn(name: str) -> str:
+            start = next(i for i, ln in enumerate(lines) if ln.startswith(f"{name}() {{"))
+            out = []
+            for ln in lines[start:]:
+                out.append(ln)
+                if ln == "}":
+                    break
+            return "\n".join(out) + "\n"
+
+        helper_src = _fn("reset_kleaf_worktrees_before_sync") + "\n" + _fn("clone_or_checkout_git")
+
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            # Upstream ack repo + super-repo with two commits touching patched files and BUILD.bazel.
+            ack_up = root / "ack_up"
+            _init_git_repo(
+                ack_up,
+                {
+                    "BUILD.bazel": "# ack BUILD v1\n",
+                    "net/ipv4/af_inet.c": "static inline int current_has_network(void)\n{\n\treturn 0;\n}\n",
+                },
+            )
+            src_up = root / "src_up"
+            _init_git_repo(
+                src_up,
+                {
+                    "private/google-modules/wlan/bcm4389/dhd_linux.c": (
+                        "int dhd_ioctl_entry_local(void *net)\n{\n\treturn 0;\n}\n"
+                    ),
+                },
+            )
+            _git(src_up, "-c", "protocol.file.allow=always", "submodule", "add", str(ack_up), "common/ack")
+            _git(src_up, "commit", "-m", "v1")
+            sha_v1 = _git(src_up, "rev-parse", "HEAD").strip()
+
+            # Bump upstream ack + super-repo on the exact same files that custom builds dirty.
+            (ack_up / "BUILD.bazel").write_text("# ack BUILD v2\n", encoding="utf-8")
+            (ack_up / "net/ipv4/af_inet.c").write_text(
+                "static inline int current_has_network(void)\n{\n\t/* v2 */\n\treturn 0;\n}\n",
+                encoding="utf-8",
+            )
+            _git(ack_up, "add", ".")
+            _git(ack_up, "commit", "-m", "ack v2")
+
+            _git(src_up / "common" / "ack", "pull", "origin", "master")
+            (src_up / "private/google-modules/wlan/bcm4389/dhd_linux.c").write_text(
+                "int dhd_ioctl_entry_local(void *net)\n{\n\t/* v2 */\n\treturn 0;\n}\n",
+                encoding="utf-8",
+            )
+            _git(src_up, "add", ".")
+            _git(src_up, "commit", "-m", "v2")
+            sha_v2 = _git(src_up, "rev-parse", "HEAD").strip()
+
+            # Simulate a cached warm checkout at v1 with patches + BUILD.bazel + headless_defconfig dirty.
+            cached = root / "cached_kleaf"
+            _git(root, "-c", "protocol.file.allow=always", "clone", str(src_up), str(cached))
+            _git(cached, "checkout", "--detach", sha_v1)
+            _git(cached, "-c", "protocol.file.allow=always", "submodule", "update", "--init", "common/ack")
+            cached_ack = cached / "common" / "ack"
+
+            ack_patch = self._write_patch(
+                root,
+                "0001-ack.patch",
+                self._ACK_AF_INET_DIFF,
+            )
+            src_patch = self._write_patch(
+                root,
+                "0002-src.patch",
+                "diff --git a/private/google-modules/wlan/bcm4389/dhd_linux.c "
+                "b/private/google-modules/wlan/bcm4389/dhd_linux.c\n"
+                "--- a/private/google-modules/wlan/bcm4389/dhd_linux.c\n"
+                "+++ b/private/google-modules/wlan/bcm4389/dhd_linux.c\n"
+                "@@ -1,4 +1,5 @@\n"
+                " int dhd_ioctl_entry_local(void *net)\n"
+                " {\n"
+                "+\t/* patched */\n"
+                " \treturn 0;\n"
+                " }\n",
+            )
+            apply_patches.sync_and_apply_patches(
+                ack_dir=cached_ack,
+                src_dir=cached,
+                patch_files=[ack_patch, src_patch],
+                mode="custom",
+                ack_reset_paths=["BUILD.bazel"],
+            )
+            (cached_ack / "headless_defconfig").write_text("CONFIG_FOO=y\n", encoding="utf-8")
+            with (cached_ack / "BUILD.bazel").open("a", encoding="utf-8") as fh:
+                fh.write('\nexports_files(["headless_defconfig"], visibility = ["//visibility:public"])\n')
+
+            # Warm commit bump to v2 MUST succeed cleanly after reset_kleaf_worktrees_before_sync.
+            script = (
+                "set -euo pipefail\n"
+                f"REPO_ROOT='{REPO_ROOT}'\n"
+                f"{helper_src}\n"
+                f"reset_kleaf_worktrees_before_sync '{cached}' '{cached_ack}' 'common/ack' 'kernel_pixel_6.1'\n"
+                f"clone_or_checkout_git '{src_up}' '' '{sha_v2}' '{cached}'\n"
+                f"git -C '{cached}' -c protocol.file.allow=always submodule update --init --depth 1 common/ack\n"
+            )
+            res = subprocess.run(["bash", "-c", script], capture_output=True, text=True)
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertFalse((cached_ack / "headless_defconfig").exists())
+            self.assertEqual((cached_ack / "BUILD.bazel").read_text("utf-8"), "# ack BUILD v2\n")
+            self.assertIn("/* v2 */", (cached_ack / "net/ipv4/af_inet.c").read_text("utf-8"))
+            self.assertIn("/* v2 */", (cached / "private/google-modules/wlan/bcm4389/dhd_linux.c").read_text("utf-8"))
 
 
 if __name__ == "__main__":

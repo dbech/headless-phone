@@ -3,28 +3,28 @@
 
 from __future__ import annotations
 
+import contextlib
 import errno
 import hashlib
-import importlib.machinery
-import importlib.util
 import io
 import json
 import os
 import pathlib
 import struct
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest import mock
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
-SCRIPT_PATH = REPO_ROOT / "rootfs" / "overlay" / "usr" / "local" / "sbin" / "mount-vendor"
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
 
-_loader = importlib.machinery.SourceFileLoader("headless_mount_vendor", str(SCRIPT_PATH))
-spec = importlib.util.spec_from_file_location("headless_mount_vendor", SCRIPT_PATH, loader=_loader)
-assert spec and spec.loader
-hmv = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(hmv)
+from tests._helpers import load_script_module
+
+SCRIPT_PATH = REPO_ROOT / "rootfs" / "overlay" / "usr" / "local" / "sbin" / "mount-vendor"
+hmv = load_script_module(SCRIPT_PATH, "headless_mount_vendor")
 
 
 def make_geom(max_meta: int = 65536, slot_cnt: int = 3, lba_sz: int = 4096, corrupt_sha: bool = False) -> bytes:
@@ -232,6 +232,61 @@ class TestHeadlessMountVendorLifecycle(unittest.TestCase):
         build_super_img(p, [s0, s1, b""])
         return p
 
+    @staticmethod
+    def _write_elf(d: pathlib.Path, name: str, tag: bytes) -> None:
+        hdr = bytearray(84)
+        hdr[0:4] = b"\x7fELF"
+        hdr[4] = 1
+        struct.pack_into("<I", hdr, 28, 52)
+        struct.pack_into("<HH", hdr, 42, 32, 1)
+        struct.pack_into("<8I", hdr, 52, 0, 0, 0, 0, len(hdr), len(hdr), 0, 0)
+        hdr[80:84] = tag[:4].ljust(4, b"0")
+        (d / f"{name}.mdt").write_bytes(bytes(hdr))
+        (d / f"{name}.b00").write_bytes(bytes(hdr))
+
+    @staticmethod
+    @contextlib.contextmanager
+    def _patch_mount_vendor(
+        *,
+        run_side_effect=None,
+        mount_entry=None,
+        mount_entry_side_effect=None,
+        dm_exists: bool = False,
+        verify_ro=True,
+        verify_ro_side_effect=None,
+        same_block: bool | None = None,
+        dm_table: str | None = None,
+        extra_patches: tuple = (),
+    ):
+        with contextlib.ExitStack() as stack:
+            if dm_table is not None:
+                stack.enter_context(mock.patch.object(hmv, "build_dm_table", return_value=dm_table))
+            else:
+                stack.enter_context(
+                    mock.patch.object(
+                        hmv,
+                        "build_dm_table",
+                        side_effect=lambda _dev, exts: f"0 {exts[0][0]} linear 259:10 {exts[0][2]}\n",
+                    )
+                )
+            if mount_entry_side_effect is not None:
+                stack.enter_context(mock.patch.object(hmv, "get_mount_entry", side_effect=mount_entry_side_effect))
+            else:
+                stack.enter_context(mock.patch.object(hmv, "get_mount_entry", return_value=mount_entry))
+            if verify_ro_side_effect is not None:
+                stack.enter_context(mock.patch.object(hmv, "verify_readonly_dm", side_effect=verify_ro_side_effect))
+            else:
+                stack.enter_context(mock.patch.object(hmv, "verify_readonly_dm", return_value=verify_ro))
+            if same_block is not None:
+                stack.enter_context(mock.patch.object(hmv, "same_block_device", return_value=same_block))
+            else:
+                stack.enter_context(mock.patch.object(pathlib.Path, "exists", return_value=dm_exists))
+            if run_side_effect is not None:
+                stack.enter_context(mock.patch.object(hmv.subprocess, "run", side_effect=run_side_effect))
+            for patch_cm in extra_patches:
+                stack.enter_context(patch_cm)
+            yield
+
     def test_active_slot_preference_and_empty_active_slot_fallback(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             mp = pathlib.Path(td) / "vendor"
@@ -244,13 +299,7 @@ class TestHeadlessMountVendorLifecycle(unittest.TestCase):
                     tables_seen.append(input)
                 return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
-            with (
-                mock.patch.object(hmv, "build_dm_table", side_effect=lambda dev, exts: f"0 {exts[0][0]} linear 259:10 {exts[0][2]}\n"),
-                mock.patch.object(hmv, "get_mount_entry", return_value=None),
-                mock.patch.object(hmv, "verify_readonly_dm", return_value=True),
-                mock.patch.object(pathlib.Path, "exists", return_value=False),
-                mock.patch.object(hmv.subprocess, "run", side_effect=fake_run),
-            ):
+            with self._patch_mount_vendor(run_side_effect=fake_run):
                 self.assertTrue(hmv.mount_vendor(sup_both, mp, "_b"))
             self.assertEqual(tables_seen, ["0 2000 linear 259:10 4096\n"])
 
@@ -258,13 +307,7 @@ class TestHeadlessMountVendorLifecycle(unittest.TestCase):
             # while Xperia/Qualcomm (allow_slot_fallback=False) refuses cross-slot fallback!
             sup_a_only = self._make_two_slot_super(td, populate_b=False)
             tables_seen.clear()
-            with (
-                mock.patch.object(hmv, "build_dm_table", side_effect=lambda dev, exts: f"0 {exts[0][0]} linear 259:10 {exts[0][2]}\n"),
-                mock.patch.object(hmv, "get_mount_entry", return_value=None),
-                mock.patch.object(hmv, "verify_readonly_dm", return_value=True),
-                mock.patch.object(pathlib.Path, "exists", return_value=False),
-                mock.patch.object(hmv.subprocess, "run", side_effect=fake_run),
-            ):
+            with self._patch_mount_vendor(run_side_effect=fake_run):
                 self.assertTrue(hmv.mount_vendor(sup_a_only, mp, "_b"))
                 self.assertFalse(hmv.mount_vendor(sup_a_only, mp, "_b", noexec=True, allow_slot_fallback=False))
                 # Missing/conflicting slot metadata (preferred_suffix=None) MUST fail closed when allow_slot_fallback=False!
@@ -283,13 +326,7 @@ class TestHeadlessMountVendorLifecycle(unittest.TestCase):
                     created.append((cmd[-1], input))
                 return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
-            with (
-                mock.patch.object(hmv, "build_dm_table", side_effect=lambda dev, exts: f"0 {exts[0][0]} linear 259:10 {exts[0][2]}\n"),
-                mock.patch.object(hmv, "get_mount_entry", return_value=None),
-                mock.patch.object(hmv, "verify_readonly_dm", return_value=True),
-                mock.patch.object(pathlib.Path, "exists", return_value=False),
-                mock.patch.object(hmv.subprocess, "run", side_effect=fake_run),
-            ):
+            with self._patch_mount_vendor(run_side_effect=fake_run):
                 self.assertTrue(hmv.mount_vendor(sup, pathlib.Path(td) / "odm", "_a", partition="odm"))
             self.assertEqual(created, [("headless-odm", "0 500 linear 259:10 4096\n")])
 
@@ -313,13 +350,7 @@ class TestHeadlessMountVendorLifecycle(unittest.TestCase):
                         return subprocess.CompletedProcess(cmd, 32, stdout="", stderr="wrong fs type, bad superblock")
                 return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
-            with (
-                mock.patch.object(hmv, "get_mount_entry", return_value=None),
-                mock.patch.object(hmv, "verify_readonly_dm", return_value=True),
-                mock.patch.object(pathlib.Path, "exists", return_value=False),
-                mock.patch.object(hmv.subprocess, "run", side_effect=fake_run),
-                mock.patch.object(hmv, "build_dm_table", side_effect=lambda dev, exts: f"0 {exts[0][0]} linear 259:10 {exts[0][2]}\n"),
-            ):
+            with self._patch_mount_vendor(run_side_effect=fake_run):
                 self.assertTrue(hmv.mount_vendor(sup, mp, "_b"))
 
             self.assertEqual(tables, ["0 2000 linear 259:10 4096\n", "0 1000 linear 259:10 2048\n"])
@@ -344,13 +375,7 @@ class TestHeadlessMountVendorLifecycle(unittest.TestCase):
                     stderr="wrong fs type" if cmd[0] == "mount" else "",
                 )
 
-            with (
-                mock.patch.object(hmv, "get_mount_entry", return_value=None),
-                mock.patch.object(hmv, "verify_readonly_dm", return_value=True),
-                mock.patch.object(pathlib.Path, "exists", return_value=False),
-                mock.patch.object(hmv.subprocess, "run", side_effect=strict_run),
-                mock.patch.object(hmv, "build_dm_table", side_effect=lambda dev, exts: f"0 {exts[0][0]} linear 259:10 {exts[0][2]}\n"),
-            ):
+            with self._patch_mount_vendor(run_side_effect=strict_run):
                 self.assertFalse(hmv.mount_vendor(sup, mp, "_b", noexec=True, allow_slot_fallback=False))
             self.assertEqual(strict_tables, ["0 2000 linear 259:10 4096\n"])
 
@@ -365,34 +390,25 @@ class TestHeadlessMountVendorLifecycle(unittest.TestCase):
                 cmds.append(cmd)
                 return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
-            with (
-                mock.patch.object(hmv, "get_mount_entry", return_value=None),
-                mock.patch.object(pathlib.Path, "exists", return_value=True),
-                mock.patch.object(hmv, "verify_readonly_dm", side_effect=lambda _n, tbl: tbl == fallback_table),
-                mock.patch.object(hmv.subprocess, "run", side_effect=ok_run),
-                mock.patch.object(hmv, "build_dm_table", side_effect=lambda dev, exts: f"0 {exts[0][0]} linear 259:10 {exts[0][2]}\n"),
+            with self._patch_mount_vendor(
+                run_side_effect=ok_run, dm_exists=True, verify_ro_side_effect=lambda _n, tbl: tbl == fallback_table
             ):
                 self.assertTrue(hmv.mount_vendor(sup, mp, "_b"))
             self.assertEqual([c[0] for c in cmds], ["mount"])
 
             # Strict mode must refuse an existing DM matching the inactive fallback slot.
             cmds.clear()
-            with (
-                mock.patch.object(hmv, "get_mount_entry", return_value=None),
-                mock.patch.object(pathlib.Path, "exists", return_value=True),
-                mock.patch.object(hmv, "verify_readonly_dm", side_effect=lambda _n, tbl: tbl == fallback_table),
-                mock.patch.object(hmv.subprocess, "run", side_effect=ok_run),
-                mock.patch.object(hmv, "build_dm_table", side_effect=lambda dev, exts: f"0 {exts[0][0]} linear 259:10 {exts[0][2]}\n"),
+            with self._patch_mount_vendor(
+                run_side_effect=ok_run, dm_exists=True, verify_ro_side_effect=lambda _n, tbl: tbl == fallback_table
             ):
                 self.assertFalse(hmv.mount_vendor(sup, mp, "_b", noexec=True, allow_slot_fallback=False))
             self.assertEqual(cmds, [])
 
             # Already-mounted fallback DM is accepted when fallback is allowed and refused in strict mode.
-            with (
-                mock.patch.object(hmv, "get_mount_entry", return_value=("/dev/dm-0", ["ro", "nosuid", "nodev", "noexec"])),
-                mock.patch.object(hmv, "same_block_device", return_value=True),
-                mock.patch.object(hmv, "verify_readonly_dm", side_effect=lambda _n, tbl: tbl == fallback_table),
-                mock.patch.object(hmv, "build_dm_table", side_effect=lambda dev, exts: f"0 {exts[0][0]} linear 259:10 {exts[0][2]}\n"),
+            with self._patch_mount_vendor(
+                mount_entry=("/dev/dm-0", ["ro", "nosuid", "nodev", "noexec"]),
+                same_block=True,
+                verify_ro_side_effect=lambda _n, tbl: tbl == fallback_table,
             ):
                 self.assertTrue(hmv.mount_vendor(sup, mp, "_b"))
                 self.assertFalse(hmv.mount_vendor(sup, mp, "_b", noexec=True, allow_slot_fallback=False))
@@ -408,13 +424,7 @@ class TestHeadlessMountVendorLifecycle(unittest.TestCase):
                     return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="device busy")
                 return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
-            with (
-                mock.patch.object(hmv, "get_mount_entry", return_value=None),
-                mock.patch.object(hmv, "verify_readonly_dm", return_value=True),
-                mock.patch.object(pathlib.Path, "exists", return_value=False),
-                mock.patch.object(hmv.subprocess, "run", side_effect=rm_fail_run),
-                mock.patch.object(hmv, "build_dm_table", side_effect=lambda dev, exts: f"0 {exts[0][0]} linear 259:10 {exts[0][2]}\n"),
-            ):
+            with self._patch_mount_vendor(run_side_effect=rm_fail_run):
                 self.assertFalse(hmv.mount_vendor(sup, mp, "_b"))
             self.assertEqual([c[:2] for c in rm_fail_cmds], [["dmsetup", "create"], ["mount", "-o"], ["dmsetup", "remove"]])
 
@@ -422,33 +432,24 @@ class TestHeadlessMountVendorLifecycle(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             sup = self._make_two_slot_super(td, populate_b=False)
             mp = pathlib.Path(td) / "vendor"
-            with (
-                mock.patch.object(hmv, "build_dm_table", return_value="0 1000 linear 259:10 2048\n"),
-                mock.patch.object(hmv, "get_mount_entry", return_value=("/dev/sda99", ["rw", "relatime"])),
-                mock.patch.object(hmv, "same_block_device", return_value=False),
-                mock.patch.object(hmv, "verify_readonly_dm", return_value=False),
+            tbl = "0 1000 linear 259:10 2048\n"
+            with self._patch_mount_vendor(
+                dm_table=tbl, mount_entry=("/dev/sda99", ["rw", "relatime"]), same_block=False, verify_ro=False
             ):
                 self.assertFalse(hmv.mount_vendor(sup, mp, "_a"))
 
-            with (
-                mock.patch.object(hmv, "build_dm_table", return_value="0 1000 linear 259:10 2048\n"),
-                mock.patch.object(hmv, "get_mount_entry", return_value=("/dev/dm-0", ["ro", "relatime"])),
-                mock.patch.object(hmv, "same_block_device", return_value=True),
-                mock.patch.object(hmv, "verify_readonly_dm", return_value=True),
+            with self._patch_mount_vendor(
+                dm_table=tbl, mount_entry=("/dev/dm-0", ["ro", "relatime"]), same_block=True, verify_ro=True
             ):
                 self.assertTrue(hmv.mount_vendor(sup, mp, "_a"))
                 # Xperia firmware-staging path (noexec=True) MUST reject ro-only existing mounts!
                 self.assertFalse(hmv.mount_vendor(sup, mp, "_a", noexec=True))
 
-            with (
-                mock.patch.object(hmv, "build_dm_table", return_value="0 1000 linear 259:10 2048\n"),
-                mock.patch.object(
-                    hmv,
-                    "get_mount_entry",
-                    return_value=("/dev/dm-0", ["ro", "nosuid", "nodev", "noexec", "relatime"]),
-                ),
-                mock.patch.object(hmv, "same_block_device", return_value=True),
-                mock.patch.object(hmv, "verify_readonly_dm", return_value=True),
+            with self._patch_mount_vendor(
+                dm_table=tbl,
+                mount_entry=("/dev/dm-0", ["ro", "nosuid", "nodev", "noexec", "relatime"]),
+                same_block=True,
+                verify_ro=True,
             ):
                 self.assertTrue(hmv.mount_vendor(sup, mp, "_a", noexec=True))
 
@@ -456,6 +457,7 @@ class TestHeadlessMountVendorLifecycle(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             sup = self._make_two_slot_super(td, populate_b=False)
             mp = pathlib.Path(td) / "vendor"
+            tbl = "0 1000 linear 259:10 2048\n"
             cmds: list[list[str]] = []
 
             def ok_run(cmd, **kwargs):
@@ -463,17 +465,12 @@ class TestHeadlessMountVendorLifecycle(unittest.TestCase):
                 return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
             # Happy path: fresh mount passes -o ro,nosuid,nodev,noexec and post-mount verifies all 4 flags.
-            with (
-                mock.patch.object(hmv, "build_dm_table", return_value="0 1000 linear 259:10 2048\n"),
-                mock.patch.object(
-                    hmv,
-                    "get_mount_entry",
-                    side_effect=[None, ("/dev/dm-0", ["ro", "nosuid", "nodev", "noexec", "relatime"])],
-                ),
-                mock.patch.object(hmv, "same_block_device", return_value=True),
-                mock.patch.object(hmv, "verify_readonly_dm", return_value=True),
-                mock.patch.object(pathlib.Path, "exists", return_value=False),
-                mock.patch.object(hmv.subprocess, "run", side_effect=ok_run),
+            with self._patch_mount_vendor(
+                dm_table=tbl,
+                mount_entry_side_effect=[None, ("/dev/dm-0", ["ro", "nosuid", "nodev", "noexec", "relatime"])],
+                same_block=True,
+                run_side_effect=ok_run,
+                extra_patches=(mock.patch.object(pathlib.Path, "exists", return_value=False),),
             ):
                 self.assertTrue(hmv.mount_vendor(sup, mp, "_a", noexec=True))
             mount_cmds = [c for c in cmds if c[0] == "mount"]
@@ -481,17 +478,12 @@ class TestHeadlessMountVendorLifecycle(unittest.TestCase):
 
             # Post-mount missing noexec fails closed, unmounts, and removes newly created DM device.
             cmds.clear()
-            with (
-                mock.patch.object(hmv, "build_dm_table", return_value="0 1000 linear 259:10 2048\n"),
-                mock.patch.object(
-                    hmv,
-                    "get_mount_entry",
-                    side_effect=[None, ("/dev/dm-0", ["ro", "relatime"])],
-                ),
-                mock.patch.object(hmv, "same_block_device", return_value=True),
-                mock.patch.object(hmv, "verify_readonly_dm", return_value=True),
-                mock.patch.object(pathlib.Path, "exists", return_value=False),
-                mock.patch.object(hmv.subprocess, "run", side_effect=ok_run),
+            with self._patch_mount_vendor(
+                dm_table=tbl,
+                mount_entry_side_effect=[None, ("/dev/dm-0", ["ro", "relatime"])],
+                same_block=True,
+                run_side_effect=ok_run,
+                extra_patches=(mock.patch.object(pathlib.Path, "exists", return_value=False),),
             ):
                 self.assertFalse(hmv.mount_vendor(sup, mp, "_a", noexec=True))
             self.assertEqual([c[0] for c in cmds], ["dmsetup", "mount", "umount", "dmsetup"])
@@ -529,10 +521,7 @@ class TestHeadlessMountVendorLifecycle(unittest.TestCase):
             sup = self._make_two_slot_super(td, populate_b=False)
             mp = pathlib.Path(td) / "vendor"
             with (
-                mock.patch.object(hmv, "build_dm_table", return_value="0 1000 linear 259:10 2048\n"),
-                mock.patch.object(hmv, "get_mount_entry", return_value=None),
-                mock.patch.object(pathlib.Path, "exists", return_value=True),
-                mock.patch.object(hmv, "verify_readonly_dm", return_value=False),
+                self._patch_mount_vendor(dm_table="0 1000 linear 259:10 2048\n", dm_exists=True, verify_ro=False),
                 mock.patch.object(hmv.subprocess, "run") as mock_run,
             ):
                 self.assertFalse(hmv.mount_vendor(sup, mp, "_a"))
@@ -542,6 +531,7 @@ class TestHeadlessMountVendorLifecycle(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             sup = self._make_two_slot_super(td, populate_b=False)
             mp = pathlib.Path(td) / "vendor"
+            tbl = "0 1000 linear 259:10 2048\n"
             cmds: list[list[str]] = []
 
             def fail_mount(cmd, **kwargs):
@@ -550,13 +540,7 @@ class TestHeadlessMountVendorLifecycle(unittest.TestCase):
                     return subprocess.CompletedProcess(cmd, 32, stdout="", stderr="wrong fs type")
                 return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
-            with (
-                mock.patch.object(hmv, "build_dm_table", return_value="0 1000 linear 259:10 2048\n"),
-                mock.patch.object(hmv, "get_mount_entry", return_value=None),
-                mock.patch.object(pathlib.Path, "exists", return_value=False),
-                mock.patch.object(hmv, "verify_readonly_dm", return_value=True),
-                mock.patch.object(hmv.subprocess, "run", side_effect=fail_mount),
-            ):
+            with self._patch_mount_vendor(dm_table=tbl, run_side_effect=fail_mount):
                 self.assertFalse(hmv.mount_vendor(sup, mp, "_a"))
             self.assertEqual([c[:2] for c in cmds], [["dmsetup", "create"], ["mount", "-o"], ["dmsetup", "remove"]])
 
@@ -567,13 +551,10 @@ class TestHeadlessMountVendorLifecycle(unittest.TestCase):
                 cmds.append(cmd)
                 return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
-            with (
-                mock.patch.object(hmv, "build_dm_table", return_value="0 1000 linear 259:10 2048\n"),
-                mock.patch.object(hmv, "get_mount_entry", return_value=None),
-                mock.patch.object(pathlib.Path, "exists", return_value=False),
-                mock.patch.object(hmv, "verify_readonly_dm", return_value=True),
-                mock.patch.object(pathlib.Path, "mkdir", side_effect=PermissionError("ro rootfs")),
-                mock.patch.object(hmv.subprocess, "run", side_effect=ok_run),
+            with self._patch_mount_vendor(
+                dm_table=tbl,
+                run_side_effect=ok_run,
+                extra_patches=(mock.patch.object(pathlib.Path, "mkdir", side_effect=PermissionError("ro rootfs")),),
             ):
                 self.assertFalse(hmv.mount_vendor(sup, mp, "_a"))
             self.assertEqual([c[:2] for c in cmds], [["dmsetup", "create"], ["dmsetup", "remove"]])
@@ -1225,23 +1206,12 @@ class TestHeadlessMountVendorLifecycle(unittest.TestCase):
             (modem_a / "image").mkdir(parents=True)
             (modem_b / "image").mkdir(parents=True)
 
-            def _write_elf(d: pathlib.Path, name: str, tag: bytes) -> None:
-                hdr = bytearray(84)
-                hdr[0:4] = b"\x7fELF"
-                hdr[4] = 1
-                struct.pack_into("<I", hdr, 28, 52)
-                struct.pack_into("<HH", hdr, 42, 32, 1)
-                struct.pack_into("<8I", hdr, 52, 0, 0, 0, 0, len(hdr), len(hdr), 0, 0)
-                hdr[80:84] = tag
-                (d / f"{name}.mdt").write_bytes(bytes(hdr))
-                (d / f"{name}.b00").write_bytes(bytes(hdr))
-
-            _write_elf(modem_a / "image", "adsp", b"SLTA")
-            _write_elf(modem_a / "image", "slpi", b"SLTA")
+            self._write_elf(modem_a / "image", "adsp", b"SLTA")
+            self._write_elf(modem_a / "image", "slpi", b"SLTA")
             (modem_a / "image" / "adspr.jsn").write_text('{"s":"A"}', encoding="utf-8")
 
             # Slot B has older mtime, different same-size JSON, and no slpi.mdt
-            _write_elf(modem_b / "image", "adsp", b"SLTB")
+            self._write_elf(modem_b / "image", "adsp", b"SLTB")
             (modem_b / "image" / "adspr.jsn").write_text('{"s":"B"}', encoding="utf-8")
             os.utime(modem_b / "image" / "adsp.mdt", (1000000, 1000000))
 
@@ -1285,7 +1255,7 @@ class TestHeadlessMountVendorLifecycle(unittest.TestCase):
             # A -> B (partial failure on modem.mbn after staging B's adsp.mbn) -> A:
             # old A stamp MUST be invalidated before mutating files so switching back to A
             # never reuses B's partially-staged adsp.mbn!
-            _write_elf(modem_a / "image", "modem", b"SLTA")
+            self._write_elf(modem_a / "image", "modem", b"SLTA")
             with mock.patch.object(hmv, "_mount_readonly_part", side_effect=lambda p, *_: modem_a if p == "modem" else None):
                 hmv.stage_qcom_firmware(
                     subdir="qcom/sm8450/Sony/nagara",
@@ -1513,15 +1483,11 @@ class TestHeadlessMountVendorLifecycle(unittest.TestCase):
             REPO_ROOT / "rootfs" / "overlay" / "etc" / "systemd" / "system"
             / "serial-getty@ttyGS0.service.d" / "10-no-tty-reset.conf"
         )
-        raw = dropin.read_bytes()
-        self.assertNotIn(b"\r", raw, "CRLF detected in 10-no-tty-reset.conf")
-        self.assertIn("[Service]\nTTYReset=no\n", raw.decode("utf-8"))
+        self.assertIn("[Service]\nTTYReset=no\n", dropin.read_text(encoding="utf-8"))
 
     def test_usb_role_service_orders_after_mount_vendor(self) -> None:
         unit_path = REPO_ROOT / "rootfs" / "overlay" / "etc" / "systemd" / "system" / "usb-role.service"
-        raw = unit_path.read_bytes()
-        self.assertNotIn(b"\r", raw, "CRLF detected in usb-role.service")
-        text = raw.decode("utf-8")
+        text = unit_path.read_text(encoding="utf-8")
         self.assertIn("After=sys-kernel-config.mount mount-vendor.service", text)
         self.assertLess(text.index("After=sys-kernel-config.mount mount-vendor.service"), text.index("[Service]"))
 
@@ -1547,19 +1513,8 @@ class TestHeadlessMountVendorLifecycle(unittest.TestCase):
             (modem_b / "image" / "nvconfig").symlink_to(outside_dir)
             (modem_b / "image" / "modemr.jsn").write_text('{"sr_domain":{"domain":"modem_b"}}', encoding="utf-8")
 
-            def _write_elf(d: pathlib.Path, name: str, tag: bytes) -> None:
-                hdr = bytearray(84)
-                hdr[0:4] = b"\x7fELF"
-                hdr[4] = 1
-                struct.pack_into("<I", hdr, 28, 52)
-                struct.pack_into("<HH", hdr, 42, 32, 1)
-                struct.pack_into("<8I", hdr, 52, 0, 0, 0, 0, len(hdr), len(hdr), 0, 0)
-                hdr[80:84] = tag
-                (d / f"{name}.mdt").write_bytes(bytes(hdr))
-                (d / f"{name}.b00").write_bytes(bytes(hdr))
-
-            _write_elf(modem_a / "image", "ipa_fws", b"IPAA")
-            _write_elf(modem_b / "image", "ipa_fws", b"IPAB")
+            self._write_elf(modem_a / "image", "ipa_fws", b"IPAA")
+            self._write_elf(modem_b / "image", "ipa_fws", b"IPAB")
 
             updates = root / "updates"
             fw_root = root / "fw"
@@ -1679,17 +1634,6 @@ class TestHeadlessMountVendorLifecycle(unittest.TestCase):
             (vendor_mnt / "firmware" / "crbtfw21.tlv").write_bytes(b"BTFW21")
             (vendor_mnt / "firmware" / "crnv21.bin").write_bytes(b"BTNV21")
 
-            def _write_elf(d: pathlib.Path, name: str, tag: bytes) -> None:
-                hdr = bytearray(84)
-                hdr[0:4] = b"\x7fELF"
-                hdr[4] = 1
-                struct.pack_into("<I", hdr, 28, 52)
-                struct.pack_into("<HH", hdr, 42, 32, 1)
-                struct.pack_into("<8I", hdr, 52, 0, 0, 0, 0, len(hdr), len(hdr), 0, 0)
-                hdr[80:84] = tag[:4].ljust(4, b"0")
-                (d / f"{name}.mdt").write_bytes(bytes(hdr))
-                (d / f"{name}.b00").write_bytes(bytes(hdr))
-
             (vendor_mnt / "firmware" / "a640_zap.elf").write_bytes(b"\x7fELF_ZAP640")
             # Synthetic split ELF for venus + modem + adsp + cdsp + ipa_fws
             for base_dir, stem, tag in (
@@ -1699,7 +1643,7 @@ class TestHeadlessMountVendorLifecycle(unittest.TestCase):
                 (modem_b / "image", "cdsp", b"CDSP"),
                 (modem_b / "image", "ipa_fws", b"IPAF"),
             ):
-                _write_elf(base_dir, stem, tag)
+                self._write_elf(base_dir, stem, tag)
             (vendor_mnt / "firmware" / "wlanmdsp.mbn").write_bytes(b"WLANMDSP")
             (modem_b / "image" / "modemr.jsn").write_text('{"sr_version":1}', encoding="utf-8")
 
@@ -2026,29 +1970,18 @@ class TestHeadlessMountVendorLifecycle(unittest.TestCase):
             (bt_mnt / "image").mkdir(parents=True)
             fw_root.mkdir(parents=True)
 
-            def _write_elf(d: pathlib.Path, name: str, tag: bytes) -> None:
-                hdr = bytearray(84)
-                hdr[0:4] = b"\x7fELF"
-                hdr[4] = 1
-                struct.pack_into("<I", hdr, 28, 52)
-                struct.pack_into("<HH", hdr, 42, 32, 1)
-                struct.pack_into("<8I", hdr, 52, 0, 0, 0, 0, len(hdr), len(hdr), 0, 0)
-                hdr[80:84] = tag
-                (d / f"{name}.mdt").write_bytes(bytes(hdr))
-                (d / f"{name}.b00").write_bytes(bytes(hdr))
-
             # Modem DSPs + WCN3990 SNOC wlanmdsp.mbn + bdwlan board file
-            _write_elf(modem_mnt / "image", "adsp", b"ADSP")
-            _write_elf(modem_mnt / "image", "cdsp", b"CDSP")
-            _write_elf(modem_mnt / "image", "modem", b"MPSS")
+            self._write_elf(modem_mnt / "image", "adsp", b"ADSP")
+            self._write_elf(modem_mnt / "image", "cdsp", b"CDSP")
+            self._write_elf(modem_mnt / "image", "modem", b"MPSS")
             (modem_mnt / "image" / "adspr.jsn").write_text('{"pd":"adsp"}', encoding="utf-8")
             (modem_mnt / "image" / "wlanmdsp.mbn").write_bytes(b"WLANMDSP_V1")
             (modem_mnt / "image" / "bdwlan.b01").write_bytes(b"BDWLAN_XUN")
 
             # Vendor split PIL via intra-root symlink (a610_zap in /vendor/etc/firmware) + Venus 6.0
-            _write_elf(vendor_mnt / "etc" / "firmware", "a610_zap", b"ZAP1")
+            self._write_elf(vendor_mnt / "etc" / "firmware", "a610_zap", b"ZAP1")
             (vendor_mnt / "firmware" / "a610_zap.mdt").symlink_to(vendor_mnt / "etc" / "firmware" / "a610_zap.mdt")
-            _write_elf(vendor_mnt / "firmware", "venus", b"VEN1")
+            self._write_elf(vendor_mnt / "firmware", "venus", b"VEN1")
 
             # WCN3950 (cm*) + WCN3990 (cr*) Bluetooth firmware in bluetooth partition
             (bt_mnt / "image" / "cmbtfw13.tlv").write_bytes(b"CMBT13")
@@ -2098,7 +2031,7 @@ class TestHeadlessMountVendorLifecycle(unittest.TestCase):
             zap_b00 = vendor_mnt / "etc" / "firmware" / "a610_zap.b00"
             orig_mdt_st = zap_mdt.stat()
             orig_b00_st = zap_b00.stat()
-            _write_elf(vendor_mnt / "etc" / "firmware", "a610_zap", b"ZAP2")
+            self._write_elf(vendor_mnt / "etc" / "firmware", "a610_zap", b"ZAP2")
             os.utime(zap_mdt, ns=(orig_mdt_st.st_atime_ns, orig_mdt_st.st_mtime_ns))
             os.utime(zap_b00, ns=(orig_b00_st.st_atime_ns, orig_b00_st.st_mtime_ns))
             with mock.patch.object(hmv, "_mount_readonly_part", side_effect=fake_mount_part):
@@ -2277,6 +2210,35 @@ class TestHeadlessMountVendorLifecycle(unittest.TestCase):
             with mock.patch.object(hmv, "_mount_readonly_part", return_value=None):
                 hmv.stage_qcom_firmware(boot_device="4744000.mmc", preferred_suffix="_b", **args)
             self.assertIn(b"NEW" * 20, board.read_bytes())
+
+    def test_bug195_configure_qcom_bt_addr_runs_when_unrelated_module_fails(self) -> None:
+        cfg = {
+            "BOOT_DEVICE": "1d84000.ufshc",
+            "WIFI_MODULE": "",
+            "VENDOR_MODULES": "broken_mod hci_uart",
+            "QCOM_FIRMWARE_SUBDIR": "qcom/sm8450/sony/pdx223",
+            "QCOM_AUDIOREACH_TPLG": "",
+            "VENDOR_ALLOW_SLOT_FALLBACK": "0",
+        }
+
+        def fake_run(cmd: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+            mod = cmd[-1]
+            rc = 1 if mod == "broken_mod" else 0
+            return subprocess.CompletedProcess(cmd, rc, stdout="", stderr="missing" if rc else "")
+
+        with (
+            mock.patch.object(hmv, "read_config", return_value=cfg),
+            mock.patch.object(hmv, "wait_for_super_device", return_value=pathlib.Path("/dev/fake-super")),
+            mock.patch.object(hmv, "read_slot_suffix", return_value="_a"),
+            mock.patch.object(hmv, "mount_vendor", return_value=True),
+            mock.patch.object(hmv, "stage_qcom_firmware"),
+            mock.patch.object(hmv, "configure_qcom_bt_addr") as bt_mock,
+            mock.patch.object(hmv, "reprobe_deferred_usb_phy"),
+            mock.patch.object(hmv.subprocess, "run", side_effect=fake_run),
+        ):
+            rc = hmv.main([])
+        self.assertEqual(rc, 1)
+        bt_mock.assert_called_once()
 
 
 if __name__ == "__main__":

@@ -19,12 +19,9 @@ log() {
     echo "[headless-init] $*" > /dev/kmsg 2>/dev/null || echo "[headless-init] $*" >&2
 }
 
-mount_early_fs() {
-    mkdir -p /proc /sys /dev /run /mnt/root
-    mount -t proc proc /proc
-    mount -t sysfs sysfs /sys
+ensure_dev_nodes() {
     if [ ! -c /dev/null ]; then
-        mount -t devtmpfs devtmpfs /dev 2>/dev/null || mount -t tmpfs tmpfs /dev
+        mount -t devtmpfs devtmpfs /dev 2>/dev/null || mount -t tmpfs tmpfs /dev 2>/dev/null || true
     fi
     # Fallback device nodes when running on a baseline GKI kernel without CONFIG_DEVTMPFS.
     [ -c /dev/null ]    || mknod -m 0666 /dev/null c 1 3
@@ -34,7 +31,14 @@ mount_early_fs() {
     [ -c /dev/tty ]     || mknod -m 0666 /dev/tty c 5 0
     [ -c /dev/ptmx ]    || mknod -m 0666 /dev/ptmx c 5 2
     mkdir -p /dev/pts /dev/shm
-    mount -t devpts devpts /dev/pts
+    grep -qs ' /dev/pts ' /proc/mounts 2>/dev/null || mount -t devpts devpts /dev/pts 2>/dev/null || true
+}
+
+mount_early_fs() {
+    mkdir -p /proc /sys /dev /run /mnt/root
+    mount -t proc proc /proc
+    mount -t sysfs sysfs /sys
+    ensure_dev_nodes
     mount -t tmpfs -o mode=0755,nosuid,nodev tmpfs /run
     if [ -d /sys/fs/pstore ]; then
         mount -t pstore pstore /sys/fs/pstore 2>/dev/null || true
@@ -170,6 +174,21 @@ run_root_fsck() {
 
     log "ERROR: e2fsck failed on $dev (exit=$fsck_rc); inspect /run/headless-init.log or run '/sbin/e2fsck -fn $dev' before repairing"
     return 1
+}
+
+run_root_fsck_or_recover() {
+    dev="$1"
+    action="$2"
+    fsck_status=0
+    run_root_fsck "$dev" || fsck_status=$?
+    if [ "$fsck_status" -eq 2 ]; then
+        log "rebooting system after e2fsck reboot-required status"
+        reboot -f 2>>/run/headless-init.log || true
+        start_usb_acm_shell
+    elif [ "$fsck_status" -ne 0 ]; then
+        log "ERROR: boot-time ext4 $action failed on $dev; dropping to recovery shell"
+        start_usb_acm_shell
+    fi
 }
 
 load_boot_modules() {
@@ -366,16 +385,10 @@ start_usb_acm_shell() {
     log "starting USB configfs cdc_acm recovery shell"
     if setup_usb_acm_gadget; then
         log "spawning interactive shell on /dev/ttyGS0"
-        (
-            while true; do
-                stty -F /dev/ttyGS0 115200 cs8 -cstopb -parenb clocal cread -ixon -ixoff 2>/dev/null || true
-                setsid -c /bin/busybox sh -i </dev/ttyGS0 >/dev/ttyGS0 2>&1
-                sleep 1
-            done
-        ) &
-        # Keep PID 1 alive (never exit -> kernel panic).
         while true; do
-            sleep 60
+            stty -F /dev/ttyGS0 115200 cs8 -cstopb -parenb clocal cread -ixon -ixoff 2>/dev/null || true
+            setsid -c /bin/busybox sh -i </dev/ttyGS0 >/dev/ttyGS0 2>&1 || sleep 5
+            sleep 1
         done
     else
         log "warn: USB ACM recovery unavailable; falling back to /dev/console shell"
@@ -419,16 +432,7 @@ probe_rc=0
 probe_debian_init "$ROOT_DEV" || probe_rc=$?
 
 if [ "$probe_rc" -eq 0 ]; then
-    fsck_status=0
-    run_root_fsck "$ROOT_DEV" || fsck_status=$?
-    if [ "$fsck_status" -eq 2 ]; then
-        log "rebooting system after e2fsck reboot-required status"
-        reboot -f 2>>/run/headless-init.log || true
-        start_usb_acm_shell
-    elif [ "$fsck_status" -ne 0 ]; then
-        log "ERROR: boot-time ext4 check failed on $ROOT_DEV; dropping to recovery shell"
-        start_usb_acm_shell
-    fi
+    run_root_fsck_or_recover "$ROOT_DEV" "check"
 else
     if [ "$FSCK_MODE" = "skip" ] || [ ! -x /sbin/e2fsck ]; then
         log "ERROR: $ROOT_DEV (label=$ROOT_LABEL) failed initial probe (rc=$probe_rc) and e2fsck is unavailable or skipped; dropping to recovery shell"
@@ -436,16 +440,7 @@ else
     fi
 
     log "warn: initial ro,noload probe failed (rc=$probe_rc) on ext4 label=$ROOT_LABEL; attempting boot-time e2fsck recovery"
-    fsck_status=0
-    run_root_fsck "$ROOT_DEV" || fsck_status=$?
-    if [ "$fsck_status" -eq 2 ]; then
-        log "rebooting system after e2fsck reboot-required status"
-        reboot -f 2>>/run/headless-init.log || true
-        start_usb_acm_shell
-    elif [ "$fsck_status" -ne 0 ]; then
-        log "ERROR: boot-time ext4 recovery failed on $ROOT_DEV; dropping to recovery shell"
-        start_usb_acm_shell
-    fi
+    run_root_fsck_or_recover "$ROOT_DEV" "recovery"
 
     log "re-probing repaired $ROOT_DEV read-only -> /mnt/root"
     reprobe_rc=0
@@ -469,15 +464,25 @@ if [ ! -x /mnt/root/sbin/init ]; then
 fi
 
 log "switching root to Debian /sbin/init"
-if ! (mount --move /dev /mnt/root/dev \
-      && mount --move /proc /mnt/root/proc \
-      && mount --move /sys /mnt/root/sys \
-      && mount --move /run /mnt/root/run); then
-    log "ERROR: failed to move virtual filesystems into /mnt/root; restoring mounts for recovery"
-    mount -t proc proc /proc 2>/dev/null || true
-    mount -t sysfs sysfs /sys 2>/dev/null || true
-    mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
-    mount -t tmpfs -o mode=0755,nosuid,nodev tmpfs /run 2>/dev/null || true
+moved_fs=""
+move_failed=0
+for fs in /dev /proc /sys /run; do
+    if mount --move "$fs" "/mnt/root$fs"; then
+        moved_fs="$fs $moved_fs"
+    else
+        move_failed=1
+        break
+    fi
+done
+if [ "$move_failed" -ne 0 ]; then
+    for fs in $moved_fs; do
+        mount --move "/mnt/root$fs" "$fs" 2>/dev/null || true
+    done
+    [ -r /proc/cmdline ] || mount -t proc proc /proc 2>/dev/null || true
+    [ -d /sys/class ] || mount -t sysfs sysfs /sys 2>/dev/null || true
+    ensure_dev_nodes
+    [ -f /run/headless-init.log ] || mount -t tmpfs -o mode=0755,nosuid,nodev tmpfs /run 2>/dev/null || true
+    log "ERROR: failed to move virtual filesystems into /mnt/root; restored mounts for recovery"
     start_usb_acm_shell
 fi
 

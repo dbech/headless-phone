@@ -19,105 +19,16 @@
  * License: AGPL-3.0-only
  */
 
-#include <stddef.h>
-#include <stdint.h>
+#include "../_bionic_common.h"
 
-#define RTLD_NOW 2
 #define HAL_PIXEL_FORMAT_YCBCR_420_888 0x23
 /* GRALLOC_USAGE_SW_READ_OFTEN (0x3) | GRALLOC_USAGE_HW_CAMERA_WRITE (0x20000) */
 #define CAM_BUFFER_USAGE (0x00000003ULL | 0x00020000ULL)
 
-#define PROP_VALUE_MAX 92
-#define NUM_BUFFERS 6
 #define MAX_IN_FLIGHT 4
+#define NUM_BUFFERS MAX_IN_FLIGHT
 #define MAX_STREAMS 2
 #define MAX_SESSIONS 2
-
-#define CLOCK_MONOTONIC 1
-#define F_SETFD 2
-#define F_GETFL 3
-#define F_SETFL 4
-#define F_DUPFD_CLOEXEC 1030
-#define FD_CLOEXEC 1
-#define O_NONBLOCK 04000
-
-#define SIGINT 2
-#define SIGPIPE 13
-#define SIGTERM 15
-#define POLLIN 0x0001
-#define POLLOUT 0x0004
-#define POLLERR 0x0008
-#define POLLHUP 0x0010
-#define POLLNVAL 0x0020
-#define EINTR 4
-#define EAGAIN 11
-
-/* Bionic libc / libdl imports resolved at runtime by Android's linker64 */
-extern void *dlopen(const char *filename, int flags);
-extern void *dlsym(void *handle, const char *symbol);
-extern const char *dlerror(void);
-extern int fprintf(void *stream, const char *fmt, ...);
-extern int dprintf(int fd, const char *fmt, ...);
-extern int fflush(void *stream);
-extern void *stderr;
-extern int strcmp(const char *a, const char *b);
-extern size_t strlen(const char *s);
-extern void *memcpy(void *dst, const void *src, size_t n);
-extern void *memset(void *dst, int c, size_t n);
-extern void *malloc(size_t sz);
-extern void free(void *p);
-extern char *getenv(const char *name);
-extern int dup(int oldfd);
-extern int dup2(int oldfd, int newfd);
-extern int fcntl(int fd, int cmd, ...);
-extern int pipe(int pipefd[2]);
-extern long read(int fd, void *buf, size_t count);
-extern long write(int fd, const void *buf, size_t count);
-extern int close(int fd);
-extern int usleep(unsigned usec);
-extern int *__errno(void);
-extern int sigaction(int signum, const void *act, void *oldact);
-extern int pthread_create(unsigned long *thread, const void *attr, void *(*start_routine)(void *), void *arg);
-extern int pthread_join(unsigned long thread, void **retval);
-extern void _exit(int status);
-
-struct timespec_ll {
-    int64_t tv_sec;
-    int64_t tv_nsec;
-};
-extern int clock_gettime(int clk_id, struct timespec_ll *tp);
-
-struct pollfd_ll {
-    int fd;
-    short events;
-    short revents;
-};
-extern int poll(struct pollfd_ll *fds, unsigned long nfds, int timeout);
-
-/* Bionic __libc_init startup glue */
-typedef struct {
-    void (**pre)(void);
-    void (**ini)(void);
-    void (**fin)(void);
-} structors_t;
-static void (*g_null_structors[2])(void) = { (void (*)(void))-1, 0 };
-const structors_t __bionic_structors = {
-    g_null_structors, g_null_structors, g_null_structors
-};
-extern void __libc_init(
-    void *raw_args,
-    void (*onexit)(void),
-    int (*slingshot)(int, char **, char **),
-    const structors_t *structors);
-
-/* Bionic LP64 (arm64) struct sigaction layout: sa_flags is at offset 0. */
-typedef struct {
-    int sa_flags;
-    int _pad;
-    void (*sa_handler)(int);
-    uint64_t sa_mask;
-    void *sa_restorer;
-} bionic_sigaction_t;
 
 /* ------------------------------------------------------------------------- */
 /* System property shim (strictly bounded to Bionic's PROP_VALUE_MAX = 92)   */
@@ -250,36 +161,7 @@ static const char *lookup_prop(const char *name) {
     return NULL;
 }
 
-int __system_property_get(const char *name, char *val) {
-    const char *v = lookup_prop(name);
-    if (!val) {
-        return 0;
-    }
-    if (!v) {
-        val[0] = '\0';
-        return 0;
-    }
-    size_t n = strlen(v);
-    if (n >= PROP_VALUE_MAX) {
-        n = PROP_VALUE_MAX - 1;
-    }
-    memcpy(val, v, n);
-    val[n] = '\0';
-    return (int)n;
-}
-
-const void *__system_property_find(const char *name) {
-    return lookup_prop(name);
-}
-
-void __system_property_read_callback(
-    const void *pi,
-    void (*cb)(void *, const char *, const char *, unsigned),
-    void *cookie) {
-    if (pi && cb) {
-        cb(cookie, "prop", (const char *)pi, 1);
-    }
-}
+BIONIC_DEFINE_SYSTEM_PROPS(lookup_prop)
 
 /* ------------------------------------------------------------------------- */
 /* Shared C++ ABI container types & native_handle_t                          */
@@ -541,22 +423,12 @@ static void pixel_alloc_common(
     aidl_alloc_result_t *out,
     void **out_status) {
     clear_aidl_alloc_result(out);
-    if (!g_astatus_new_ok || !g_astatus_service_err) {
-        if (out_status) {
-            *out_status = NULL;
-        }
-        return;
-    }
     if (!out || !desc || count < 0 || count > 1024) {
         *out_status = g_astatus_service_err(2 /* BAD_VALUE */);
         return;
     }
     if (count == 0) {
         *out_status = g_astatus_new_ok();
-        return;
-    }
-    if (!g_pixel_get_config || !g_pixel_get_logger || !g_pixel_allocate || !g_pixel_get_stride) {
-        *out_status = g_astatus_service_err(1 /* NO_RESOURCES */);
         return;
     }
     const void *cfg = g_pixel_get_config();
@@ -1359,7 +1231,6 @@ typedef struct {
     int seen_phys_meta;
     /* Per-stream focus control & lens characteristics */
     int      focus_mode;
-    int      focus_explicit;
     float    focus_distance;
     int      hw_focus_caps_known;
     int      hw_has_adjustable_focus;
@@ -1475,14 +1346,6 @@ static void on_signal(int sig) {
     g_stop = 1;
 }
 
-static uint64_t monotonic_ns(void) {
-    struct timespec_ll ts;
-    ts.tv_sec = 0;
-    ts.tv_nsec = 0;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
-}
-
 static int all_targets_met(void) {
     if (g_target_frames == 0) {
         return 0;
@@ -1513,7 +1376,7 @@ static int write_all_cancellable(int fd, const uint8_t *buf, size_t len) {
                 continue;
             }
             if (err == EAGAIN) {
-                struct pollfd_ll pfd;
+                struct bionic_pollfd pfd;
                 pfd.fd = fd;
                 pfd.events = POLLOUT;
                 pfd.revents = 0;
@@ -1556,7 +1419,7 @@ static int session_targets_met(const session_ctx_t *sctx) {
 
 static int take_buffer_token(const session_ctx_t *sctx, stream_ctx_t *sc, uint8_t *out_idx) {
     while (!g_stop && !session_targets_met(sctx)) {
-        struct pollfd_ll pfd;
+        struct bionic_pollfd pfd;
         pfd.fd = sc->free_pipe[0];
         pfd.events = POLLIN;
         pfd.revents = 0;
@@ -1587,9 +1450,9 @@ static int wait_fd_fence(int ffd, int timeout_ms) {
     if (ffd < 0) {
         return 0;
     }
-    uint64_t deadline = monotonic_ns() + (uint64_t)timeout_ms * 1000000ULL;
+    uint64_t deadline = bionic_monotonic_ns() + (uint64_t)timeout_ms * 1000000ULL;
     for (;;) {
-        uint64_t now = monotonic_ns();
+        uint64_t now = bionic_monotonic_ns();
         if (now >= deadline) {
             return -1;
         }
@@ -1597,7 +1460,7 @@ static int wait_fd_fence(int ffd, int timeout_ms) {
         if (rem_ms > 50) {
             rem_ms = 50;
         }
-        struct pollfd_ll pfd;
+        struct bionic_pollfd pfd;
         pfd.fd = ffd;
         pfd.events = POLLIN;
         pfd.revents = 0;
@@ -2214,9 +2077,6 @@ static int parse_i32(const char *s, int32_t *out) {
         }
     }
     if (neg) {
-        if (v > 0x80000000ULL) {
-            return -1;
-        }
         *out = (v == 0x80000000ULL) ? (-2147483647 - 1) : -(int32_t)v;
     } else {
         if (v > 0x7FFFFFFFULL) {
@@ -2738,9 +2598,6 @@ static void compute_effective_night_limits(const session_ctx_t *sctx, eff_night_
     if (max_exp_ms < min_exp_ms) {
         max_exp_ms = min_exp_ms;
     }
-    if (hw_min_ms > min_exp_ms) {
-        hw_min_ms = min_exp_ms;
-    }
 
     int32_t max_boost = sctx->hw_max_boost;
     if (max_boost > 250) max_boost = 250;
@@ -3239,20 +3096,20 @@ static void update_session_night_controller(session_ctx_t *sctx) {
 /* Dedicated per-session submission loop so synchronous ProcessCaptureRequest calls
  * on one logical camera session can never stall another independent logical session. */
 static void session_submit_loop(session_ctx_t *sctx) {
-    uint64_t next_submit_ns = monotonic_ns();
+    uint64_t next_submit_ns = bionic_monotonic_ns();
     uint64_t submit_count = 0;
 
     while (!g_stop && !session_targets_met(sctx)) {
         uint64_t frame_interval_ns = session_frame_interval_ns(sctx, g_base_interval_ns);
         if (submit_count >= (uint64_t)g_warmup) {
-            uint64_t now = monotonic_ns();
+            uint64_t now = bionic_monotonic_ns();
             while (!g_stop && !session_targets_met(sctx) && now < next_submit_ns) {
                 uint64_t rem_us = (next_submit_ns - now) / 1000ULL;
                 if (rem_us > 20000ULL) {
                     rem_us = 20000ULL;
                 }
                 usleep((unsigned)rem_us);
-                now = monotonic_ns();
+                now = bionic_monotonic_ns();
             }
             if (g_stop || session_targets_met(sctx)) {
                 break;
@@ -3263,7 +3120,7 @@ static void session_submit_loop(session_ctx_t *sctx) {
                 next_submit_ns += frame_interval_ns;
             }
         } else {
-            next_submit_ns = monotonic_ns() + frame_interval_ns;
+            next_submit_ns = bionic_monotonic_ns() + frame_interval_ns;
         }
 
         update_session_night_controller(sctx);
@@ -3382,12 +3239,10 @@ int main(int argc, char **argv) {
     }
 
     /* Preserve real stdout for binary NV12 / JSON and route HAL chatter to stderr. */
-    g_stdout_fd = dup(1);
+    g_stdout_fd = bionic_open_proto_fd("headless-camera-worker");
     if (g_stdout_fd < 0) {
         return 1;
     }
-    fcntl(g_stdout_fd, F_SETFD, FD_CLOEXEC);
-    dup2(2, 1);
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--list-cameras") == 0) {
@@ -3543,7 +3398,6 @@ int main(int argc, char **argv) {
         for (int i = 0; i < g_num_streams; i++) {
             g_streams[i].focus_mode = g_focus_has_global ? g_focus_global_mode : FOCUS_MODE_AUTO;
             g_streams[i].focus_distance = g_focus_has_global ? g_focus_global_distance : 0.0f;
-            g_streams[i].focus_explicit = 0;
         }
         if (!g_focus_has_global && g_num_focus_entries > 0) {
             for (int k = 0; k < g_num_focus_entries; k++) {
@@ -3568,7 +3422,6 @@ int main(int argc, char **argv) {
                 }
                 g_streams[matched].focus_mode = g_focus_entries[k].mode;
                 g_streams[matched].focus_distance = g_focus_entries[k].distance;
-                g_streams[matched].focus_explicit = 1;
             }
         }
         for (int i = 0; i < g_num_streams; i++) {
@@ -3580,15 +3433,14 @@ int main(int argc, char **argv) {
 
     /* Install clean shutdown handlers (SIGINT, SIGTERM) for streaming and ignore SIGPIPE.
      * In --list-cameras mode, keep default SIGINT/SIGTERM so cancellation exits immediately. */
-    bionic_sigaction_t sa;
-    memset(&sa, 0, sizeof(sa));
     if (!list_cameras) {
+        bionic_sigaction_t sa;
+        memset(&sa, 0, sizeof(sa));
         sa.sa_handler = on_signal;
         sigaction(SIGINT, &sa, NULL);
         sigaction(SIGTERM, &sa, NULL);
     }
-    sa.sa_handler = (void (*)(int))1; /* SIG_IGN */
-    sigaction(SIGPIPE, &sa, NULL);
+    (void)bionic_ignore_sigpipe();
 
     if (verbose) {
         void *hlog = dlopen("liblog.so", RTLD_NOW);
@@ -4197,9 +4049,7 @@ int main(int argc, char **argv) {
                 fprintf(stderr, "headless-camera-worker: Gralloc allocate(%d,%d) failed rc=%d\n", i, b, arc);
                 _exit(21);
             }
-            if (b < MAX_IN_FLIGHT) {
-                return_buffer_token(sc, (uint8_t)b);
-            }
+            return_buffer_token(sc, (uint8_t)b);
         }
     }
 
@@ -4290,17 +4140,6 @@ int main(int argc, char **argv) {
         close(g_stdout_fd);
     }
     _exit(exit_code);
-    return exit_code;
 }
 
-__asm__(
-    ".global _start\n"
-    "_start:\n"
-    "  mov x0, sp\n"
-    "  mov x1, #0\n"
-    "  adrp x2, main\n"
-    "  add x2, x2, :lo12:main\n"
-    "  adrp x3, __bionic_structors\n"
-    "  add x3, x3, :lo12:__bionic_structors\n"
-    "  b __libc_init\n"
-);
+BIONIC_DEFINE_CRT_START();

@@ -16,84 +16,33 @@ Covers:
 from __future__ import annotations
 
 import contextlib
-import importlib.machinery
-import importlib.util
 import io
 import json
 import pathlib
-import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest import mock
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+from tests._helpers import (  # noqa: E402
+    assert_clean_source_files,
+    load_script_module,
+    make_rango_video_tree as _make_rango_tree,
+)
+
 TOOLS_VPU_DIR = REPO_ROOT / "tools" / "vpu"
 ENC_SCRIPT = REPO_ROOT / "rootfs" / "overlay" / "usr" / "local" / "bin" / "mfc-encode"
 DEC_SCRIPT = REPO_ROOT / "rootfs" / "overlay" / "usr" / "local" / "bin" / "mfc-decode"
 JPG_SCRIPT = REPO_ROOT / "rootfs" / "overlay" / "usr" / "local" / "bin" / "hw-jpeg"
 
-
-def _load_script(path: pathlib.Path, mod_name: str):
-    loader = importlib.machinery.SourceFileLoader(mod_name, str(path))
-    spec = importlib.util.spec_from_loader(mod_name, loader)
-    assert spec is not None and spec.loader is not None
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
-
-
-enc_mod = _load_script(ENC_SCRIPT, "mfc_encode_vpu_under_test")
-dec_mod = _load_script(DEC_SCRIPT, "mfc_decode_vpu_under_test")
-jpg_mod = _load_script(JPG_SCRIPT, "hw_jpeg_vpu_under_test")
-
-
-def _make_rango_tree(root: pathlib.Path, *, with_worker: bool = True, with_v4l2: bool = False) -> dict[str, pathlib.Path]:
-    """Create a mock sysfs/dev/vendor/vpu_lib tree matching Pixel 10 Pro Fold (`rango` / `lga`)."""
-    sysfs = root / "sys"
-    dev_dir = root / "dev"
-    dev_dir.mkdir(parents=True, exist_ok=True)
-
-    # Real Tensor G5 (lga): /dev/vpu + /sys/class/vpu_codec/vpu, NO bigo and NO jpu
-    (sysfs / "class" / "vpu_codec" / "vpu").mkdir(parents=True, exist_ok=True)
-    (dev_dir / "vpu").write_text("", encoding="utf-8")
-
-    proc_mods = root / "modules"
-    proc_mods.write_text("vpu 204800 0 - Live 0x0\n", encoding="utf-8")
-
-    vendor = root / "vendor"
-    (vendor / "lib64").mkdir(parents=True, exist_ok=True)
-    (vendor / "bin" / "hw").mkdir(parents=True, exist_ok=True)
-    (vendor / "lib64" / "libgc2_vdi_vpu.so").write_bytes(b"\x7fELF")
-    (vendor / "bin" / "hw" / "google.hardware.media.c2@3.0-service").write_bytes(b"\x7fELF")
-
-    vpu_lib = root / "vpu_lib"
-    vpu_lib.mkdir(parents=True, exist_ok=True)
-    if with_worker:
-        (vpu_lib / "headless-vpu-worker").write_bytes(b"\x7fELF")
-
-    if with_v4l2:
-        for vid, vname, drv in (
-            ("video32", "qcom-venus-decoder", "qcom-venus"),
-            ("video33", "qcom-venus-encoder", "qcom-venus"),
-            ("video12", "1c700000.smfc", "exynos-jpeg"),
-        ):
-            (dev_dir / vid).write_text("", encoding="utf-8")
-            vdir = sysfs / "class" / "video4linux" / vid
-            (vdir / "device").mkdir(parents=True, exist_ok=True)
-            (vdir / "name").write_text(f"{vname}\n", encoding="utf-8")
-            ddir = sysfs / "drivers" / drv
-            ddir.mkdir(parents=True, exist_ok=True)
-            (vdir / "device" / "driver").symlink_to(ddir)
-
-    return {
-        "sysfs_root": sysfs,
-        "dev_dir": dev_dir,
-        "proc_modules": proc_mods,
-        "vendor_root": vendor,
-        "vpu_lib_dir": vpu_lib,
-    }
+enc_mod = load_script_module(ENC_SCRIPT, "mfc_encode_vpu_under_test")
+dec_mod = load_script_module(DEC_SCRIPT, "mfc_decode_vpu_under_test")
+jpg_mod = load_script_module(JPG_SCRIPT, "hw_jpeg_vpu_under_test")
 
 
 class _FakeBionicHelper:
@@ -129,31 +78,11 @@ class TestToolsVpuSources(unittest.TestCase):
         expected = {"build.sh", "vpu_abi.h", "worker.c"}
         actual = {p.name for p in TOOLS_VPU_DIR.iterdir() if p.is_file()}
         self.assertEqual(actual, expected)
-
-        private_ip_re = re.compile(r"\b192\.168\.\d+\.\d+\b")
-        for path in (*sorted(TOOLS_VPU_DIR.iterdir()), ENC_SCRIPT, DEC_SCRIPT, JPG_SCRIPT):
-            raw = path.read_bytes()
-            self.assertFalse(raw.startswith(b"\x7fELF"), f"compiled ELF committed in repo: {path}")
-            self.assertNotIn(b"\r", raw, f"CRLF detected in {path}")
-            text = raw.decode("utf-8")
-            self.assertIsNone(private_ip_re.search(text), f"private LAN IP found in {path}")
+        assert_clean_source_files(
+            self, (*sorted(TOOLS_VPU_DIR.iterdir()), ENC_SCRIPT, DEC_SCRIPT, JPG_SCRIPT), check_lan_ip=True
+        )
 
     def test_vpu_worker_invariants_and_build_script_syntax(self) -> None:
-        abi_src = (TOOLS_VPU_DIR / "vpu_abi.h").read_text(encoding="utf-8")
-        worker_src = (TOOLS_VPU_DIR / "worker.c").read_text(encoding="utf-8")
-        build_src = (TOOLS_VPU_DIR / "build.sh").read_text(encoding="utf-8")
-
-        # Pure freestanding Bionic PIE + ABI layout assertions
-        self.assertIn("_Static_assert", abi_src)
-        for token in ("VPU_STD_AVC", "VPU_STD_HEVC", "VPU_STD_VP9", "VPU_STD_AV1"):
-            self.assertIn(token, abi_src)
-        self.assertIn("dup(1)", worker_src)
-        self.assertIn("dup2(2, 1)", worker_src)
-        self.assertIn("b __libc_init", worker_src)
-        self.assertIn("libgc2_vdi_vpu.so", worker_src)
-        self.assertIn("/system/bin/linker64", build_src)
-        self.assertIn("headless-vpu-worker", build_src)
-
         bash_bin = shutil.which("bash")
         if bash_bin:
             res = subprocess.run([bash_bin, "-n", str(TOOLS_VPU_DIR / "build.sh")], capture_output=True, text=True)

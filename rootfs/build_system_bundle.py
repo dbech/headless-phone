@@ -1,27 +1,22 @@
 #!/usr/bin/env python3
-"""Build a headless-phone-system-<device>.tar.zst OTA bundle and Schema v1/v2 manifest.
+"""Build a headless-phone-system-<device>.tar.zst archive and Schema v1/v2 manifest.
 
 Packages the managed overlay tree (`rootfs/overlay/`), device-generated
 `/etc/headless-phone/*` and `/etc/modprobe.d/90-headless-vendor-fw.conf`,
 compiled pure-bionic workers/shims, and canonical symlinks into a tiny
-deterministic `.tar.zst` archive consumable by `os-upgrade apply --system-bundle`.
-
-Also writes `installed-system-manifest.json` so `rootfs/build.sh` pre-seeds
-`/var/lib/headless-phone/installed-system-manifest.json` on fresh ext4 images.
+deterministic `.tar.zst` archive, enforcing the canonical managed-path policy.
 """
 
 from __future__ import annotations
 
 import argparse
 import datetime
-import functools
 import hashlib
-import importlib.machinery
-import importlib.util
 import io
 import json
 import os
 import pathlib
+import re
 import shutil
 import subprocess
 import sys
@@ -31,18 +26,106 @@ from typing import Any, Mapping, Sequence
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 
+SYSTEM_ALLOWLIST_PREFIXES: tuple[str, ...] = (
+    "/usr/local/bin/",
+    "/usr/local/sbin/",
+    "/usr/local/lib/",
+    "/etc/headless-phone/",
+    "/etc/systemd/system/",
+    "/etc/systemd/system.conf.d/",
+    "/etc/systemd/network/",
+    "/etc/udev/rules.d/",
+    "/etc/sysctl.d/",
+    "/etc/tmpfiles.d/",
+    "/etc/modules-load.d/",
+    "/etc/modprobe.d/",
+    "/etc/ssh/sshd_config.d/",
+    "/etc/cloud/cloud.cfg.d/",
+)
 
-@functools.cache
-def _load_os_upgrade():
-    mod_path = REPO_ROOT / "rootfs" / "overlay" / "usr" / "local" / "sbin" / "os-upgrade"
-    loader = importlib.machinery.SourceFileLoader("os_upgrade_validator", str(mod_path))
-    spec = importlib.util.spec_from_file_location("os_upgrade_validator", mod_path, loader=loader)
-    if spec is None or spec.loader is None:
-        raise RuntimeError(f"failed to load {mod_path}")
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = mod
-    spec.loader.exec_module(mod)
-    return mod
+SYSTEM_DENYLIST_EXACT: frozenset[str] = frozenset(
+    {
+        "/etc/hostname",
+        "/etc/hosts",
+        "/etc/machine-id",
+        "/etc/resolv.conf",
+        "/etc/fstab",
+        "/etc/passwd",
+        "/etc/shadow",
+        "/etc/group",
+        "/etc/gshadow",
+        "/etc/sudoers",
+        "/etc/headless-phone/charge-limit.conf",
+        "/etc/headless-phone/brownout-guard.conf",
+        "/etc/headless-phone/display.conf",
+        "/etc/headless-phone/update.conf",
+        "/etc/headless-phone/factory-user",
+        "/etc/headless-phone/distro",
+        "/etc/headless-phone/wifi-ap-wpa.conf",
+        "/etc/ssh/sshd_config.d/00-headless-factory-lock-fail.conf",
+        "/etc/systemd/network/05-headless-wifi-ap.network",
+        "/etc/systemd/system/headless-wifi-ap.service",
+    }
+)
+
+SYSTEM_DENYLIST_PREFIXES: tuple[str, ...] = (
+    "/home/",
+    "/root/",
+    "/var/lib/docker/",
+    "/var/lib/cloud/",
+    "/var/lib/headless-phone/",
+    "/etc/netplan/",
+    "/etc/NetworkManager/system-connections/",
+    "/etc/sddm.conf.d/",
+    "/etc/systemd/system/kde-desktop-",
+    "/etc/systemd/system/t3os-",
+    "/etc/ssh/ssh_host_",
+    "/etc/systemd/system/frigate-",
+    "/etc/systemd/system/headless-frigate-",
+    "/etc/sudoers.d/",
+)
+
+UNIT_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9@._-]*\.(service|timer|socket|path|target)$")
+
+
+class UpdateError(RuntimeError):
+    """Fail-closed error raised during managed-path or manifest validation."""
+
+
+def validate_managed_path(path_str: str) -> tuple[bool, str]:
+    """Validate an absolute POSIX target path against strict allowlist, denylist, and traversal rules."""
+    if not isinstance(path_str, str) or not path_str.startswith("/"):
+        return False, f"path must be an absolute POSIX path: {path_str!r}"
+    if "\x00" in path_str or "\\" in path_str or "//" in path_str or path_str.endswith("/"):
+        return False, f"non-canonical or unsafe path: {path_str!r}"
+    parts = path_str.lstrip("/").split("/")
+    if not parts or any(p in ("", ".", "..") for p in parts):
+        return False, f"path traversal component in {path_str!r}"
+
+    if path_str in SYSTEM_DENYLIST_EXACT:
+        return False, f"path {path_str!r} is protected by denylist"
+    for deny_pref in SYSTEM_DENYLIST_PREFIXES:
+        if path_str.startswith(deny_pref) or path_str == deny_pref.rstrip("/"):
+            return False, f"path {path_str!r} is protected by denylist prefix {deny_pref!r}"
+
+    if not any(path_str.startswith(allow_pref) for allow_pref in SYSTEM_ALLOWLIST_PREFIXES):
+        return False, f"path {path_str!r} is outside managed system allowlist"
+
+    return True, "ok"
+
+
+def _validate_unit_list(raw_list: Any, field_name: str) -> list[str]:
+    if raw_list is None:
+        return []
+    if not isinstance(raw_list, list):
+        raise UpdateError(f"{field_name} in system-manifest.json must be a list")
+    out: list[str] = []
+    for item in raw_list:
+        if not isinstance(item, str) or not UNIT_NAME_RE.fullmatch(item):
+            raise UpdateError(f"invalid systemd unit name {item!r} in {field_name}")
+        if item not in out:
+            out.append(item)
+    return out
 
 
 DEFAULT_ENABLED_SERVICES: tuple[str, ...] = (
@@ -110,7 +193,6 @@ def _collect_staged_files(
 
     if distro not in ("debian", "arch"):
         raise ValueError(f"unsupported distro: {distro!r}")
-    updater = _load_os_upgrade()
     # Apply the same precedence as image construction. Only additional overlays
     # may contain unmanaged data such as UCM, zram and NetworkManager settings.
     for index, tree in enumerate((overlay_dir, *extra_overlay_dirs)):
@@ -123,7 +205,7 @@ def _collect_staged_files(
             if src.is_dir() and not src.is_symlink():
                 continue
             abs_path = "/" + "/".join(rel_parts)
-            ok, reason = updater.validate_managed_path(abs_path)
+            ok, reason = validate_managed_path(abs_path)
             if not ok:
                 if index == 0:
                     raise RuntimeError(f"overlay path violates os-upgrade policy: {abs_path} ({reason})")
@@ -266,7 +348,6 @@ def build_system_bundle(
     built_at: str | None = None,
 ) -> dict[str, Any]:
     """Assemble Schema v1 (Debian) / v2 (Arch) `system-manifest.json` and `.tar.zst` bundle."""
-    updater = _load_os_upgrade()
     zstd_bin = shutil.which("zstd")
     if not zstd_bin:
         raise RuntimeError("zstd binary is required to compress headless-phone-system bundle")
@@ -299,7 +380,7 @@ def build_system_bundle(
     sha_lines: list[tuple[str, str]] = []
 
     for abs_path in sorted(files_map):
-        ok, reason = updater.validate_managed_path(abs_path)
+        ok, reason = validate_managed_path(abs_path)
         if not ok:
             raise RuntimeError(f"overlay path violates os-upgrade policy: {abs_path} ({reason})")
         data, mode = files_map[abs_path]
@@ -317,10 +398,10 @@ def build_system_bundle(
         sha_lines.append((f"payload/{abs_path.lstrip('/')}", digest))
 
     for link_path, target in sorted(MANAGED_SYMLINKS):
-        ok_l, reason_l = updater.validate_managed_path(link_path)
+        ok_l, reason_l = validate_managed_path(link_path)
         if not ok_l:
             raise RuntimeError(f"symlink path violates os-upgrade policy: {link_path} ({reason_l})")
-        ok_t, reason_t = updater.validate_managed_path(target)
+        ok_t, reason_t = validate_managed_path(target)
         if not ok_t:
             raise RuntimeError(f"symlink target violates os-upgrade policy: {target} ({reason_t})")
         if link_path in files_map:
@@ -348,7 +429,7 @@ def build_system_bundle(
             "pacman-repo-sync.service" if s == "apt-repo-sync.service" else s
             for s in live_restart_services
         ]
-    updater._validate_unit_list(default_enabled_services, "default_enabled_services")
+    _validate_unit_list(default_enabled_services, "default_enabled_services")
 
     ts = built_at or datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     # Arch system bundles emit schema_version=2 so legacy Debian updaters (which only

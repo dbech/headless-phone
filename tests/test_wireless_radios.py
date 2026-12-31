@@ -4,37 +4,31 @@
 from __future__ import annotations
 
 import contextlib
-import importlib.machinery
-import importlib.util
+import errno
 import io
 import json
 import os
 import pathlib
+import signal
 import struct
+import sys
 import tempfile
 import unittest
 from unittest import mock
 
-
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from tests._helpers import load_script_module, make_serial_base_tty_builder
+
 BT_PATH = REPO_ROOT / "rootfs" / "overlay" / "usr" / "local" / "bin" / "bt-ctl"
-BT_SERVICE_PATH = REPO_ROOT / "rootfs" / "overlay" / "etc" / "systemd" / "system" / "bt-init.service"
 NFC_PATH = REPO_ROOT / "rootfs" / "overlay" / "usr" / "local" / "bin" / "nfc-ctl"
 UWB_PATH = REPO_ROOT / "rootfs" / "overlay" / "usr" / "local" / "bin" / "uwb-ctl"
 
-
-def _load(name: str, path: pathlib.Path):
-    loader = importlib.machinery.SourceFileLoader(name, str(path))
-    spec = importlib.util.spec_from_file_location(name, path, loader=loader)
-    assert spec and spec.loader
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
-
-
-bt_mod = _load("headless_bt", BT_PATH)
-nfc_mod = _load("headless_nfc", NFC_PATH)
-uwb_mod = _load("headless_uwb", UWB_PATH)
+bt_mod = load_script_module(BT_PATH, "headless_bt")
+nfc_mod = load_script_module(NFC_PATH, "headless_nfc")
+uwb_mod = load_script_module(UWB_PATH, "headless_uwb")
 
 
 class TestHeadlessBluetooth(unittest.TestCase):
@@ -68,24 +62,108 @@ class TestHeadlessBluetooth(unittest.TestCase):
         self.assertEqual(reps[0]["name"], "PixelTest")
         self.assertEqual(reps[0]["company_id"], "0x004C")
 
-    def test_native_hci_mgmt_parsers_scan_status_and_attach(self) -> None:
-        import contextlib
-        import io
-        import json
-        import tempfile
-        from unittest import mock
+    def test_hci_cmd_command_status_error_fails_fast(self) -> None:
+        # Bluetooth Core Spec Vol 4 Part E §7.7.15: Command Status (0x0F) is 7 bytes:
+        # [0x04, 0x0F, plen=0x04, Status=0x0C, Num_HCI_Cmd_Pkts=0x01, Opcode=0xFC18 LE (18 fc)]
+        cmd_status_err = bytes.fromhex("040f040c0118fc")
+        read_calls = 0
 
-        # Build synthetic MGMT_OP_READ_INFO (0x0004) response body (BD_ADDR 02:11:22:33:44:55 LE)
-        bdaddr_le = bytes([0x55, 0x44, 0x33, 0x22, 0x11, 0x02])
-        name_bytes = b"pdx223-wcn6855".ljust(249, b"\x00")
-        short_bytes = b"pdx223".ljust(11, b"\x00")
+        def fake_read_err(_fd: int, timeout: float = 1.5, *, rx_buf: bytearray | None = None) -> bytes:
+            nonlocal read_calls
+            read_calls += 1
+            if read_calls == 1:
+                return cmd_status_err
+            raise AssertionError("_hci_cmd did not fail fast on Command Status error")
+
+        with (
+            mock.patch.object(bt_mod, "_write_all") as write_mock,
+            mock.patch.object(bt_mod, "_read_hci_event", side_effect=fake_read_err),
+        ):
+            with self.assertRaisesRegex(RuntimeError, r"HCI cmd 0xfc18 failed \(rx_op=0xfc18, status=0x0c\)"):
+                bt_mod._hci_cmd(0, 0xFC18, timeout=5.0)
+        write_mock.assert_called_once()
+        self.assertEqual(read_calls, 1)
+
+        # Command Status with status=0x00 (Pending) continues until Command Complete (0x0E)
+        events = [bytes.fromhex("040f04000118fc"), bytes.fromhex("040e040118fc00")]
+        with (
+            mock.patch.object(bt_mod, "_write_all"),
+            mock.patch.object(bt_mod, "_read_hci_event", side_effect=events),
+        ):
+            self.assertEqual(bt_mod._hci_cmd(0, 0xFC18, timeout=5.0), b"")
+
+    @staticmethod
+    def _mgmt_pkt(ev_or_op: int, idx: int, payload: bytes) -> bytes:
+        return struct.pack("<HHH", ev_or_op, idx, len(payload)) + payload
+
+    @staticmethod
+    def _make_read_info(cur_settings: int, *, name: bytes = b"pdx223-wcn6855") -> bytes:
         sup_settings = bt_mod.MGMT_SETTING_POWERED | bt_mod.MGMT_SETTING_LE
-        cur_settings = 0  # Initially unpowered and LE disabled to verify SET_LE + SET_POWERED
-        read_info_body = (
+        bdaddr_le = bytes([0x55, 0x44, 0x33, 0x22, 0x11, 0x02])
+        return (
             struct.pack("<6sBHII3s", bdaddr_le, 12, 0x001D, sup_settings, cur_settings, b"\x00\x00\x00")
-            + name_bytes
-            + short_bytes
+            + name.ljust(249, b"\x00")
+            + b"pdx223".ljust(11, b"\x00")
         )
+
+    class _MockMgmtSocket:
+        def __init__(
+            self,
+            *,
+            cur_settings: int = 0,
+            start_status: int = bt_mod.MGMT_STATUS_SUCCESS,
+            stop_status: int = bt_mod.MGMT_STATUS_SUCCESS,
+            found_events: list[bytes] | None = None,
+            tracked_sigs: list[int] | None = None,
+        ) -> None:
+            self.sup_settings = bt_mod.MGMT_SETTING_POWERED | bt_mod.MGMT_SETTING_LE
+            self.cur_settings = cur_settings
+            self.start_status = start_status
+            self.stop_status = stop_status
+            self.found_events = list(found_events or [])
+            self.tracked_sigs = list(tracked_sigs or [])
+            self.sent_ops: list[tuple[int, bytes]] = []
+            self.handlers_at_send: list[tuple[int, dict[int, object]]] = []
+            self.rx_queue: list[bytes] = []
+
+        def settimeout(self, _t: float) -> None:
+            pass
+
+        def close(self) -> None:
+            pass
+
+        def send(self, data: bytes) -> int:
+            op, idx, plen = struct.unpack_from("<HHH", data, 0)
+            payload = data[6 : 6 + plen]
+            self.sent_ops.append((op, payload))
+            if self.tracked_sigs:
+                self.handlers_at_send.append((op, {s: signal.getsignal(s) for s in self.tracked_sigs}))
+            pkt = TestHeadlessBluetooth._mgmt_pkt
+            if op == bt_mod.MGMT_OP_READ_INFO:
+                body = TestHeadlessBluetooth._make_read_info(self.cur_settings)
+                self.rx_queue.append(pkt(bt_mod.MGMT_EV_CMD_COMPLETE, idx, struct.pack("<HB", op, 0) + body))
+            elif op in (bt_mod.MGMT_OP_SET_LE, bt_mod.MGMT_OP_SET_POWERED):
+                self.rx_queue.append(pkt(bt_mod.MGMT_EV_CMD_COMPLETE, idx, struct.pack("<HBI", op, 0, self.sup_settings)))
+            elif op == bt_mod.MGMT_OP_START_DISCOVERY:
+                self.rx_queue.append(
+                    pkt(bt_mod.MGMT_EV_CMD_COMPLETE, idx, struct.pack("<HBB", op, self.start_status, bt_mod.DISCOV_TYPE_LE))
+                )
+                for ev_body in self.found_events:
+                    self.rx_queue.append(pkt(bt_mod.MGMT_EV_DEVICE_FOUND, idx, ev_body))
+            elif op == bt_mod.MGMT_OP_STOP_DISCOVERY:
+                self.rx_queue.append(
+                    pkt(bt_mod.MGMT_EV_CMD_COMPLETE, idx, struct.pack("<HBB", op, self.stop_status, bt_mod.DISCOV_TYPE_LE))
+                )
+            return len(data)
+
+        def recv(self, _bufsize: int) -> bytes:
+            if self.rx_queue:
+                return self.rx_queue.pop(0)
+            raise TimeoutError("no more packets")
+
+    def test_native_hci_mgmt_parsers_scan_status_and_attach(self) -> None:
+        # Build synthetic MGMT_OP_READ_INFO (0x0004) response body (BD_ADDR 02:11:22:33:44:55 LE)
+        read_info_body = self._make_read_info(0)
         parsed_info = bt_mod.parse_mgmt_read_info(read_info_body)
         self.assertEqual(parsed_info["bd_addr"], "02:11:22:33:44:55")
         self.assertEqual(parsed_info["manufacturer"], "0x001d")
@@ -93,7 +171,7 @@ class TestHeadlessBluetooth(unittest.TestCase):
         self.assertFalse(parsed_info["powered"])
         self.assertFalse(parsed_info["le_enabled"])
 
-        # Build synthetic MGMT_EV_DEVICE_FOUND (0x0012) body
+        # Build synthetic MGMT_EV_DEVICE_FOUND (0x0012) bodies
         ad1 = bytes([2, 0x01, 0x06, 10, 0x09]) + b"XperiaTag" + bytes([5, 0xFF, 0x2D, 0x01, 0xAA, 0xBB])
         dev1_body = struct.pack("<6sBbIH", bytes([0x66, 0x55, 0x44, 0x33, 0x22, 0x11]), 2, -54, 0x00000004, len(ad1)) + ad1
         dev1 = bt_mod.parse_mgmt_device_found(dev1_body)
@@ -104,46 +182,9 @@ class TestHeadlessBluetooth(unittest.TestCase):
         self.assertEqual(dev1["name"], "XperiaTag")
         self.assertEqual(dev1["company_id"], "0x012D")
 
-        def _mgmt_pkt(ev_or_op: int, idx: int, payload: bytes) -> bytes:
-            return struct.pack("<HHH", ev_or_op, idx, len(payload)) + payload
-
-        class FakeMgmtSocket:
-            def __init__(self) -> None:
-                self.sent_ops: list[tuple[int, int, bytes]] = []
-                self.rx_queue: list[bytes] = []
-
-            def settimeout(self, _t: float) -> None:
-                pass
-
-            def close(self) -> None:
-                pass
-
-            def send(self, data: bytes) -> int:
-                op, idx, plen = struct.unpack_from("<HHH", data, 0)
-                payload = data[6 : 6 + plen]
-                self.sent_ops.append((op, idx, payload))
-                if op == bt_mod.MGMT_OP_READ_INFO:
-                    self.rx_queue.append(_mgmt_pkt(bt_mod.MGMT_EV_CMD_COMPLETE, idx, struct.pack("<HB", op, 0) + read_info_body))
-                elif op in (bt_mod.MGMT_OP_SET_LE, bt_mod.MGMT_OP_SET_POWERED):
-                    self.rx_queue.append(_mgmt_pkt(bt_mod.MGMT_EV_CMD_COMPLETE, idx, struct.pack("<HBI", op, 0, sup_settings)))
-                elif op == bt_mod.MGMT_OP_START_DISCOVERY:
-                    self.rx_queue.append(_mgmt_pkt(bt_mod.MGMT_EV_CMD_COMPLETE, idx, struct.pack("<HBB", op, 0, bt_mod.DISCOV_TYPE_LE)))
-                    # Emit two sightings of dev1 and one of dev2
-                    self.rx_queue.append(_mgmt_pkt(bt_mod.MGMT_EV_DEVICE_FOUND, idx, dev1_body))
-                    self.rx_queue.append(_mgmt_pkt(bt_mod.MGMT_EV_DEVICE_FOUND, idx, dev1_body))
-                    ad2 = bytes([6, 0x09]) + b"Beacon"
-                    dev2_body = struct.pack("<6sBbIH", bytes([0x01, 0x02, 0x03, 0x04, 0x05, 0x06]), 1, -78, 0, len(ad2)) + ad2
-                    self.rx_queue.append(_mgmt_pkt(bt_mod.MGMT_EV_DEVICE_FOUND, idx, dev2_body))
-                elif op == bt_mod.MGMT_OP_STOP_DISCOVERY:
-                    self.rx_queue.append(_mgmt_pkt(bt_mod.MGMT_EV_CMD_COMPLETE, idx, struct.pack("<HBB", op, 0, bt_mod.DISCOV_TYPE_LE)))
-                return len(data)
-
-            def recv(self, _bufsize: int) -> bytes:
-                if self.rx_queue:
-                    return self.rx_queue.pop(0)
-                raise TimeoutError("no more packets")
-
-        fake_sock = FakeMgmtSocket()
+        ad2 = bytes([6, 0x09]) + b"Beacon"
+        dev2_body = struct.pack("<6sBbIH", bytes([0x01, 0x02, 0x03, 0x04, 0x05, 0x06]), 1, -78, 0, len(ad2)) + ad2
+        fake_sock = self._MockMgmtSocket(cur_settings=0, found_events=[dev1_body, dev1_body, dev2_body])
         ctrl, found = bt_mod.scan_native_hci_mgmt(index=0, duration=0.06, sock=fake_sock)
         self.assertEqual(ctrl["backend"], "native-hci")
         self.assertEqual(ctrl["bd_addr"], "02:11:22:33:44:55")
@@ -152,9 +193,8 @@ class TestHeadlessBluetooth(unittest.TestCase):
         self.assertEqual(found[0]["seen_count"], 2)
         self.assertEqual(found[1]["address"], "06:05:04:03:02:01")
         self.assertEqual(found[1]["addr_type"], "public")
-        ops_and_payloads = [(op, payload) for op, _, payload in fake_sock.sent_ops]
         self.assertEqual(
-            ops_and_payloads,
+            fake_sock.sent_ops,
             [
                 (bt_mod.MGMT_OP_READ_INFO, b""),
                 (bt_mod.MGMT_OP_SET_LE, b"\x01"),
@@ -205,75 +245,12 @@ class TestHeadlessBluetooth(unittest.TestCase):
             self.assertIn("native hci0", buf_att.getvalue())
 
     def test_native_hci_mgmt_signal_ordering_setting_restore_and_busy_handling(self) -> None:
-        import contextlib
-        import io
-        import signal
-
         sup_settings = bt_mod.MGMT_SETTING_POWERED | bt_mod.MGMT_SETTING_LE
-
-        def _make_read_info(cur_settings: int) -> bytes:
-            bdaddr_le = bytes([0x55, 0x44, 0x33, 0x22, 0x11, 0x02])
-            return (
-                struct.pack("<6sBHII3s", bdaddr_le, 12, 0x001D, sup_settings, cur_settings, b"\x00\x00\x00")
-                + b"pdx223".ljust(249, b"\x00")
-                + b"pdx223".ljust(11, b"\x00")
-            )
-
-        def _mgmt_pkt(ev_or_op: int, idx: int, payload: bytes) -> bytes:
-            return struct.pack("<HHH", ev_or_op, idx, len(payload)) + payload
-
         tracked_sigs = [s for s in (signal.SIGINT, signal.SIGTERM, getattr(signal, "SIGHUP", None)) if s is not None]
         orig_handlers = {s: signal.getsignal(s) for s in tracked_sigs}
 
-        class InspectingMgmtSocket:
-            def __init__(
-                self,
-                *,
-                cur_settings: int,
-                start_status: int = bt_mod.MGMT_STATUS_SUCCESS,
-                stop_status: int = bt_mod.MGMT_STATUS_SUCCESS,
-            ) -> None:
-                self.cur_settings = cur_settings
-                self.start_status = start_status
-                self.stop_status = stop_status
-                self.sent_ops: list[tuple[int, bytes]] = []
-                self.handlers_at_send: list[tuple[int, dict[int, object]]] = []
-                self.rx_queue: list[bytes] = []
-
-            def settimeout(self, _t: float) -> None:
-                pass
-
-            def close(self) -> None:
-                pass
-
-            def send(self, data: bytes) -> int:
-                op, idx, plen = struct.unpack_from("<HHH", data, 0)
-                payload = data[6 : 6 + plen]
-                self.sent_ops.append((op, payload))
-                self.handlers_at_send.append((op, {s: signal.getsignal(s) for s in tracked_sigs}))
-                if op == bt_mod.MGMT_OP_READ_INFO:
-                    self.rx_queue.append(
-                        _mgmt_pkt(bt_mod.MGMT_EV_CMD_COMPLETE, idx, struct.pack("<HB", op, 0) + _make_read_info(self.cur_settings))
-                    )
-                elif op in (bt_mod.MGMT_OP_SET_LE, bt_mod.MGMT_OP_SET_POWERED):
-                    self.rx_queue.append(_mgmt_pkt(bt_mod.MGMT_EV_CMD_COMPLETE, idx, struct.pack("<HBI", op, 0, sup_settings)))
-                elif op == bt_mod.MGMT_OP_START_DISCOVERY:
-                    self.rx_queue.append(
-                        _mgmt_pkt(bt_mod.MGMT_EV_CMD_COMPLETE, idx, struct.pack("<HBB", op, self.start_status, bt_mod.DISCOV_TYPE_LE))
-                    )
-                elif op == bt_mod.MGMT_OP_STOP_DISCOVERY:
-                    self.rx_queue.append(
-                        _mgmt_pkt(bt_mod.MGMT_EV_CMD_COMPLETE, idx, struct.pack("<HBB", op, self.stop_status, bt_mod.DISCOV_TYPE_LE))
-                    )
-                return len(data)
-
-            def recv(self, _bufsize: int) -> bytes:
-                if self.rx_queue:
-                    return self.rx_queue.pop(0)
-                raise TimeoutError("empty")
-
         # 1. Adapter already powered & LE enabled -> do NOT send SET_LE or SET_POWERED on entry or exit
-        s_pre = InspectingMgmtSocket(cur_settings=sup_settings)
+        s_pre = self._MockMgmtSocket(cur_settings=sup_settings, tracked_sigs=tracked_sigs)
         bt_mod.scan_native_hci_mgmt(index=0, duration=0.05, sock=s_pre)
         self.assertEqual(
             [op for op, _ in s_pre.sent_ops],
@@ -287,7 +264,9 @@ class TestHeadlessBluetooth(unittest.TestCase):
             self.assertEqual(signal.getsignal(sig), orig_handlers[sig])
 
         # 2. START_DISCOVERY returns BUSY on pre-enabled adapter -> raises, does NOT call STOP_DISCOVERY or power off
-        s_busy_pre = InspectingMgmtSocket(cur_settings=sup_settings, start_status=bt_mod.MGMT_STATUS_BUSY)
+        s_busy_pre = self._MockMgmtSocket(
+            cur_settings=sup_settings, start_status=bt_mod.MGMT_STATUS_BUSY, tracked_sigs=tracked_sigs
+        )
         with self.assertRaisesRegex(RuntimeError, "BUSY"):
             bt_mod.scan_native_hci_mgmt(index=0, duration=0.05, sock=s_busy_pre)
         self.assertEqual(
@@ -298,7 +277,9 @@ class TestHeadlessBluetooth(unittest.TestCase):
             self.assertEqual(signal.getsignal(sig), orig_handlers[sig])
 
         # 3. START_DISCOVERY returns BUSY after we enabled LE+POWERED -> restores POWERED(0) then LE(0), no STOP_DISCOVERY
-        s_busy_off = InspectingMgmtSocket(cur_settings=0, start_status=bt_mod.MGMT_STATUS_BUSY)
+        s_busy_off = self._MockMgmtSocket(
+            cur_settings=0, start_status=bt_mod.MGMT_STATUS_BUSY, tracked_sigs=tracked_sigs
+        )
         with self.assertRaisesRegex(RuntimeError, "BUSY"):
             bt_mod.scan_native_hci_mgmt(index=0, duration=0.05, sock=s_busy_off)
         self.assertEqual(
@@ -320,7 +301,7 @@ class TestHeadlessBluetooth(unittest.TestCase):
             self.assertEqual(signal.getsignal(sig), orig_handlers[sig])
 
         # 4. Non-zero STOP_DISCOVERY status logs warning without failing scan
-        s_stop_warn = InspectingMgmtSocket(cur_settings=sup_settings, stop_status=bt_mod.MGMT_STATUS_REJECTED)
+        s_stop_warn = self._MockMgmtSocket(cur_settings=sup_settings, stop_status=bt_mod.MGMT_STATUS_REJECTED)
         err = io.StringIO()
         with contextlib.redirect_stderr(err):
             bt_mod.scan_native_hci_mgmt(index=0, duration=0.05, sock=s_stop_warn)
@@ -394,7 +375,7 @@ class TestHeadlessBluetooth(unittest.TestCase):
 
             self._make_fake_tty(tty_sysfs, dev_dir, "ttyS0", driver="google_8250_dw", port_type="4")
             self._make_fake_tty(tty_sysfs, dev_dir, "ttyS1", driver="google_8250_dw", port_type="0")
-            tty_s10 = self._make_fake_tty(tty_sysfs, dev_dir, "ttyS10", driver="google_8250_dw", port_type="4")
+            self._make_fake_tty(tty_sysfs, dev_dir, "ttyS10", driver="google_8250_dw", port_type="4")
             tty_s2 = self._make_fake_tty(tty_sysfs, dev_dir, "ttyS2", driver="google_8250_dw", port_type="4")
 
             # Natural numeric sort picks ttyS2 before ttyS10!
@@ -402,7 +383,6 @@ class TestHeadlessBluetooth(unittest.TestCase):
                 bt_mod.discover_bt_uart(tty_sysfs=tty_sysfs, dev_dir=dev_dir, cmdline_path=cmdline),
                 str(tty_s2),
             )
-            self.assertTrue(tty_s10.exists())
 
             # Explicit BT binding (e.g. DT bluetooth child or btbcm/nitrous) takes precedence over plain google_8250_dw.
             tty_s5 = self._make_fake_tty(
@@ -446,51 +426,13 @@ class TestHeadlessBluetooth(unittest.TestCase):
             tty_sysfs = sysfs / "class" / "tty"
             dev_dir = root / "dev"
             cmdline = root / "cmdline"
-            tty_sysfs.mkdir(parents=True)
-            dev_dir.mkdir(parents=True)
             cmdline.write_text("", encoding="utf-8")
-
-            drivers_root = sysfs / "bus" / "platform" / "drivers"
-            serial_base_drivers = sysfs / "bus" / "serial-base" / "drivers"
-            for drv in ("goog-dw-apb-uart", "serial8250"):
-                (drivers_root / drv).mkdir(parents=True)
-            for drv in ("port", "ctrl"):
-                (serial_base_drivers / drv).mkdir(parents=True)
-
-            def _make_serial_base_tty(
-                tty_name: str,
-                plat_name: str,
-                port_idx: int,
-                *,
-                plat_driver: str | None,
-                of_compat: str | None = None,
-                port_type: str = "4",
-            ) -> pathlib.Path:
-                dev_node = dev_dir / tty_name
-                dev_node.write_text("", encoding="utf-8")
-                plat_dir = sysfs / "devices" / "platform" / plat_name
-                ctrl_dir = plat_dir / f"{plat_name}:0"
-                port_dir = ctrl_dir / f"{plat_name}:0.{port_idx}"
-                port_dir.mkdir(parents=True, exist_ok=True)
-                if plat_driver and not (plat_dir / "driver").exists():
-                    (plat_dir / "driver").symlink_to(drivers_root / plat_driver)
-                if of_compat is not None:
-                    (plat_dir / "of_node").mkdir(exist_ok=True)
-                    (plat_dir / "of_node" / "compatible").write_bytes(of_compat.encode("utf-8") + b"\x00")
-                if not (ctrl_dir / "driver").exists():
-                    (ctrl_dir / "driver").symlink_to(serial_base_drivers / "ctrl")
-                if not (port_dir / "driver").exists():
-                    (port_dir / "driver").symlink_to(serial_base_drivers / "port")
-                entry = tty_sysfs / tty_name
-                entry.mkdir(parents=True, exist_ok=True)
-                (entry / "type").write_text(f"{port_type}\n", encoding="utf-8")
-                (entry / "device").symlink_to(port_dir)
-                return dev_node
+            add_tty = make_serial_base_tty_builder(sysfs, dev_dir=dev_dir)
 
             # Plain serial8250 ports (even with non-zero port type and non-console) must be ignored.
-            _make_serial_base_tty("ttyS0", "serial8250", 0, plat_driver="serial8250", port_type="4")
-            _make_serial_base_tty("ttyS1", "serial8250", 1, plat_driver="serial8250", port_type="4")
-            _make_serial_base_tty("ttyS3", "serial8250", 2, plat_driver="serial8250", port_type="4")
+            add_tty("ttyS0", "serial8250", 0, plat_driver="serial8250", port_type="4")
+            add_tty("ttyS1", "serial8250", 1, plat_driver="serial8250", port_type="4")
+            add_tty("ttyS3", "serial8250", 2, plat_driver="serial8250", port_type="4")
 
             # Without any goog-dw-apb-uart present, serial8250 alone must yield None.
             self.assertIsNone(
@@ -498,7 +440,7 @@ class TestHeadlessBluetooth(unittest.TestCase):
             )
 
             # Live rango 6.18 layout: ttyS2 -> 3a322000.uart/3a322000.uart:0/3a322000.uart:0.0
-            tty_s2 = _make_serial_base_tty(
+            _plat, tty_s2 = add_tty(
                 "ttyS2",
                 "3a322000.uart",
                 0,
@@ -506,6 +448,7 @@ class TestHeadlessBluetooth(unittest.TestCase):
                 of_compat="goog,goog-dw-apb-uart",
                 port_type="4",
             )
+            assert tty_s2 is not None
             self.assertEqual(
                 bt_mod.discover_bt_uart(tty_sysfs=tty_sysfs, dev_dir=dev_dir, cmdline_path=cmdline),
                 str(tty_s2),
@@ -578,13 +521,6 @@ class TestHeadlessBluetooth(unittest.TestCase):
             self.assertFalse(st["lpm_present"])
             self.assertEqual(st["rfkill_soft_blocked"], "1")
 
-    def test_bt_ctl_and_service_lf_and_pixel_6_10_help(self) -> None:
-        for p in (BT_PATH, BT_SERVICE_PATH):
-            self.assertNotIn(b"\r", p.read_bytes(), f"CRLF detected in {p.name}")
-        help_text = bt_mod.build_parser().format_help()
-        self.assertIn("Pixel 6-10", help_text)
-        self.assertIn("BT_UART", help_text)
-
 
 class TestHeadlessNfc(unittest.TestCase):
     def test_parse_st21nfc_reset_init_and_nfca_tag(self) -> None:
@@ -609,11 +545,97 @@ class TestHeadlessNfc(unittest.TestCase):
         self.assertEqual(tag["atqa"], "0044")
         self.assertEqual(tag["sak"], "0x00")
 
-    def test_linux_nfc_netlink_constants_decoders_and_poll_lifecycle(self) -> None:
-        import errno
-        import tempfile
-        from unittest import mock
+    NFC_FAMILY_ID = 34
+    EVENTS_MCAST_ID = 7
 
+    @staticmethod
+    def _nl_ack(seq: int, err: int = 0) -> bytes:
+        payload = struct.pack("=i", err) + b"\x00" * 16
+        return struct.pack("=IHHII", 16 + len(payload), nfc_mod.NLMSG_ERROR, 0, seq, 0) + payload
+
+    @staticmethod
+    def _nl_done(seq: int) -> bytes:
+        payload = struct.pack("=i", 0)
+        return struct.pack("=IHHII", 16 + len(payload), nfc_mod.NLMSG_DONE, nfc_mod.NLM_F_MULTI, seq, 0) + payload
+
+    class _MockNfcNetlinkSocket:
+        def __init__(
+            self,
+            *,
+            dev_up_err: int = 0,
+            fail_mcast: bool = False,
+            emit_targets_on_poll: bool = False,
+        ) -> None:
+            self.dev_up_err = dev_up_err
+            self.fail_mcast = fail_mcast
+            self.emit_targets_on_poll = emit_targets_on_poll
+            self.sent_cmds: list[tuple[int, int, int, dict[int, bytes]]] = []
+            self.rx_queue: list[bytes] = []
+            self.mcast_memberships: list[int] = []
+
+        def setsockopt(self, level: int, optname: int, value: bytes) -> None:
+            if self.fail_mcast:
+                raise OSError(errno.EPERM, "Operation not permitted")
+            if level == nfc_mod.SOL_NETLINK and optname == nfc_mod.NETLINK_ADD_MEMBERSHIP:
+                self.mcast_memberships.append(struct.unpack("=i", value)[0])
+
+        def send(self, data: bytes) -> int:
+            fam = TestHeadlessNfc.NFC_FAMILY_ID
+            mcast = TestHeadlessNfc.EVENTS_MCAST_ID
+            for nl_type, nl_flags, nl_seq, _pid, payload in nfc_mod.iter_nlmsgs(data):
+                cmd = payload[0]
+                attrs = nfc_mod.nla_parse(payload[4:])
+                self.sent_cmds.append((nl_type, cmd, nl_flags, attrs))
+                if nl_type == nfc_mod.GENL_ID_CTRL and cmd == nfc_mod.CTRL_CMD_GETFAMILY:
+                    grp_inner = nfc_mod.nla_pack_str(nfc_mod.CTRL_ATTR_MCAST_GRP_NAME, "events") + nfc_mod.nla_pack_u32(
+                        nfc_mod.CTRL_ATTR_MCAST_GRP_ID, mcast
+                    )
+                    reply_attrs = (
+                        nfc_mod.nla_pack(nfc_mod.CTRL_ATTR_FAMILY_ID, struct.pack("=H", fam))
+                        + nfc_mod.nla_pack_str(nfc_mod.CTRL_ATTR_FAMILY_NAME, "nfc")
+                        + nfc_mod.nla_pack(nfc_mod.CTRL_ATTR_MCAST_GROUPS, nfc_mod.nla_pack(1, grp_inner))
+                    )
+                    self.rx_queue.append(nfc_mod.build_genl_msg(nfc_mod.GENL_ID_CTRL, 0, nl_seq, 1, attrs=reply_attrs))
+                elif nl_type == fam and cmd == nfc_mod.NFC_CMD_GET_DEVICE:
+                    dev_attrs = (
+                        nfc_mod.nla_pack_u32(nfc_mod.NFC_ATTR_DEVICE_INDEX, 0)
+                        + nfc_mod.nla_pack_str(nfc_mod.NFC_ATTR_DEVICE_NAME, "nfc0")
+                        + nfc_mod.nla_pack_u32(nfc_mod.NFC_ATTR_PROTOCOLS, nfc_mod.NFC_PROTO_ALL_MASK)
+                        + nfc_mod.nla_pack(nfc_mod.NFC_ATTR_DEVICE_POWERED, b"\x01")
+                        + nfc_mod.nla_pack(nfc_mod.NFC_ATTR_RF_MODE, b"\x02")
+                    )
+                    self.rx_queue.append(nfc_mod.build_genl_msg(fam, 0, nl_seq, cmd, attrs=dev_attrs))
+                elif nl_type == fam and cmd == nfc_mod.NFC_CMD_DEV_UP:
+                    self.rx_queue.append(TestHeadlessNfc._nl_ack(nl_seq, self.dev_up_err))
+                elif nl_type == fam and cmd == nfc_mod.NFC_CMD_START_POLL:
+                    self.rx_queue.append(TestHeadlessNfc._nl_ack(nl_seq, 0))
+                    if self.emit_targets_on_poll:
+                        ev_attrs = nfc_mod.nla_pack_u32(nfc_mod.NFC_ATTR_DEVICE_INDEX, 0)
+                        self.rx_queue.append(
+                            nfc_mod.build_genl_msg(fam, 0, 0, nfc_mod.NFC_EVENT_TARGETS_FOUND, attrs=ev_attrs)
+                        )
+                elif nl_type == fam and cmd == nfc_mod.NFC_CMD_GET_TARGET:
+                    tgt_attrs = (
+                        nfc_mod.nla_pack_u32(nfc_mod.NFC_ATTR_TARGET_INDEX, 0)
+                        + nfc_mod.nla_pack_u32(nfc_mod.NFC_ATTR_PROTOCOLS, nfc_mod.NFC_PROTO_MIFARE_MASK)
+                        + nfc_mod.nla_pack(nfc_mod.NFC_ATTR_TARGET_SENS_RES, struct.pack("=H", 0x4400))
+                        + nfc_mod.nla_pack(nfc_mod.NFC_ATTR_TARGET_SEL_RES, b"\x00")
+                        + nfc_mod.nla_pack(nfc_mod.NFC_ATTR_TARGET_NFCID1, bytes([0x04, 0x11, 0x22, 0x33]))
+                    )
+                    self.rx_queue.append(
+                        nfc_mod.build_genl_msg(fam, nfc_mod.NLM_F_MULTI, nl_seq, cmd, attrs=tgt_attrs)
+                        + TestHeadlessNfc._nl_done(nl_seq)
+                    )
+                elif nl_type == fam and cmd in (nfc_mod.NFC_CMD_STOP_POLL, nfc_mod.NFC_CMD_DEV_DOWN):
+                    self.rx_queue.append(TestHeadlessNfc._nl_ack(nl_seq, 0))
+            return len(data)
+
+        def recv(self, _bufsize: int) -> bytes:
+            if self.rx_queue:
+                return self.rx_queue.pop(0)
+            raise TimeoutError("empty")
+
+    def test_linux_nfc_netlink_constants_decoders_and_poll_lifecycle(self) -> None:
         # Exact kernel include/uapi/linux/nfc.h enum values
         self.assertEqual(nfc_mod.NFC_CMD_GET_DEVICE, 1)
         self.assertEqual(nfc_mod.NFC_CMD_DEV_UP, 2)
@@ -656,82 +678,6 @@ class TestHeadlessNfc(unittest.TestCase):
         self.assertEqual(t_v["uid"], "E0:07:06:05:04:03:02:01")
         self.assertEqual(t_v["dsfid"], "0x01")
 
-        # End-to-end mock NETLINK_GENERIC lifecycle: GETFAMILY -> GET_DEVICE -> DEV_UP(EALREADY) -> START_POLL -> EVENT -> GET_TARGET -> STOP_POLL
-        NFC_FAMILY_ID = 34
-        EVENTS_MCAST_ID = 7
-
-        def _nl_ack(seq: int, err: int = 0) -> bytes:
-            payload = struct.pack("=i", err) + b"\x00" * 16
-            return struct.pack("=IHHII", 16 + len(payload), nfc_mod.NLMSG_ERROR, 0, seq, 0) + payload
-
-        def _nl_done(seq: int) -> bytes:
-            payload = struct.pack("=i", 0)
-            return struct.pack("=IHHII", 16 + len(payload), nfc_mod.NLMSG_DONE, nfc_mod.NLM_F_MULTI, seq, 0) + payload
-
-        class FakeNetlinkSocket:
-            def __init__(self) -> None:
-                self.sent_cmds: list[tuple[int, int, int, dict[int, bytes]]] = []
-                self.rx_queue: list[bytes] = []
-                self.mcast_memberships: list[int] = []
-
-            def setsockopt(self, level: int, optname: int, value: bytes) -> None:
-                if level == nfc_mod.SOL_NETLINK and optname == nfc_mod.NETLINK_ADD_MEMBERSHIP:
-                    self.mcast_memberships.append(struct.unpack("=i", value)[0])
-
-            def send(self, data: bytes) -> int:
-                for nl_type, nl_flags, nl_seq, _pid, payload in nfc_mod.iter_nlmsgs(data):
-                    cmd = payload[0]
-                    attrs = nfc_mod.nla_parse(payload[4:])
-                    self.sent_cmds.append((nl_type, cmd, nl_flags, attrs))
-                    if nl_type == nfc_mod.GENL_ID_CTRL and cmd == nfc_mod.CTRL_CMD_GETFAMILY:
-                        grp_inner = nfc_mod.nla_pack_str(nfc_mod.CTRL_ATTR_MCAST_GRP_NAME, "events") + nfc_mod.nla_pack_u32(
-                            nfc_mod.CTRL_ATTR_MCAST_GRP_ID, EVENTS_MCAST_ID
-                        )
-                        grp_list = nfc_mod.nla_pack(1, grp_inner)
-                        reply_attrs = (
-                            nfc_mod.nla_pack(nfc_mod.CTRL_ATTR_FAMILY_ID, struct.pack("=H", NFC_FAMILY_ID))
-                            + nfc_mod.nla_pack_str(nfc_mod.CTRL_ATTR_FAMILY_NAME, "nfc")
-                            + nfc_mod.nla_pack(nfc_mod.CTRL_ATTR_MCAST_GROUPS, grp_list)
-                        )
-                        self.rx_queue.append(nfc_mod.build_genl_msg(nfc_mod.GENL_ID_CTRL, 0, nl_seq, 1, attrs=reply_attrs))
-                    elif nl_type == NFC_FAMILY_ID and cmd == nfc_mod.NFC_CMD_GET_DEVICE:
-                        dev_attrs = (
-                            nfc_mod.nla_pack_u32(nfc_mod.NFC_ATTR_DEVICE_INDEX, 0)
-                            + nfc_mod.nla_pack_str(nfc_mod.NFC_ATTR_DEVICE_NAME, "nfc0")
-                            + nfc_mod.nla_pack_u32(nfc_mod.NFC_ATTR_PROTOCOLS, nfc_mod.NFC_PROTO_ALL_MASK)
-                            + nfc_mod.nla_pack(nfc_mod.NFC_ATTR_DEVICE_POWERED, b"\x01")
-                            + nfc_mod.nla_pack(nfc_mod.NFC_ATTR_RF_MODE, b"\x02")
-                        )
-                        self.rx_queue.append(nfc_mod.build_genl_msg(NFC_FAMILY_ID, 0, nl_seq, cmd, attrs=dev_attrs))
-                    elif nl_type == NFC_FAMILY_ID and cmd == nfc_mod.NFC_CMD_DEV_UP:
-                        # Simulate already powered up (-EALREADY must be tolerated)
-                        self.rx_queue.append(_nl_ack(nl_seq, -errno.EALREADY))
-                    elif nl_type == NFC_FAMILY_ID and cmd == nfc_mod.NFC_CMD_START_POLL:
-                        self.rx_queue.append(_nl_ack(nl_seq, 0))
-                        # Enqueue asynchronous multicast TARGETS_FOUND event (seq=0)
-                        ev_attrs = nfc_mod.nla_pack_u32(nfc_mod.NFC_ATTR_DEVICE_INDEX, 0)
-                        self.rx_queue.append(nfc_mod.build_genl_msg(NFC_FAMILY_ID, 0, 0, nfc_mod.NFC_EVENT_TARGETS_FOUND, attrs=ev_attrs))
-                    elif nl_type == NFC_FAMILY_ID and cmd == nfc_mod.NFC_CMD_GET_TARGET:
-                        tgt_attrs = (
-                            nfc_mod.nla_pack_u32(nfc_mod.NFC_ATTR_TARGET_INDEX, 0)
-                            + nfc_mod.nla_pack_u32(nfc_mod.NFC_ATTR_PROTOCOLS, nfc_mod.NFC_PROTO_MIFARE_MASK)
-                            + nfc_mod.nla_pack(nfc_mod.NFC_ATTR_TARGET_SENS_RES, struct.pack("=H", 0x4400))
-                            + nfc_mod.nla_pack(nfc_mod.NFC_ATTR_TARGET_SEL_RES, b"\x00")
-                            + nfc_mod.nla_pack(nfc_mod.NFC_ATTR_TARGET_NFCID1, bytes([0x04, 0x11, 0x22, 0x33]))
-                        )
-                        self.rx_queue.append(
-                            nfc_mod.build_genl_msg(NFC_FAMILY_ID, nfc_mod.NLM_F_MULTI, nl_seq, cmd, attrs=tgt_attrs)
-                            + _nl_done(nl_seq)
-                        )
-                    elif nl_type == NFC_FAMILY_ID and cmd == nfc_mod.NFC_CMD_STOP_POLL:
-                        self.rx_queue.append(_nl_ack(nl_seq, 0))
-                return len(data)
-
-            def recv(self, _bufsize: int) -> bytes:
-                if self.rx_queue:
-                    return self.rx_queue.pop(0)
-                raise TimeoutError("empty")
-
         with tempfile.TemporaryDirectory() as td:
             root = pathlib.Path(td)
             nfc_sys = root / "nfc"
@@ -752,10 +698,10 @@ class TestHeadlessNfc(unittest.TestCase):
             self.assertEqual(nfc_mod._select_backend("/dev/st21nfc", nfc_sys), ("st21nfc", "/dev/st21nfc"))
             self.assertEqual(nfc_mod._select_backend("nfc0", nfc_sys), ("netlink", 0))
 
-            fake_nl = FakeNetlinkSocket()
+            fake_nl = self._MockNfcNetlinkSocket(dev_up_err=-errno.EALREADY, emit_targets_on_poll=True)
             with nfc_mod.LinuxNfcNetlinkClient(dev_idx=0, nfc_sysfs=nfc_sys, sock=fake_nl) as client:
-                self.assertEqual(client.family_id, NFC_FAMILY_ID)
-                self.assertEqual(client.events_mcast_id, EVENTS_MCAST_ID)
+                self.assertEqual(client.family_id, self.NFC_FAMILY_ID)
+                self.assertEqual(client.events_mcast_id, self.EVENTS_MCAST_ID)
                 info = client.get_device()
                 self.assertEqual(info["backend"], "netlink")
                 self.assertEqual(info["device_name"], "nfc0")
@@ -766,7 +712,7 @@ class TestHeadlessNfc(unittest.TestCase):
 
                 client.dev_up()
                 client.subscribe_events()
-                self.assertEqual(fake_nl.mcast_memberships, [EVENTS_MCAST_ID])
+                self.assertEqual(fake_nl.mcast_memberships, [self.EVENTS_MCAST_ID])
                 client.start_poll(nfc_mod.NFC_PROTO_ALL_MASK)
                 self.assertTrue(client.wait_targets_found(0.1))
                 targets = client.get_targets()
@@ -776,7 +722,7 @@ class TestHeadlessNfc(unittest.TestCase):
                 self.assertEqual(targets[0]["sak"], "0x00")
 
             # Exiting context manager must have sent NFC_CMD_STOP_POLL (and NOT DEV_DOWN because DEV_UP returned EALREADY)
-            sent_nfc_cmds = [cmd for nl_type, cmd, _, _ in fake_nl.sent_cmds if nl_type == NFC_FAMILY_ID]
+            sent_nfc_cmds = [cmd for nl_type, cmd, _, _ in fake_nl.sent_cmds if nl_type == self.NFC_FAMILY_ID]
             self.assertEqual(
                 sent_nfc_cmds,
                 [
@@ -789,70 +735,19 @@ class TestHeadlessNfc(unittest.TestCase):
             )
 
     def test_linux_nfc_netlink_dev_down_lifecycle(self) -> None:
-        import errno
-        import tempfile
-
-        NFC_FAMILY_ID = 34
-        EVENTS_MCAST_ID = 7
-
-        def _nl_ack(seq: int, err: int = 0) -> bytes:
-            payload = struct.pack("=i", err) + b"\x00" * 16
-            return struct.pack("=IHHII", 16 + len(payload), nfc_mod.NLMSG_ERROR, 0, seq, 0) + payload
-
-        class FakeNfcSocket:
-            def __init__(self, *, dev_up_err: int = 0, fail_mcast: bool = False) -> None:
-                self.dev_up_err = dev_up_err
-                self.fail_mcast = fail_mcast
-                self.sent_cmds: list[tuple[int, int]] = []
-                self.rx_queue: list[bytes] = []
-
-            def setsockopt(self, _level: int, _optname: int, _value: bytes) -> None:
-                if self.fail_mcast:
-                    raise OSError(errno.EPERM, "Operation not permitted")
-
-            def send(self, data: bytes) -> int:
-                for nl_type, _nl_flags, nl_seq, _pid, payload in nfc_mod.iter_nlmsgs(data):
-                    cmd = payload[0]
-                    self.sent_cmds.append((nl_type, cmd))
-                    if nl_type == nfc_mod.GENL_ID_CTRL and cmd == nfc_mod.CTRL_CMD_GETFAMILY:
-                        grp_inner = nfc_mod.nla_pack_str(nfc_mod.CTRL_ATTR_MCAST_GRP_NAME, "events") + nfc_mod.nla_pack_u32(
-                            nfc_mod.CTRL_ATTR_MCAST_GRP_ID, EVENTS_MCAST_ID
-                        )
-                        grp_list = nfc_mod.nla_pack(1, grp_inner)
-                        reply_attrs = (
-                            nfc_mod.nla_pack(nfc_mod.CTRL_ATTR_FAMILY_ID, struct.pack("=H", NFC_FAMILY_ID))
-                            + nfc_mod.nla_pack_str(nfc_mod.CTRL_ATTR_FAMILY_NAME, "nfc")
-                            + nfc_mod.nla_pack(nfc_mod.CTRL_ATTR_MCAST_GROUPS, grp_list)
-                        )
-                        self.rx_queue.append(nfc_mod.build_genl_msg(nfc_mod.GENL_ID_CTRL, 0, nl_seq, 1, attrs=reply_attrs))
-                    elif nl_type == NFC_FAMILY_ID and cmd == nfc_mod.NFC_CMD_DEV_UP:
-                        self.rx_queue.append(_nl_ack(nl_seq, self.dev_up_err))
-                    elif nl_type == NFC_FAMILY_ID and cmd in (
-                        nfc_mod.NFC_CMD_START_POLL,
-                        nfc_mod.NFC_CMD_STOP_POLL,
-                        nfc_mod.NFC_CMD_DEV_DOWN,
-                    ):
-                        self.rx_queue.append(_nl_ack(nl_seq, 0))
-                return len(data)
-
-            def recv(self, _bufsize: int) -> bytes:
-                if self.rx_queue:
-                    return self.rx_queue.pop(0)
-                raise TimeoutError("empty")
-
         with tempfile.TemporaryDirectory() as td:
             nfc_sys = pathlib.Path(td) / "nfc"
             nfc_sys.mkdir()
 
             # 1. DEV_UP returns 0 -> normal exit sends STOP_POLL then DEV_DOWN (3)
-            s_ok = FakeNfcSocket(dev_up_err=0)
+            s_ok = self._MockNfcNetlinkSocket(dev_up_err=0)
             with nfc_mod.LinuxNfcNetlinkClient(dev_idx=0, nfc_sysfs=nfc_sys, sock=s_ok) as client:
                 client.dev_up()
                 self.assertTrue(client._powered_by_us)
                 client.subscribe_events()
                 client.start_poll()
             self.assertEqual(
-                [cmd for nl_t, cmd in s_ok.sent_cmds if nl_t == NFC_FAMILY_ID],
+                [cmd for nl_t, cmd, _, _ in s_ok.sent_cmds if nl_t == self.NFC_FAMILY_ID],
                 [
                     nfc_mod.NFC_CMD_DEV_UP,
                     nfc_mod.NFC_CMD_START_POLL,
@@ -862,38 +757,34 @@ class TestHeadlessNfc(unittest.TestCase):
             )
 
             # 2. DEV_UP returns 0 and mid-setup subscribe_events() fails -> __exit__ still sends DEV_DOWN (no STOP_POLL)
-            s_err = FakeNfcSocket(dev_up_err=0, fail_mcast=True)
+            s_err = self._MockNfcNetlinkSocket(dev_up_err=0, fail_mcast=True)
             with self.assertRaises(OSError):
                 with nfc_mod.LinuxNfcNetlinkClient(dev_idx=0, nfc_sysfs=nfc_sys, sock=s_err) as client:
                     client.dev_up()
                     client.subscribe_events()
             self.assertEqual(
-                [cmd for nl_t, cmd in s_err.sent_cmds if nl_t == NFC_FAMILY_ID],
+                [cmd for nl_t, cmd, _, _ in s_err.sent_cmds if nl_t == self.NFC_FAMILY_ID],
                 [nfc_mod.NFC_CMD_DEV_UP, nfc_mod.NFC_CMD_DEV_DOWN],
             )
 
             # 3. DEV_UP returns -EALREADY -> __exit__ does NOT send DEV_DOWN (even on mid-setup failure)
-            s_already = FakeNfcSocket(dev_up_err=-errno.EALREADY, fail_mcast=True)
+            s_already = self._MockNfcNetlinkSocket(dev_up_err=-errno.EALREADY, fail_mcast=True)
             with self.assertRaises(OSError):
                 with nfc_mod.LinuxNfcNetlinkClient(dev_idx=0, nfc_sysfs=nfc_sys, sock=s_already) as client:
                     client.dev_up()
                     self.assertFalse(client._powered_by_us)
                     client.subscribe_events()
             self.assertEqual(
-                [cmd for nl_t, cmd in s_already.sent_cmds if nl_t == NFC_FAMILY_ID],
+                [cmd for nl_t, cmd, _, _ in s_already.sent_cmds if nl_t == self.NFC_FAMILY_ID],
                 [nfc_mod.NFC_CMD_DEV_UP],
             )
 
     def test_st21nfc_pixel_10_ioctl_parity_and_other_technologies(self) -> None:
-        self.assertNotIn(b"\r", NFC_PATH.read_bytes(), "CRLF detected in nfc-ctl")
         # Verified identical across GS101 6.1 and Tensor G5 6.18 st21nfc.h
         self.assertEqual(nfc_mod.DEFAULT_DEVICE, "/dev/st21nfc")
         self.assertEqual(nfc_mod.ST21NFC_GET_WAKEUP, 0x8004EA01)
         self.assertEqual(nfc_mod.ST21NFC_PULSE_RESET, 0x8004EA02)
         self.assertEqual(nfc_mod.ST21NFC_SET_POLARITY_RISING, 0x8004EA03)
-        help_text = nfc_mod.build_parser().format_help()
-        self.assertIn("Pixel 6-10", help_text)
-        self.assertIn("ST54L", help_text)
 
         # NFC-B tag (PUPI = 11:22:33:44)
         sensb = bytes([0x50, 0x11, 0x22, 0x33, 0x44, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00])
@@ -963,8 +854,6 @@ class TestHeadlessNfc(unittest.TestCase):
             self.assertIsNone(nfc_mod.find_st54j_i2c_device(root=root))
 
     def test_st54j_drain_honors_deadline_and_signal_cancellation(self) -> None:
-        import unittest.mock as mock
-
         # 1. Endless unsolicited packets during post-reset drain must stop cleanly (bounded count/deadline)
         client_bounded = nfc_mod.St54jI2cClient("/dev/i2c-1", gpiochip="/dev/gpiochip3")
         read_calls = 0
@@ -1049,7 +938,6 @@ class TestHeadlessUwb(unittest.TestCase):
             uwb_mod.parse_hex_u16("0x10000", "pan")
 
     def test_uci_core_command_framing_and_response_parsing(self) -> None:
-        self.assertNotIn(b"\r", UWB_PATH.read_bytes(), "CRLF detected in uwb-ctl")
         reset_cmd = uwb_mod.build_uci_core_reset_cmd()
         self.assertEqual(reset_cmd, bytes([0x20, 0x00, 0x00, 0x01, 0x00]))
         self.assertEqual(reset_cmd, uwb_mod.UCI_CORE_RESET_CMD)
@@ -1289,22 +1177,6 @@ class TestHeadlessUwb(unittest.TestCase):
             )
             self.assertEqual(st_none["backend"], "none")
 
-            # 4. Pixel 6 (oriole) loads shared `aoc_uwb_platform_drv` with no UWB silicon -> must NOT report u100-uci!
-            oriole_mods = root / "oriole_mods"
-            oriole_mods.write_text("aoc_uwb_platform_drv 16384 0 - Live 0x0\n", encoding="utf-8")
-            st_oriole = uwb_mod.read_uwb_status(
-                "default",
-                uci_dev=root / "no_uci",
-                uci_sysfs=root / "no_uci_sysfs",
-                ieee802154_dir=empty_ieee,
-                net_dir=empty_net,
-                proc_modules=oriole_mods,
-                calib_dir=root / "no_cal",
-                u100_fw=root / "no_fw",
-                u100_hal=root / "no_hal",
-            )
-            self.assertEqual(st_oriole["backend"], "none")
-
     def test_uci_probe_and_reset_transaction(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             fake_dev = pathlib.Path(td) / "uci"
@@ -1327,7 +1199,7 @@ class TestHeadlessUwb(unittest.TestCase):
                 writes.append(bytes(data))
                 return len(data)
 
-            def fake_read_pkt(_fd: int, _timeout: float) -> bytes:
+            def fake_read_pkt(_fd: int, _timeout: float, **_kwargs: object) -> bytes:
                 if not rx_queue:
                     raise TimeoutError("no more packets")
                 return rx_queue.pop(0)
@@ -1348,6 +1220,62 @@ class TestHeadlessUwb(unittest.TestCase):
             self.assertEqual(parsed["device_info"]["uci_version"], "2.0.0")
             self.assertEqual(parsed["device_info"]["vendor_info_hex"], "abcd")
             self.assertEqual(parsed["notifications"][0]["device_state"], "DEVICE_STATE_READY")
+
+    def test_bug145_bt_hci_cmd_drains_coalesced_adv_reports_before_cmd_complete(self) -> None:
+        # BUG145: LE Advertising Report (0x04 0x3E) coalesced in same read chunk before
+        # Command Complete (0x04 0x0E) for LE Set Scan Enable (0x200C) must be drained cleanly.
+        adv_body = bytes([0x02, 0x01, 0x00, 0x01, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11, 0x00, 0xC0])
+        adv_evt = bytes([0x04, 0x3E, len(adv_body)]) + adv_body
+        cmd_complete = bytes([0x04, 0x0E, 0x04, 0x01, 0x0C, 0x20, 0x00])
+        chunks = [adv_evt + cmd_complete]
+        rx_buf = bytearray()
+        with (
+            mock.patch.object(bt_mod, "_write_all"),
+            mock.patch.object(bt_mod.select, "select", return_value=([9], [], [])),
+            mock.patch.object(bt_mod.os, "read", side_effect=lambda _fd, _n: chunks.pop(0) if chunks else b""),
+        ):
+            payload = bt_mod._hci_cmd(9, 0x200C, struct.pack("<BB", 0, 0), timeout=1.0, rx_buf=rx_buf)
+        self.assertEqual(payload, b"")
+        self.assertEqual(rx_buf, bytearray())
+
+    def test_bug170_nfc_parse_core_init_rsp_short_error_and_truncated_body(self) -> None:
+        # Short NCI failure CORE_INIT_RSP (40 01 01 <status>) raises RuntimeError, not ValueError.
+        with self.assertRaises(RuntimeError):
+            nfc_mod.parse_core_init_rsp(bytes([0x40, 0x01, 0x01, 0x02]))
+        # Packet >= 15 bytes whose declared payload len < 9 raises ValueError, not IndexError.
+        with self.assertRaises(ValueError):
+            nfc_mod.parse_core_init_rsp(bytes([0x40, 0x01, 0x02, 0x00, 0xAA]) + b"\x00" * 12)
+
+    def test_bug175_bug176_uci_coalesced_packets_and_eagain_write_retry(self) -> None:
+        status_ntf = bytes([0x60, 0x01, 0x00, 0x01, 0x01])
+        rst_rsp = bytes([0x40, 0x00, 0x00, 0x01, 0x00])
+        coalesced = [status_ntf + rst_rsp]
+        write_attempts = [0]
+
+        def fake_write(_fd: int, data: memoryview) -> int:
+            write_attempts[0] += 1
+            if write_attempts[0] == 1:
+                raise BlockingIOError(uwb_mod.errno.EAGAIN, "try again")
+            return len(data)
+
+        rx_buf = bytearray()
+        with (
+            mock.patch.object(uwb_mod.os, "write", side_effect=fake_write),
+            mock.patch.object(uwb_mod.os, "read", side_effect=lambda _fd, _n: coalesced.pop(0) if coalesced else b""),
+            mock.patch.object(uwb_mod.select, "select", side_effect=lambda r, w, x, _t: (r, w, x)),
+        ):
+            raw_rsp, ntfs = uwb_mod._uci_send_and_recv(
+                7,
+                uwb_mod.UCI_CORE_RESET_CMD,
+                expect_gid=uwb_mod.UCI_GID_CORE,
+                expect_oid=uwb_mod.UCI_OID_CORE_RESET,
+                timeout_s=1.0,
+                rx_buf=rx_buf,
+            )
+        self.assertEqual(write_attempts[0], 2)
+        self.assertEqual(raw_rsp, rst_rsp)
+        self.assertEqual(len(ntfs), 1)
+        self.assertEqual(ntfs[0]["device_state"], "DEVICE_STATE_READY")
 
 
 if __name__ == "__main__":

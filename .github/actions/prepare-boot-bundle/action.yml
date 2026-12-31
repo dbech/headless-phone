@@ -1,0 +1,67 @@
+name: Prepare boot bundle or verification stub
+description: Verify downloaded boot-bundle artifact or synthesize 0.0.0-ci-verify stub for verification-only rootfs builds.
+outputs:
+  source:
+    description: Modules source ('fresh-kernel-build' or 'ci-verify-stub')
+    value: ${{ steps.modules.outputs.source }}
+runs:
+  using: composite
+  steps:
+    - name: Verify boot bundle or prepare verification modules archive
+      id: modules
+      shell: bash
+      run: |
+        set -euo pipefail
+
+        mkdir -p "out/${DEVICE}/boot"
+        if [[ "${PACKAGE_SOURCES:-false}" == "true" ]]; then
+          BUNDLE_DIR="out/ci/boot-bundle-${DEVICE}"
+          BUNDLE_TAR="${BUNDLE_DIR}/headless-phone-boot-${DEVICE}.tar.zst"
+
+          (cd "${BUNDLE_DIR}" && sha256sum -c SHA256SUMS.txt)
+          tar --zstd -xf "${BUNDLE_TAR}" -C "out/${DEVICE}/boot"
+          (cd "out/${DEVICE}/boot" && sha256sum -c SHA256SUMS.txt)
+          MODULES_SOURCE="fresh-kernel-build"
+        elif [[ "${GITHUB_REF:-}" == refs/tags/v* ]]; then
+          echo "ERROR: release tag builds require PACKAGE_SOURCES=true and a real boot-bundle artifact." >&2
+          exit 1
+        else
+          # Verification-only CI builds (PRs, non-tag master pushes, or manual package_sources=false)
+          # do not upload downloadable rootfs images or store GPL kernel modules in cross-run caches.
+          echo "Preparing minimal verification-only boot & modules stub (no binary rootfs artifact will be uploaded)."
+          TMP_MOD="$(mktemp -d /tmp/ci-verify-mod-XXXXXX)"
+          trap 'rm -rf "${TMP_MOD}"' EXIT
+          mkdir -p "${TMP_MOD}/lib/modules/0.0.0-ci-verify"
+          : > "${TMP_MOD}/lib/modules/0.0.0-ci-verify/modules.dep"
+          : > "${TMP_MOD}/lib/modules/0.0.0-ci-verify/modules.order"
+          : > "${TMP_MOD}/lib/modules/0.0.0-ci-verify/modules.builtin"
+          tar --zstd -cf "out/${DEVICE}/boot/modules-0.0.0-ci-verify.tar.zst" -C "${TMP_MOD}" lib
+          truncate -s 4096 "out/${DEVICE}/boot/boot.img"
+          python3 - "out/${DEVICE}/boot/boot-manifest.json" "${DEVICE}" <<'PY'
+        import json, pathlib, sys
+        pathlib.Path(sys.argv[1]).write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "device": sys.argv[2],
+                    "kernel_release": "0.0.0-ci-verify",
+                    "images": [{"partition": "boot", "file": "boot.img", "size": 4096}],
+                },
+                indent=2,
+            ) + "\n",
+            encoding="utf-8",
+        )
+        PY
+          (
+            cd "out/${DEVICE}/boot"
+            LC_ALL=C sha256sum boot.img boot-manifest.json modules-0.0.0-ci-verify.tar.zst > SHA256SUMS.txt
+          )
+          MODULES_SOURCE="ci-verify-stub"
+        fi
+
+        MOD_FOUND="$(find "out/${DEVICE}/boot" -maxdepth 1 -name 'modules-*.tar.zst' -print -quit)"
+        test -s "${MOD_FOUND}"
+        test -f "out/${DEVICE}/boot/boot-manifest.json"
+        test -f "out/${DEVICE}/boot/SHA256SUMS.txt"
+        ls -lh "out/${DEVICE}/boot"
+        echo "source=${MODULES_SOURCE}" | tee -a "${GITHUB_OUTPUT}"

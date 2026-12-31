@@ -31,22 +31,26 @@ import sys
 import time
 from typing import Any
 
+for _lib_dir in (
+    pathlib.Path(__file__).resolve().parent.parent / "lib" / "headless-phone",
+    pathlib.Path(__file__).resolve().parent.parent / "lib",
+    pathlib.Path("/usr/lib/headless-phone"),
+    pathlib.Path("/usr/local/lib"),
+):
+    if (_lib_dir / "headless_sysfs.py").is_file():
+        if str(_lib_dir) not in sys.path:
+            sys.path.insert(0, str(_lib_dir))
+        break
+
+import headless_sysfs as _hsys
+
 DEFAULT_INPUT_SYSFS = pathlib.Path("/sys/class/input")
 DEFAULT_DEV_INPUT = pathlib.Path("/dev/input")
 
 INPUT_EVENT_FMT = "<qqHHi"
 INPUT_EVENT_SIZE = struct.calcsize(INPUT_EVENT_FMT)
 EV_KEY = 0x01
-_BITS_PER_LONG = struct.calcsize("L") * 8
-
-BUTTON_DEVICE_NAMES: tuple[str, ...] = (
-    "gpio_keys",
-    "gpio-keys",
-    "pmic_pwrkey",
-    "pmic_resin",
-    "pm8941_pwrkey",
-    "pon_pwrkey",
-)
+_BITS_PER_LONG = _hsys.BITS_PER_LONG
 
 KEY_CODE_NAMES: dict[int, str] = {
     114: "vol_down",
@@ -55,20 +59,8 @@ KEY_CODE_NAMES: dict[int, str] = {
     212: "camera_shutter",
     528: "camera_focus",
 }
-NAME_TO_KEY_CODE: dict[str, int] = {v: k for k, v in KEY_CODE_NAMES.items()}
 TARGET_KEY_CODES: frozenset[int] = frozenset(KEY_CODE_NAMES)
 
-KNOWN_BUTTON_EXACT_NAMES: frozenset[str] = frozenset(
-    {
-        "gpio_keys",
-        "gpio-keys",
-        "pmic_pwrkey",
-        "pmic_resin",
-        "pm8941_pwrkey",
-        "pm8941_resin",
-        "pon_pwrkey",
-    }
-)
 KNOWN_BUTTON_PREFIXES: tuple[str, ...] = (
     "gpio_keys",
     "gpio-keys",
@@ -82,34 +74,9 @@ KNOWN_BUTTON_PREFIXES: tuple[str, ...] = (
     "max77779",
 )
 
-_EVENT_NUM_RE = re.compile(r"^event(\d+)$")
-
-
-def _event_sort_key(entry: pathlib.Path) -> tuple[int, str]:
-    m = _EVENT_NUM_RE.match(entry.name)
-    return (int(m.group(1)) if m else 1_000_000, entry.name)
-
-
-def _read_sysfs_text(path: pathlib.Path) -> str | None:
-    try:
-        return path.read_text(encoding="utf-8", errors="replace").strip()
-    except (OSError, TypeError):
-        return None
-
-
-def parse_capability_bitmap(text: str, *, word_bits: int = _BITS_PER_LONG) -> int | None:
-    """Parse a Linux sysfs input capability hex bitmap into an integer bitmask."""
-    tokens = text.strip().split()
-    if not tokens:
-        return 0
-    mask = 0
-    for tok in tokens:
-        try:
-            word = int(tok, 16)
-        except ValueError:
-            return None
-        mask = (mask << word_bits) | word
-    return mask
+_event_sort_key = _hsys.trailing_int_sort_key
+_read_sysfs_text = _hsys.read_sysfs_text
+parse_capability_bitmap = _hsys.parse_capability_bitmap
 
 
 def _read_supported_target_keys(
@@ -136,9 +103,7 @@ def _read_supported_target_keys(
 
 def _is_known_button_name(name: str) -> bool:
     name_l = name.strip().lower()
-    if not name_l:
-        return False
-    return name_l in KNOWN_BUTTON_EXACT_NAMES or name_l.startswith(KNOWN_BUTTON_PREFIXES)
+    return bool(name_l) and name_l.startswith(KNOWN_BUTTON_PREFIXES)
 
 
 def _read_device_name(dev: pathlib.Path, input_sysfs: pathlib.Path = DEFAULT_INPUT_SYSFS) -> str | None:
@@ -202,15 +167,6 @@ def find_button_devices(
     return named if named else tier2
 
 
-def find_gpio_keys_device(
-    input_sysfs: pathlib.Path = DEFAULT_INPUT_SYSFS,
-    dev_input: pathlib.Path = DEFAULT_DEV_INPUT,
-) -> pathlib.Path | None:
-    """Locate the primary physical button /dev/input/eventN device (preferring gpio_keys)."""
-    devices = find_button_devices(input_sysfs=input_sysfs, dev_input=dev_input)
-    return devices[0][0] if devices else None
-
-
 class ButtonTracker:
     """Track press timestamps to classify short vs long button presses."""
 
@@ -250,32 +206,16 @@ class ButtonTracker:
         }
 
 
-def _normalize_button_entries(
-    entries: Sequence[tuple[pathlib.Path, str] | pathlib.Path],
-) -> list[tuple[pathlib.Path, str]]:
-    out: list[tuple[pathlib.Path, str]] = []
-    for item in entries:
-        if isinstance(item, tuple):
-            out.append((item[0], item[1]))
-        else:
-            out.append((item, _read_device_name(item) or "custom"))
-    return out
-
-
 def _resolve_devices(args: argparse.Namespace) -> list[tuple[pathlib.Path, str]]:
     if args.device:
         dev = pathlib.Path(args.device)
         if not dev.exists():
             raise FileNotFoundError(f"input device {dev} does not exist")
         return [(dev, _read_device_name(dev) or "custom")]
-    devices = _normalize_button_entries(find_button_devices())
+    devices = find_button_devices()
     if not devices:
         raise FileNotFoundError("no physical button input devices found under /sys/class/input")
     return devices
-
-
-def _resolve_device(args: argparse.Namespace) -> pathlib.Path:
-    return _resolve_devices(args)[0][0]
 
 
 def cmd_info(args: argparse.Namespace) -> int:
@@ -285,7 +225,7 @@ def cmd_info(args: argparse.Namespace) -> int:
         found = [(dev, _read_device_name(dev) or "custom")] if exists else []
         primary: str | None = str(dev)
     else:
-        found = _normalize_button_entries(find_button_devices())
+        found = find_button_devices()
         exists = bool(found)
         primary = str(found[0][0]) if found else None
 
@@ -340,6 +280,16 @@ def _stream_events(
     fd_to_dev: dict[int, str] = {}
     fd_bufs: dict[int, bytearray] = {}
     fd_trackers: dict[int, ButtonTracker] = {}
+
+    def _drop_fd(fd: int) -> None:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        fd_to_dev.pop(fd, None)
+        fd_bufs.pop(fd, None)
+        fd_trackers.pop(fd, None)
+
     try:
         for dev in dev_list:
             fd = os.open(str(dev), os.O_RDONLY | os.O_NONBLOCK)
@@ -367,22 +317,10 @@ def _stream_events(
                 except OSError:
                     if len(fd_bufs) == 1:
                         raise
-                    try:
-                        os.close(fd)
-                    except OSError:
-                        pass
-                    fd_to_dev.pop(fd, None)
-                    fd_bufs.pop(fd, None)
-                    fd_trackers.pop(fd, None)
+                    _drop_fd(fd)
                     continue
                 if not chunk:
-                    try:
-                        os.close(fd)
-                    except OSError:
-                        pass
-                    fd_to_dev.pop(fd, None)
-                    fd_bufs.pop(fd, None)
-                    fd_trackers.pop(fd, None)
+                    _drop_fd(fd)
                     continue
                 buf = fd_bufs[fd]
                 tracker = fd_trackers[fd]

@@ -6,8 +6,6 @@ device-aware hw-status."""
 from __future__ import annotations
 
 import gzip
-import importlib.machinery
-import importlib.util
 import io
 import json
 import os
@@ -24,68 +22,42 @@ import zlib
 from unittest import mock
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
 TOOLS_DIR = REPO_ROOT / "tools"
 if str(TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR))
 
 import flash as flash_mod  # noqa: E402
 import triage as triage_mod  # noqa: E402
+from tests._helpers import (  # noqa: E402
+    DTC_MINIMAL_FDT,
+    build_boot_v2,
+    build_boot_v3_v4,
+    build_cpio_newc as build_synthetic_cpio_newc,
+    build_dtbo,
+    build_gpt_ab_disk as build_synthetic_gpt_disk,
+    build_vbmeta,
+    build_vendor_boot,
+    encode_lz4_legacy,
+    load_script_module,
+    make_serial_base_tty_builder,
+    write_xun_power_supply_sysfs,
+)
 
 HW_STATUS_PATH = REPO_ROOT / "rootfs" / "overlay" / "usr" / "local" / "bin" / "hw-status"
-_hw_loader = importlib.machinery.SourceFileLoader("headless_hw_status_multi", str(HW_STATUS_PATH))
-_hw_spec = importlib.util.spec_from_file_location("headless_hw_status_multi", HW_STATUS_PATH, loader=_hw_loader)
-assert _hw_spec and _hw_spec.loader
-hw_status_mod = importlib.util.module_from_spec(_hw_spec)
-_hw_spec.loader.exec_module(hw_status_mod)
+hw_status_mod = load_script_module(HW_STATUS_PATH, "headless_hw_status_multi")
 
 CHARGE_LIMIT_SH = REPO_ROOT / "rootfs" / "overlay" / "usr" / "local" / "sbin" / "charge-limit"
 MARK_BOOT_OK_PATH = REPO_ROOT / "rootfs" / "overlay" / "usr" / "local" / "sbin" / "mark-boot-ok"
+BOOTCTRL_PATH = REPO_ROOT / "rootfs" / "overlay" / "usr" / "local" / "lib" / "headless_bootctrl.py"
 
 if os.name == "posix":
-    _hmb_loader = importlib.machinery.SourceFileLoader("headless_mark_boot_ok_multi", str(MARK_BOOT_OK_PATH))
-    _hmb_spec = importlib.util.spec_from_file_location("headless_mark_boot_ok_multi", MARK_BOOT_OK_PATH, loader=_hmb_loader)
-    assert _hmb_spec and _hmb_spec.loader
-    hmb_mod = importlib.util.module_from_spec(_hmb_spec)
-    _hmb_spec.loader.exec_module(hmb_mod)
+    bc_mod = load_script_module(BOOTCTRL_PATH, "headless_bootctrl")
+    hmb_mod = load_script_module(MARK_BOOT_OK_PATH, "headless_mark_boot_ok_multi")
 else:
+    bc_mod = None
     hmb_mod = None
-
-
-def _pad_to(data: bytes, page_size: int) -> bytes:
-    rem = len(data) % page_size
-    return data if rem == 0 else data + b"\x00" * (page_size - rem)
-
-
-def build_synthetic_cpio_newc(
-    entries: list[tuple[str, int, bytes, int]],
-    *,
-    magic: str = "070701",
-    bad_crc_index: int | None = None,
-) -> bytes:
-    """Build an uncompressed SVR4 newc (`070701`) or crc (`070702`) CPIO archive."""
-    parts: list[bytes] = []
-    for idx, (name, mode, data, nlink) in enumerate(entries, start=1):
-        nb = name.encode("ascii") + b"\x00"
-        csum = (sum(data) & 0xFFFFFFFF) if (magic == "070702" and (mode & 0o170000) == 0o100000) else 0
-        if bad_crc_index == idx - 1:
-            csum ^= 1
-        hdr = (
-            f"{magic}{idx:08x}{mode:08x}{0:08x}{0:08x}{nlink:08x}{0:08x}{len(data):08x}"
-            f"{0:08x}{0:08x}{0:08x}{0:08x}{len(nb):08x}{csum:08x}"
-        ).encode("ascii")
-        raw = hdr + nb
-        raw += b"\x00" * ((4 - len(raw) % 4) % 4)
-        body = data + b"\x00" * ((4 - len(data) % 4) % 4)
-        parts.append(raw + body)
-    trailer_nb = b"TRAILER!!!\x00"
-    trailer_hdr = (
-        f"{magic}{len(entries) + 1:08x}{0:08x}{0:08x}{0:08x}{1:08x}{0:08x}{0:08x}"
-        f"{0:08x}{0:08x}{0:08x}{0:08x}{len(trailer_nb):08x}{0:08x}"
-    ).encode("ascii")
-    t_raw = trailer_hdr + trailer_nb
-    t_raw += b"\x00" * ((4 - len(t_raw) % 4) % 4)
-    parts.append(t_raw)
-    return b"".join(parts)
 
 
 def build_synthetic_headless_ramdisk_gz(init_bytes: bytes | None = None) -> bytes:
@@ -95,8 +67,7 @@ def build_synthetic_headless_ramdisk_gz(init_bytes: bytes | None = None) -> byte
         if init_bytes is not None
         else (REPO_ROOT / "initramfs" / "init").read_bytes().replace(b"\r\n", b"\n")
     )
-    cpio = build_synthetic_cpio_newc([("init", 0o100755, payload, 1)])
-    return gzip.compress(cpio, mtime=0)
+    return gzip.compress(build_synthetic_cpio_newc([("init", 0o100755, payload, 1)]), mtime=0)
 
 
 def build_synthetic_boot_v2(
@@ -109,37 +80,15 @@ def build_synthetic_boot_v2(
     ramdisk_payload: bytes = b"\x1f\x8b\x08\x00FAKE_GZ_RAMDISK",
     dtb_payload: bytes | None = None,
 ) -> bytes:
-    if dtb_payload is None:
-        dtb_payload = _make_valid_fdt()
-    os_ver = (13 << 14) | (0 << 7) | 0
-    patch = ((2023 - 2000) << 4) | 10
-    os_val = (os_ver << 11) | patch
-    hdr = bytearray(page_size)
-    struct.pack_into(
-        "<8s10I",
-        hdr,
-        0,
-        b"ANDROID!",
-        len(kernel_payload),
-        0x00008000,
-        len(ramdisk_payload),
-        0x01000000,
-        0,
-        0x00F00000,
-        0x00000100,
-        page_size,
-        2,
-        os_val,
-    )
-    hdr[48:64] = product_name.encode("ascii").ljust(16, b"\x00")[:16]
-    hdr[64:576] = cmdline.encode("ascii").ljust(512, b"\x00")
-    hdr[608:1632] = extra_cmdline.encode("ascii").ljust(1024, b"\x00")
-    struct.pack_into("<IQIIQ", hdr, 1632, 0, 0, 1660, len(dtb_payload), 0x01F00000)
-    return (
-        bytes(hdr)
-        + _pad_to(kernel_payload, page_size)
-        + _pad_to(ramdisk_payload, page_size)
-        + _pad_to(dtb_payload, page_size)
+    return build_boot_v2(
+        page_size=page_size,
+        cmdline=cmdline,
+        extra_cmdline=extra_cmdline,
+        product_name=product_name,
+        os_val=(((13 << 14) | (0 << 7) | 0) << 11) | (((2023 - 2000) << 4) | 10),
+        kernel_payload=kernel_payload,
+        ramdisk_payload=ramdisk_payload,
+        dtb_payload=dtb_payload,
     )
 
 
@@ -150,46 +99,13 @@ def build_synthetic_boot_v4(
     ramdisk_payload: bytes = b"",
     cmdline: str = "",
 ) -> bytes:
-    page_size = 4096
-    os_val = (((16 << 14) | (0 << 7) | 0) << 11) | (((2026 - 2000) << 4) | 11)
-    hdr_size = 1580 if header_version == 3 else 1584
-    hdr = bytearray(page_size)
-    struct.pack_into(
-        "<8s4I4II",
-        hdr,
-        0,
-        b"ANDROID!",
-        len(kernel_payload),
-        len(ramdisk_payload),
-        os_val,
-        hdr_size,
-        0,
-        0,
-        0,
-        0,
-        header_version,
+    return build_boot_v3_v4(
+        header_version=header_version,
+        kernel_payload=kernel_payload,
+        ramdisk_payload=ramdisk_payload,
+        cmdline=cmdline,
+        os_val=(((16 << 14) | (0 << 7) | 0) << 11) | (((2026 - 2000) << 4) | 11),
     )
-    hdr[44:1580] = cmdline.encode("ascii").ljust(1536, b"\x00")
-    if header_version >= 4:
-        struct.pack_into("<I", hdr, 1580, 0)
-    out = bytes(hdr)
-    if kernel_payload:
-        out += _pad_to(kernel_payload, page_size)
-    if ramdisk_payload:
-        out += _pad_to(ramdisk_payload, page_size)
-    return out
-
-
-# Real 72-byte FDT compiled by `dtc -I dts -O dtb` from `/dts-v1/; / {};`
-DTC_MINIMAL_FDT = bytes.fromhex(
-    "d00dfeed00000048000000380000004800000028000000110000001000000000"
-    "0000000000000010000000000000000000000000000000000000000100000000"
-    "0000000200000009"
-)
-
-
-def _make_valid_fdt() -> bytes:
-    return DTC_MINIMAL_FDT
 
 
 def build_synthetic_vendor_boot_v4(
@@ -202,126 +118,23 @@ def build_synthetic_vendor_boot_v4(
     dlkm_payload: bytes = b"\x02\x21\x4c\x18FAKE_DLKM_RD",
     dtb_payload: bytes | None = None,
 ) -> bytes:
-    if dtb_payload is None:
-        dtb_payload = _make_valid_fdt()
-    header_size = 2112 if header_version == 3 else 2128
-    entry_size = 108
-    table_size = entry_size
-    bc_bytes = bootconfig.encode("utf-8") if header_version >= 4 else b""
-
-    hdr = bytearray(_pad_to(b"\x00" * header_size, page_size))
-    struct.pack_into("<8s5I", hdr, 0, b"VNDRBOOT", header_version, page_size, 0x10008000, 0x11000000, len(dlkm_payload))
-    hdr[28:2076] = cmdline.encode("ascii").ljust(2048, b"\x00")
-    struct.pack_into("<I", hdr, 2076, 0x10000100)
-    hdr[2080:2096] = product_name.encode("ascii").ljust(16, b"\x00")[:16]
-    if header_version == 3:
-        struct.pack_into("<IIQ", hdr, 2096, header_size, len(dtb_payload), 0x11F00000)
-        return bytes(hdr) + _pad_to(dlkm_payload, page_size) + _pad_to(dtb_payload, page_size)
-
-    struct.pack_into("<IIQ4I", hdr, 2096, header_size, len(dtb_payload), 0x11F00000, table_size, 1, entry_size, len(bc_bytes))
-
-    table = bytearray(entry_size)
-    struct.pack_into("<3I", table, 0, len(dlkm_payload), 0, 3)  # type=3 (dlkm)
-    table[12:44] = b"dlkm".ljust(32, b"\x00")
-
-    return (
-        bytes(hdr)
-        + _pad_to(dlkm_payload, page_size)
-        + _pad_to(dtb_payload, page_size)
-        + _pad_to(bytes(table), page_size)
-        + _pad_to(bc_bytes, page_size)
+    return build_vendor_boot(
+        header_version=header_version,
+        page_size=page_size,
+        product_name=product_name,
+        cmdline=cmdline,
+        bootconfig=bootconfig,
+        dlkm_payload=dlkm_payload,
+        dtb_payload=dtb_payload,
     )
 
 
 def build_synthetic_dtbo(entry_count: int = 4) -> bytes:
-    entries_off = 32
-    entry_sz = 32
-    payload_start = entries_off + entry_count * entry_sz
-    blob = _make_valid_fdt()
-    dtbo_total = payload_start + entry_count * len(blob)
-    hdr = struct.pack(">8I", 0xD7B7AB1E, dtbo_total, 32, entry_sz, entry_count, entries_off, 4096, 0)
-    entries = bytearray()
-    payloads = bytearray()
-    for i in range(entry_count):
-        off = payload_start + i * len(blob)
-        entries += struct.pack(">8I", len(blob), off, i, 0, 0, 0, 0, 0)
-        payloads += blob
-    return hdr + bytes(entries) + bytes(payloads)
+    return build_dtbo(entry_count=entry_count)
 
 
 def build_synthetic_vbmeta() -> bytes:
-    # Valid 256-byte big-endian AvbVBMetaImageHeader with 0-byte auth/aux blocks
-    hdr = bytearray(256)
-    struct.pack_into(">4sIIQQI", hdr, 0, b"AVB0", 1, 0, 0, 0, 0)
-    return bytes(hdr)
-
-
-def build_synthetic_gpt_disk(
-    *,
-    sector_size: int = 4096,
-    total_sectors: int = 128,
-    num_entries: int = 32,
-    entry_size: int = 128,
-    boot_a_flags: int = 0x03 | (1 << 2) | (3 << 3),  # prio=3, active=1, tries=3, successful=0
-    boot_b_flags: int = 0x02 | (2 << 3),             # prio=2, active=0, tries=2, successful=0
-    include_boot_b: bool = True,
-    pri_arr_lba_override: int | None = None,
-    bak_hdr_lba_override: int | None = None,
-    boot_a_first_lba_override: int | None = None,
-) -> tuple[bytearray, dict[str, int]]:
-    disk = bytearray(total_sectors * sector_size)
-    arr_size = num_entries * entry_size
-    arr_sectors = (arr_size + sector_size - 1) // sector_size
-
-    pri_hdr_lba = 1
-    pri_arr_lba = pri_arr_lba_override if pri_arr_lba_override is not None else 2
-    bak_hdr_lba = bak_hdr_lba_override if bak_hdr_lba_override is not None else (total_sectors - 1)
-    bak_arr_lba = bak_hdr_lba - arr_sectors
-    first_usable = 2 + arr_sectors
-    last_usable = bak_arr_lba - 1
-    disk_guid = bytes(range(1, 17))
-
-    entries = bytearray(arr_size)
-
-    def write_entry(idx: int, name: str, first_lba: int, last_lba: int, ab_byte: int) -> None:
-        off = idx * entry_size
-        entries[off : off + 16] = b"\x11" * 16
-        entries[off + 16 : off + 32] = bytes([idx + 1]) * 16
-        struct.pack_into("<QQ", entries, off + 32, first_lba, last_lba)
-        entries[off + 54] = ab_byte & 0xFF
-        encoded = name.encode("utf-16-le")[:70]
-        entries[off + 56 : off + 56 + len(encoded)] = encoded
-
-    ba_first = boot_a_first_lba_override if boot_a_first_lba_override is not None else first_usable
-    write_entry(0, "boot_a", ba_first, max(ba_first, first_usable + 3), boot_a_flags)
-    if include_boot_b:
-        write_entry(1, "boot_b", first_usable + 4, first_usable + 7, boot_b_flags)
-
-    entries_crc = zlib.crc32(entries) & 0xFFFFFFFF
-
-    def make_header(my_lba: int, alt_lba: int, part_lba: int) -> bytes:
-        hdr = bytearray(sector_size)
-        struct.pack_into("<8sIIII", hdr, 0, b"EFI PART", 0x00010000, 92, 0, 0)
-        struct.pack_into("<QQQQ", hdr, 24, my_lba, alt_lba, first_usable, last_usable)
-        hdr[56:72] = disk_guid
-        struct.pack_into("<QIII", hdr, 72, part_lba, num_entries, entry_size, entries_crc)
-        hcrc = zlib.crc32(hdr[:92]) & 0xFFFFFFFF
-        struct.pack_into("<I", hdr, 16, hcrc)
-        return bytes(hdr)
-
-    disk[pri_hdr_lba * sector_size : (pri_hdr_lba + 1) * sector_size] = make_header(pri_hdr_lba, bak_hdr_lba, pri_arr_lba)
-    disk[pri_arr_lba * sector_size : pri_arr_lba * sector_size + arr_size] = entries
-    disk[bak_arr_lba * sector_size : bak_arr_lba * sector_size + arr_size] = entries
-    disk[bak_hdr_lba * sector_size : (bak_hdr_lba + 1) * sector_size] = make_header(bak_hdr_lba, pri_hdr_lba, bak_arr_lba)
-    meta = {
-        "pri_hdr_off": pri_hdr_lba * sector_size,
-        "pri_arr_off": pri_arr_lba * sector_size,
-        "bak_arr_off": bak_arr_lba * sector_size,
-        "bak_hdr_off": bak_hdr_lba * sector_size,
-        "arr_size": arr_size,
-        "first_usable": first_usable,
-    }
-    return disk, meta
+    return build_vbmeta(flags=0, release_string="")
 
 
 class TriageCaptureKitTests(unittest.TestCase):
@@ -1257,16 +1070,6 @@ class FlashMultiLayoutTests(unittest.TestCase):
 
             # R6 P2-4 + R7 P3-5: Bounded decompression cap MUST reject oversized gzip & legacy LZ4 payloads
             # without expanding unboundedly, and tiny gzip payloads must NOT allocate the 64 MiB cap!
-            def encode_lz4_legacy_literal(payload: bytes) -> bytes:
-                # Encode raw bytes as a single valid LZ4 literal-only block in legacy frame (0x184c2102).
-                lit_len = len(payload)
-                if lit_len < 15:
-                    blk = bytes([lit_len << 4]) + payload
-                else:
-                    rem = lit_len - 15
-                    blk = bytes([0xF0]) + (b"\xff" * (rem // 255)) + bytes([rem % 255]) + payload
-                return struct.pack("<II", 0x184C2102, len(blk)) + blk
-
             tiny_gz = gzip.compress(b"1234567", mtime=0)
             tracemalloc.start()
             try:
@@ -1330,7 +1133,7 @@ class FlashMultiLayoutTests(unittest.TestCase):
 
             # R6 P3-6 + R7 P2-4: Legacy LZ4 (0x184c2102) + 1..3 trailing NUL bytes OR + 4-byte NUL + benign gzip
             # MUST succeed, while trailing non-NUL byte OR replacement gzip MUST fail!
-            legacy_good = encode_lz4_legacy_literal(good_raw)
+            legacy_good = encode_lz4_legacy(good_raw)
             for pad_len in (1, 2, 3):
                 self.assertEqual(flash_mod._extract_initramfs_init(legacy_good + (b"\x00" * pad_len)), real_init)
             self.assertIsNone(flash_mod._extract_initramfs_init(legacy_good + b"\x01"))
@@ -1487,12 +1290,15 @@ class FlashMultiLayoutTests(unittest.TestCase):
             )
             self.assertEqual(len(ok_keep), 3)
 
-            # 1b2. A boot + init_boot set is only accepted when vendor_boot is explicitly kept stock (xun).
+            # 1b2. A boot + init_boot set for xun requires explicit stock vendor_boot AND a valid BOOT_SHIM payload.
+            from tests._helpers import build_boot_shim_kernel
+
             b_shim = pathlib.Path(td) / "xun_stock_vendor_boot"
             b_shim.mkdir()
-            raw_ib = build_synthetic_boot_v4(kernel_payload=b"", ramdisk_payload=b"\x02\x21\x4c\x18RD")
-            raw_nk = build_synthetic_boot_v4()
-            (b_shim / "boot.img").write_bytes(raw_nk)
+            rd_payload = b"\x02\x21\x4c\x18RD"
+            raw_ib = build_synthetic_boot_v4(kernel_payload=b"", ramdisk_payload=rd_payload)
+            raw_plain_k = build_synthetic_boot_v4()
+            (b_shim / "boot.img").write_bytes(raw_plain_k)
             (b_shim / "init_boot.img").write_bytes(raw_ib)
             (b_shim / "boot-manifest.json").write_text(
                 json.dumps(
@@ -1501,7 +1307,7 @@ class FlashMultiLayoutTests(unittest.TestCase):
                         "device": "xun",
                         "boot_header_version": 4,
                         "images": [
-                            {"partition": "boot", "file": "boot.img", "size": len(raw_nk)},
+                            {"partition": "boot", "file": "boot.img", "size": len(raw_plain_k)},
                             {"partition": "init_boot", "file": "init_boot.img", "size": len(raw_ib)},
                         ],
                     }
@@ -1510,6 +1316,32 @@ class FlashMultiLayoutTests(unittest.TestCase):
             )
             with self.assertRaisesRegex(SystemExit, "missing vendor_boot"):
                 flash_mod.resolve_boot_plan(b_shim)
+            # Plain non-shim kernel is rejected even when vendor_boot is kept stock:
+            with self.assertRaisesRegex(SystemExit, "BOOT_SHIM"):
+                flash_mod.resolve_boot_plan(b_shim, keep_stock_partitions={"vendor_boot", "dtbo"})
+
+            # Valid BOOT_SHIM payload with matching initrd is accepted:
+            raw_shim_k = build_synthetic_boot_v4(
+                kernel_payload=build_boot_shim_kernel(
+                    "console=ttyMSM0 headless.root_part=userdata",
+                    embedded_initrd=rd_payload,
+                )
+            )
+            (b_shim / "boot.img").write_bytes(raw_shim_k)
+            (b_shim / "boot-manifest.json").write_text(
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "device": "xun",
+                        "boot_header_version": 4,
+                        "images": [
+                            {"partition": "boot", "file": "boot.img", "size": len(raw_shim_k)},
+                            {"partition": "init_boot", "file": "init_boot.img", "size": len(raw_ib)},
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
             plan_shim, _ = flash_mod.resolve_boot_plan(b_shim, keep_stock_partitions={"vendor_boot", "dtbo"})
             self.assertEqual([p for p, _ in plan_shim], ["boot", "init_boot"])
 
@@ -2205,8 +2037,6 @@ class PosixMultiDeviceTests(unittest.TestCase):
             self.assertFalse((out_vm_bad / "boot" / "boot-manifest.json").exists())
 
             # --- Case E2 (S3): Matching large gzip-compressed kernel MUST NOT fail with SIGPIPE under pipefail ---
-            import gzip as _gzip
-
             vm_ok_bin = td_path / "stub_vm_ok_bin"
             vm_ok_bin.mkdir()
             (vm_ok_bin / "depmod").write_text(
@@ -2235,7 +2065,7 @@ class PosixMultiDeviceTests(unittest.TestCase):
             k_vm_ok.mkdir(parents=True)
             (k_vm_ok / "kernel.release").write_text("6.18.0-laguna-test\n", encoding="utf-8")
             # Put vermagic at the start followed by 2 MiB of zeros so grep -q would have triggered SIGPIPE on gzip -dc
-            (k_vm_ok / "Image.gz").write_bytes(_gzip.compress(vm_str.encode("ascii") + b"\x00" * (2 * 1024 * 1024)))
+            (k_vm_ok / "Image.gz").write_bytes(gzip.compress(vm_str.encode("ascii") + b"\x00" * (2 * 1024 * 1024)))
             (k_vm_ok / "laguna-test.dtb").write_bytes(DTC_MINIMAL_FDT)
             (k_vm_ok / "dtbo.img").write_bytes(build_synthetic_dtbo())
             (k_vm_ok / "a.ko").write_bytes(b"\x7fELFA")
@@ -2249,7 +2079,7 @@ class PosixMultiDeviceTests(unittest.TestCase):
             self.assertIn("vermagic verified", r_vm_ok.stdout)
 
     def test_gpt_ab_bounds_crash_recovery_and_fail_closed_invariants(self) -> None:
-        assert hmb_mod is not None
+        assert bc_mod is not None and hmb_mod is not None
         for sector_size in (4096, 512):
             with tempfile.TemporaryDirectory() as td:
                 img = pathlib.Path(td) / f"ufs-{sector_size}.img"
@@ -2259,21 +2089,21 @@ class PosixMultiDeviceTests(unittest.TestCase):
                 # 1. Inspect-only must detect sector size and not modify a single byte.
                 with img.open("r+b") as fp:
                     fd = fp.fileno()
-                    self.assertEqual(hmb_mod.detect_gpt_sector_size(fd), sector_size)
-                    self.assertEqual(hmb_mod.mark_gpt_ab_fd(fd, slot=0, inspect_only=True, sector_size=sector_size, label="test"), 0)
+                    self.assertEqual(bc_mod.detect_gpt_sector_size(fd), sector_size)
+                    self.assertEqual(bc_mod.mark_gpt_ab_fd(fd, slot=0, inspect_only=True, sector_size=sector_size, label="test"), 0)
                 self.assertEqual(img.read_bytes(), bytes(disk))
 
                 # 2. Normal mark-successful sets bit 54 and keeps primary+backup valid & matching.
                 with img.open("r+b") as fp:
-                    self.assertEqual(hmb_mod.mark_gpt_ab_fd(fp.fileno(), slot=0, inspect_only=False, sector_size=sector_size, label="test"), 0)
-                    self.assertEqual(hmb_mod.mark_gpt_ab_fd(fp.fileno(), slot=0, inspect_only=False, sector_size=sector_size, label="test"), 0)
+                    self.assertEqual(bc_mod.mark_gpt_ab_fd(fp.fileno(), slot=0, inspect_only=False, sector_size=sector_size, label="test"), 0)
+                    self.assertEqual(bc_mod.mark_gpt_ab_fd(fp.fileno(), slot=0, inspect_only=False, sector_size=sector_size, label="test"), 0)
 
                 updated = img.read_bytes()
                 pri_arr = updated[meta["pri_arr_off"] : meta["pri_arr_off"] + meta["arr_size"]]
                 bak_arr = updated[meta["bak_arr_off"] : meta["bak_arr_off"] + meta["arr_size"]]
                 self.assertEqual(pri_arr, bak_arr)
-                self.assertTrue(pri_arr[54] & hmb_mod.GPT_AB_FLAG_SUCCESSFUL)
-                self.assertFalse(pri_arr[128 + 54] & hmb_mod.GPT_AB_FLAG_SUCCESSFUL)
+                self.assertTrue(pri_arr[54] & bc_mod.GPT_AB_FLAG_SUCCESSFUL)
+                self.assertFalse(pri_arr[128 + 54] & bc_mod.GPT_AB_FLAG_SUCCESSFUL)
 
                 # 3. P1-3: Primary entry array inside usable partition data (boot_a's LBA) MUST be rejected!
                 bad_place, _ = build_synthetic_gpt_disk(
@@ -2282,19 +2112,19 @@ class PosixMultiDeviceTests(unittest.TestCase):
                 )
                 img.write_bytes(bad_place)
                 with img.open("r+b") as fp:
-                    self.assertEqual(hmb_mod.mark_gpt_ab_fd(fp.fileno(), slot=0, inspect_only=False, sector_size=sector_size), 1)
+                    self.assertEqual(bc_mod.mark_gpt_ab_fd(fp.fileno(), slot=0, inspect_only=False, sector_size=sector_size), 1)
 
                 # 4. P1-3: Backup header NOT at end-of-disk MUST be rejected!
                 bad_end, _ = build_synthetic_gpt_disk(sector_size=sector_size, bak_hdr_lba_override=120)
                 img.write_bytes(bad_end)
                 with img.open("r+b") as fp:
-                    self.assertEqual(hmb_mod.mark_gpt_ab_fd(fp.fileno(), slot=0, inspect_only=False, sector_size=sector_size), 1)
+                    self.assertEqual(bc_mod.mark_gpt_ab_fd(fp.fileno(), slot=0, inspect_only=False, sector_size=sector_size), 1)
 
                 # 5. P1-3: Partition entry starting before first_usable_lba MUST be rejected!
                 bad_part, _ = build_synthetic_gpt_disk(sector_size=sector_size, boot_a_first_lba_override=1)
                 img.write_bytes(bad_part)
                 with img.open("r+b") as fp:
-                    self.assertEqual(hmb_mod.mark_gpt_ab_fd(fp.fileno(), slot=0, inspect_only=False, sector_size=sector_size), 1)
+                    self.assertEqual(bc_mod.mark_gpt_ab_fd(fp.fileno(), slot=0, inspect_only=False, sector_size=sector_size), 1)
 
                 # 6. P2-5: Recovery across ALL 3 write boundaries!
                 # Boundary A: crashed after writing backup entry array (before backup header updated)
@@ -2302,8 +2132,8 @@ class PosixMultiDeviceTests(unittest.TestCase):
                 crash_a[meta["bak_arr_off"] : meta["bak_arr_off"] + meta["arr_size"]] = pri_arr
                 img.write_bytes(crash_a)
                 with img.open("r+b") as fp:
-                    self.assertEqual(hmb_mod.mark_gpt_ab_fd(fp.fileno(), slot=0, inspect_only=True, sector_size=sector_size), 1)
-                    self.assertEqual(hmb_mod.mark_gpt_ab_fd(fp.fileno(), slot=0, inspect_only=False, sector_size=sector_size), 0)
+                    self.assertEqual(bc_mod.mark_gpt_ab_fd(fp.fileno(), slot=0, inspect_only=True, sector_size=sector_size), 1)
+                    self.assertEqual(bc_mod.mark_gpt_ab_fd(fp.fileno(), slot=0, inspect_only=False, sector_size=sector_size), 0)
                 self.assertEqual(img.read_bytes(), updated)
 
                 # Boundary B: crashed after committing backup header (before primary array updated)
@@ -2312,8 +2142,8 @@ class PosixMultiDeviceTests(unittest.TestCase):
                 crash_b[meta["bak_hdr_off"] : meta["bak_hdr_off"] + sector_size] = updated[meta["bak_hdr_off"] : meta["bak_hdr_off"] + sector_size]
                 img.write_bytes(crash_b)
                 with img.open("r+b") as fp:
-                    self.assertEqual(hmb_mod.mark_gpt_ab_fd(fp.fileno(), slot=0, inspect_only=True, sector_size=sector_size), 1)
-                    self.assertEqual(hmb_mod.mark_gpt_ab_fd(fp.fileno(), slot=0, inspect_only=False, sector_size=sector_size), 0)
+                    self.assertEqual(bc_mod.mark_gpt_ab_fd(fp.fileno(), slot=0, inspect_only=True, sector_size=sector_size), 1)
+                    self.assertEqual(bc_mod.mark_gpt_ab_fd(fp.fileno(), slot=0, inspect_only=False, sector_size=sector_size), 0)
                 self.assertEqual(img.read_bytes(), updated)
 
                 # Boundary C: crashed after writing primary entry array (before primary header updated)
@@ -2321,9 +2151,9 @@ class PosixMultiDeviceTests(unittest.TestCase):
                 crash_c[meta["pri_hdr_off"] : meta["pri_hdr_off"] + sector_size] = disk[meta["pri_hdr_off"] : meta["pri_hdr_off"] + sector_size]
                 img.write_bytes(crash_c)
                 with img.open("r+b") as fp:
-                    self.assertEqual(hmb_mod.detect_gpt_sector_size(fp.fileno()), sector_size)
-                    self.assertEqual(hmb_mod.mark_gpt_ab_fd(fp.fileno(), slot=0, inspect_only=True, sector_size=sector_size), 1)
-                    self.assertEqual(hmb_mod.mark_gpt_ab_fd(fp.fileno(), slot=0, inspect_only=False, sector_size=sector_size), 0)
+                    self.assertEqual(bc_mod.detect_gpt_sector_size(fp.fileno()), sector_size)
+                    self.assertEqual(bc_mod.mark_gpt_ab_fd(fp.fileno(), slot=0, inspect_only=True, sector_size=sector_size), 1)
+                    self.assertEqual(bc_mod.mark_gpt_ab_fd(fp.fileno(), slot=0, inspect_only=False, sector_size=sector_size), 0)
                 self.assertEqual(img.read_bytes(), updated)
 
                 # 7. Torn primary WITHOUT committed backup (backup has successful=0) MUST fail closed!
@@ -2331,7 +2161,7 @@ class PosixMultiDeviceTests(unittest.TestCase):
                 torn_pri_uncommitted[meta["pri_hdr_off"] + 56] ^= 0xFF
                 img.write_bytes(torn_pri_uncommitted)
                 with img.open("r+b") as fp:
-                    self.assertEqual(hmb_mod.mark_gpt_ab_fd(fp.fileno(), slot=0, inspect_only=False, sector_size=sector_size), 1)
+                    self.assertEqual(bc_mod.mark_gpt_ab_fd(fp.fileno(), slot=0, inspect_only=False, sector_size=sector_size), 1)
 
                 # 7b. R2 P1-4: Valid backup with SUCCESSFUL=1 MUST NOT overwrite an invalid primary
                 # whose boot_a ending LBA differs from backup!
@@ -2341,7 +2171,7 @@ class PosixMultiDeviceTests(unittest.TestCase):
                 mismatch_pri[meta["pri_hdr_off"] + 16] ^= 0xFF
                 img.write_bytes(mismatch_pri)
                 with img.open("r+b") as fp:
-                    self.assertEqual(hmb_mod.mark_gpt_ab_fd(fp.fileno(), slot=0, inspect_only=False, sector_size=sector_size), 1)
+                    self.assertEqual(bc_mod.mark_gpt_ab_fd(fp.fileno(), slot=0, inspect_only=False, sector_size=sector_size), 1)
                 self.assertEqual(img.read_bytes(), bytes(mismatch_pri))
 
                 # 7c. R3 P1-1: Unrelated backup corruption (modified backup boot_a LBA + corrupt backup header)
@@ -2351,7 +2181,7 @@ class PosixMultiDeviceTests(unittest.TestCase):
                 bad_bak_unrelated[meta["bak_hdr_off"] + 16] ^= 0xFF
                 img.write_bytes(bad_bak_unrelated)
                 with img.open("r+b") as fp:
-                    self.assertEqual(hmb_mod.mark_gpt_ab_fd(fp.fileno(), slot=0, inspect_only=False, sector_size=sector_size), 1)
+                    self.assertEqual(bc_mod.mark_gpt_ab_fd(fp.fileno(), slot=0, inspect_only=False, sector_size=sector_size), 1)
                 self.assertEqual(img.read_bytes(), bytes(bad_bak_unrelated))
 
                 # 7d. R3 P1-1: CRC-valid primary header with conflicting disk_guid MUST fail closed (never fall back to LBA 2)!
@@ -2363,7 +2193,7 @@ class PosixMultiDeviceTests(unittest.TestCase):
                 bad_pri_guid[meta["pri_hdr_off"] : meta["pri_hdr_off"] + sector_size] = pri_sec
                 img.write_bytes(bad_pri_guid)
                 with img.open("r+b") as fp:
-                    self.assertEqual(hmb_mod.mark_gpt_ab_fd(fp.fileno(), slot=0, inspect_only=False, sector_size=sector_size), 1)
+                    self.assertEqual(bc_mod.mark_gpt_ab_fd(fp.fileno(), slot=0, inspect_only=False, sector_size=sector_size), 1)
                 self.assertEqual(img.read_bytes(), bytes(bad_pri_guid))
 
                 # 7e. R4 P1-1: Checksum-valid header with wrong my_lba MUST fail closed on BOTH primary and backup
@@ -2376,7 +2206,7 @@ class PosixMultiDeviceTests(unittest.TestCase):
                 bad_pri_lba[meta["pri_hdr_off"] : meta["pri_hdr_off"] + sector_size] = pri_sec2
                 img.write_bytes(bad_pri_lba)
                 with img.open("r+b") as fp:
-                    self.assertEqual(hmb_mod.mark_gpt_ab_fd(fp.fileno(), slot=0, inspect_only=False, sector_size=sector_size), 1)
+                    self.assertEqual(bc_mod.mark_gpt_ab_fd(fp.fileno(), slot=0, inspect_only=False, sector_size=sector_size), 1)
                 self.assertEqual(img.read_bytes(), bytes(bad_pri_lba))
 
                 bad_bak_lba = bytearray(disk)
@@ -2388,7 +2218,7 @@ class PosixMultiDeviceTests(unittest.TestCase):
                 bad_bak_lba[meta["bak_hdr_off"] : meta["bak_hdr_off"] + sector_size] = bak_sec2
                 img.write_bytes(bad_bak_lba)
                 with img.open("r+b") as fp:
-                    self.assertEqual(hmb_mod.mark_gpt_ab_fd(fp.fileno(), slot=0, inspect_only=False, sector_size=sector_size), 1)
+                    self.assertEqual(bc_mod.mark_gpt_ab_fd(fp.fileno(), slot=0, inspect_only=False, sector_size=sector_size), 1)
                 self.assertEqual(img.read_bytes(), bytes(bad_bak_lba))
 
                 # 7f. R5b P1-1: CRC-valid headers with unsupported num_entries=1, entry_size=64,
@@ -2403,7 +2233,7 @@ class PosixMultiDeviceTests(unittest.TestCase):
                     img.write_bytes(bad_pri_geom)
                     with img.open("r+b") as fp:
                         self.assertEqual(
-                            hmb_mod.mark_gpt_ab_fd(fp.fileno(), slot=0, inspect_only=False, sector_size=sector_size), 1
+                            bc_mod.mark_gpt_ab_fd(fp.fileno(), slot=0, inspect_only=False, sector_size=sector_size), 1
                         )
                     self.assertEqual(img.read_bytes(), bytes(bad_pri_geom))
 
@@ -2417,7 +2247,7 @@ class PosixMultiDeviceTests(unittest.TestCase):
                     img.write_bytes(bad_bak_geom)
                     with img.open("r+b") as fp:
                         self.assertEqual(
-                            hmb_mod.mark_gpt_ab_fd(fp.fileno(), slot=0, inspect_only=False, sector_size=sector_size), 1
+                            bc_mod.mark_gpt_ab_fd(fp.fileno(), slot=0, inspect_only=False, sector_size=sector_size), 1
                         )
                     self.assertEqual(img.read_bytes(), bytes(bad_bak_geom))
 
@@ -2433,7 +2263,7 @@ class PosixMultiDeviceTests(unittest.TestCase):
                     ext_hdr_disk[off : off + sector_size] = sec
                 img.write_bytes(ext_hdr_disk)
                 with img.open("r+b") as fp:
-                    self.assertEqual(hmb_mod.mark_gpt_ab_fd(fp.fileno(), slot=0, inspect_only=False, sector_size=sector_size), 1)
+                    self.assertEqual(bc_mod.mark_gpt_ab_fd(fp.fileno(), slot=0, inspect_only=False, sector_size=sector_size), 1)
                 self.assertEqual(img.read_bytes(), bytes(ext_hdr_disk))
 
                 bad_rev_disk = bytearray(disk)
@@ -2445,7 +2275,7 @@ class PosixMultiDeviceTests(unittest.TestCase):
                     bad_rev_disk[off : off + sector_size] = sec
                 img.write_bytes(bad_rev_disk)
                 with img.open("r+b") as fp:
-                    self.assertEqual(hmb_mod.mark_gpt_ab_fd(fp.fileno(), slot=0, inspect_only=False, sector_size=sector_size), 1)
+                    self.assertEqual(bc_mod.mark_gpt_ab_fd(fp.fileno(), slot=0, inspect_only=False, sector_size=sector_size), 1)
                 self.assertEqual(img.read_bytes(), bytes(bad_rev_disk))
 
                 # 8. Arbitrary CRC-valid divergence between primary & backup (e.g. boot_b changed) MUST fail closed!
@@ -2455,24 +2285,24 @@ class PosixMultiDeviceTests(unittest.TestCase):
                 div_valid[meta["bak_hdr_off"] : meta["bak_hdr_off"] + sector_size] = alt_disk[meta["bak_hdr_off"] : meta["bak_hdr_off"] + sector_size]
                 img.write_bytes(div_valid)
                 with img.open("r+b") as fp:
-                    self.assertEqual(hmb_mod.mark_gpt_ab_fd(fp.fileno(), slot=0, inspect_only=False, sector_size=sector_size), 1)
+                    self.assertEqual(bc_mod.mark_gpt_ab_fd(fp.fileno(), slot=0, inspect_only=False, sector_size=sector_size), 1)
 
                 # 9. Wrong active slot & unbootable slot MUST fail closed!
                 img.write_bytes(updated)
                 with img.open("r+b") as fp:
-                    self.assertEqual(hmb_mod.mark_gpt_ab_fd(fp.fileno(), slot=1, inspect_only=False, sector_size=sector_size), 1)
+                    self.assertEqual(bc_mod.mark_gpt_ab_fd(fp.fileno(), slot=1, inspect_only=False, sector_size=sector_size), 1)
 
                 unboot, _ = build_synthetic_gpt_disk(sector_size=sector_size, boot_a_flags=0x03 | (1 << 2) | (1 << 7))
                 img.write_bytes(unboot)
                 with img.open("r+b") as fp:
-                    self.assertEqual(hmb_mod.mark_gpt_ab_fd(fp.fileno(), slot=0, inspect_only=False, sector_size=sector_size), 1)
+                    self.assertEqual(bc_mod.mark_gpt_ab_fd(fp.fileno(), slot=0, inspect_only=False, sector_size=sector_size), 1)
 
         # 10. R12 P3-3 + R13 P3-4: Non-A/B device (slot_suffix=None) with BOOTCTRL_BACKEND=none MUST
         #     succeed (rc=0), and unknown backends MUST fail immediately (rc=1) without waiting for network!
         with (
-            mock.patch.object(hmb_mod, "read_slot_suffix", return_value=None),
+            mock.patch.object(hmb_mod._bc, "read_slot_suffix", return_value=None),
             mock.patch.object(
-                hmb_mod,
+                hmb_mod._bc,
                 "read_config",
                 return_value={"BOOTCTRL_BACKEND": "none", "BOOT_DEVICE": "", "BOOTCTRL_ALLOW_BOOTLOADERS": ""},
             ),
@@ -2481,9 +2311,9 @@ class PosixMultiDeviceTests(unittest.TestCase):
             self.assertEqual(hmb_mod.main(["--backend", "devinfo"]), 1)
 
         with (
-            mock.patch.object(hmb_mod, "read_slot_suffix", return_value="_b"),
+            mock.patch.object(hmb_mod._bc, "read_slot_suffix", return_value="_b"),
             mock.patch.object(
-                hmb_mod,
+                hmb_mod._bc,
                 "read_config",
                 return_value={"BOOTCTRL_BACKEND": "bogus", "BOOT_DEVICE": "", "BOOTCTRL_ALLOW_BOOTLOADERS": ""},
             ),
@@ -2493,7 +2323,7 @@ class PosixMultiDeviceTests(unittest.TestCase):
             wait_mock.assert_not_called()
 
     def test_gpt_ab_pixel4_abl_backup_entry_lba_quirk(self) -> None:
-        assert hmb_mod is not None
+        assert bc_mod is not None
         # Pixel 4 ABL (c2f2-0.5-8906123) writes the backup GPT entry array at canonical
         # last_disk_lba - arr_sectors while leaving backup_hdr.partition_entry_lba == 2.
         for sector_size in (4096, 512):
@@ -2516,7 +2346,7 @@ class PosixMultiDeviceTests(unittest.TestCase):
                 # 1. Inspect-only succeeds without modifying disk.
                 with img.open("r+b") as fp:
                     self.assertEqual(
-                        hmb_mod.mark_gpt_ab_fd(fp.fileno(), slot=1, inspect_only=True, sector_size=sector_size, label="flame"),
+                        bc_mod.mark_gpt_ab_fd(fp.fileno(), slot=1, inspect_only=True, sector_size=sector_size, label="flame"),
                         0,
                     )
                 self.assertEqual(img.read_bytes(), bytes(disk))
@@ -2524,15 +2354,15 @@ class PosixMultiDeviceTests(unittest.TestCase):
                 # 2. Mutating mark-successful on slot b succeeds and updates BOTH primary and canonical backup arrays.
                 with img.open("r+b") as fp:
                     self.assertEqual(
-                        hmb_mod.mark_gpt_ab_fd(fp.fileno(), slot=1, inspect_only=False, sector_size=sector_size, label="flame"),
+                        bc_mod.mark_gpt_ab_fd(fp.fileno(), slot=1, inspect_only=False, sector_size=sector_size, label="flame"),
                         0,
                     )
                 updated = img.read_bytes()
                 pri_arr = updated[meta["pri_arr_off"] : meta["pri_arr_off"] + meta["arr_size"]]
                 bak_arr = updated[meta["bak_arr_off"] : meta["bak_arr_off"] + meta["arr_size"]]
                 self.assertEqual(pri_arr, bak_arr)
-                self.assertTrue(pri_arr[128 + 54] & hmb_mod.GPT_AB_FLAG_SUCCESSFUL)
-                self.assertTrue(pri_arr[54] & hmb_mod.GPT_AB_FLAG_SUCCESSFUL)
+                self.assertTrue(pri_arr[128 + 54] & bc_mod.GPT_AB_FLAG_SUCCESSFUL)
+                self.assertTrue(pri_arr[54] & bc_mod.GPT_AB_FLAG_SUCCESSFUL)
 
                 # 3. Boundary A crash recovery on Pixel 4 quirk layout (canonical backup array updated, backup header stale).
                 crash_a = bytearray(disk)
@@ -2540,11 +2370,11 @@ class PosixMultiDeviceTests(unittest.TestCase):
                 img.write_bytes(crash_a)
                 with img.open("r+b") as fp:
                     self.assertEqual(
-                        hmb_mod.mark_gpt_ab_fd(fp.fileno(), slot=1, inspect_only=True, sector_size=sector_size, label="flame"),
+                        bc_mod.mark_gpt_ab_fd(fp.fileno(), slot=1, inspect_only=True, sector_size=sector_size, label="flame"),
                         1,
                     )
                     self.assertEqual(
-                        hmb_mod.mark_gpt_ab_fd(fp.fileno(), slot=1, inspect_only=False, sector_size=sector_size, label="flame"),
+                        bc_mod.mark_gpt_ab_fd(fp.fileno(), slot=1, inspect_only=False, sector_size=sector_size, label="flame"),
                         0,
                     )
                 self.assertEqual(img.read_bytes(), updated)
@@ -2555,7 +2385,7 @@ class PosixMultiDeviceTests(unittest.TestCase):
                 img.write_bytes(corrupt_bak)
                 with img.open("r+b") as fp:
                     self.assertEqual(
-                        hmb_mod.mark_gpt_ab_fd(fp.fileno(), slot=1, inspect_only=False, sector_size=sector_size, label="flame"),
+                        bc_mod.mark_gpt_ab_fd(fp.fileno(), slot=1, inspect_only=False, sector_size=sector_size, label="flame"),
                         1,
                     )
                 self.assertEqual(img.read_bytes(), bytes(corrupt_bak))
@@ -2570,7 +2400,7 @@ class PosixMultiDeviceTests(unittest.TestCase):
                 img.write_bytes(bogus_lba)
                 with img.open("r+b") as fp:
                     self.assertEqual(
-                        hmb_mod.mark_gpt_ab_fd(fp.fileno(), slot=1, inspect_only=False, sector_size=sector_size, label="flame"),
+                        bc_mod.mark_gpt_ab_fd(fp.fileno(), slot=1, inspect_only=False, sector_size=sector_size, label="flame"),
                         1,
                     )
                 self.assertEqual(img.read_bytes(), bytes(bogus_lba))
@@ -2642,19 +2472,7 @@ class PosixMultiDeviceTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             td_path = pathlib.Path(td)
             fake_sys = td_path / "sys"
-            ps = fake_sys / "class" / "power_supply"
-            bat = ps / "bq27421-0"
-            chg = ps / "bq25890-charger-0"
-            bat.mkdir(parents=True)
-            chg.mkdir(parents=True)
-            (bat / "type").write_text("Battery\n", encoding="utf-8")
-            (bat / "capacity").write_text("62\n", encoding="utf-8")
-            (bat / "voltage_now").write_text("3950000\n", encoding="utf-8")
-            (bat / "status").write_text("Charging\n", encoding="utf-8")
-            (chg / "type").write_text("USB\n", encoding="utf-8")
-            (chg / "status").write_text("Charging\n", encoding="utf-8")
-            (chg / "voltage_now").write_text("3944000\n", encoding="utf-8")
-            (chg / "online").write_text("1\n", encoding="utf-8")
+            bat, chg = write_xun_power_supply_sysfs(fake_sys)
 
             dev_conf = td_path / "device.conf"
             dev_conf.write_text("DEVICE_CODENAME=xun\nCHARGE_LIMIT_ENABLED=1\n", encoding="utf-8")
@@ -3280,12 +3098,9 @@ class PortableHwStatusTests(unittest.TestCase):
             # AoC Context Hub USF bound
             usf = root / "sys" / "bus" / "aoc" / "devices" / "com.google.usf"
             usf.mkdir(parents=True)
-            if os.name == "posix":
-                aoc_drv = root / "sys" / "bus" / "aoc" / "drivers" / "aoc_chan"
-                aoc_drv.mkdir(parents=True)
-                os.symlink(aoc_drv, usf / "driver")
-            else:
-                (usf / "uevent").write_text("DRIVER=aoc_chan\n", encoding="utf-8")
+            aoc_drv = root / "sys" / "bus" / "aoc" / "drivers" / "aoc_chan"
+            aoc_drv.mkdir(parents=True)
+            os.symlink(aoc_drv, usf / "driver")
 
             # ZUFS storage
             z_q = root / "sys" / "block" / "sde" / "queue"
@@ -3376,61 +3191,17 @@ class PortableHwStatusTests(unittest.TestCase):
             (brcm_fw / "BTFW_B.hcd").write_bytes(b"\x01\x02\x03")
 
             sysfs = root / "sys"
-            tty_sysfs = sysfs / "class" / "tty"
-            tty_sysfs.mkdir(parents=True)
-            plat_drivers = sysfs / "bus" / "platform" / "drivers"
-            sb_drivers = sysfs / "bus" / "serial-base" / "drivers"
-            for drv in ("serial8250", "goog-dw-apb-uart"):
-                (plat_drivers / drv).mkdir(parents=True)
-            for drv in ("port", "ctrl"):
-                (sb_drivers / drv).mkdir(parents=True)
-
-            def _wire_serial_base(
-                tty_name: str,
-                plat_name: str,
-                port_idx: int,
-                *,
-                plat_driver: str | None,
-                of_compat: str | None = None,
-            ) -> pathlib.Path:
-                plat_dir = sysfs / "devices" / "platform" / plat_name
-                ctrl_dir = plat_dir / f"{plat_name}:0"
-                port_dir = ctrl_dir / f"{plat_name}:0.{port_idx}"
-                port_dir.mkdir(parents=True, exist_ok=True)
-                if plat_driver and not (plat_dir / "driver").exists():
-                    if os.name == "posix":
-                        os.symlink(plat_drivers / plat_driver, plat_dir / "driver")
-                    else:
-                        (plat_dir / "uevent").write_text(f"DRIVER={plat_driver}\n", encoding="utf-8")
-                if of_compat is not None:
-                    (plat_dir / "of_node").mkdir(exist_ok=True)
-                    (plat_dir / "of_node" / "compatible").write_bytes(of_compat.encode("utf-8") + b"\x00")
-                if os.name == "posix":
-                    if not (ctrl_dir / "driver").exists():
-                        os.symlink(sb_drivers / "ctrl", ctrl_dir / "driver")
-                    if not (port_dir / "driver").exists():
-                        os.symlink(sb_drivers / "port", port_dir / "driver")
-                else:
-                    (ctrl_dir / "uevent").write_text("DRIVER=ctrl\n", encoding="utf-8")
-                    (port_dir / "uevent").write_text("DRIVER=port\n", encoding="utf-8")
-                entry = tty_sysfs / tty_name
-                entry.mkdir(parents=True, exist_ok=True)
-                (entry / "type").write_text("4\n", encoding="utf-8")
-                if os.name == "posix":
-                    os.symlink(port_dir, entry / "device")
-                else:
-                    (entry / "device").symlink_to(port_dir)
-                return plat_dir
+            wire_serial_base = make_serial_base_tty_builder(sysfs)
 
             # Only plain serial8250 ports present -> must NOT be detected as BT UART.
-            _wire_serial_base("ttyS0", "serial8250", 0, plat_driver="serial8250")
-            _wire_serial_base("ttyS1", "serial8250", 1, plat_driver="serial8250")
-            _wire_serial_base("ttyS3", "serial8250", 2, plat_driver="serial8250")
+            wire_serial_base("ttyS0", "serial8250", 0, plat_driver="serial8250")
+            wire_serial_base("ttyS1", "serial8250", 1, plat_driver="serial8250")
+            wire_serial_base("ttyS3", "serial8250", 2, plat_driver="serial8250")
             rep_no_bt = hw_status_mod.collect_hardware_status(root)
             self.assertFalse(rep_no_bt["subsystems"]["bluetooth"]["ready"])
 
             # Live rango Linux 6.18 serial-base hierarchy for ttyS2 (goog-dw-apb-uart).
-            uart_plat = _wire_serial_base(
+            uart_plat, _ = wire_serial_base(
                 "ttyS2",
                 "3a322000.uart",
                 0,
@@ -3522,7 +3293,7 @@ class PortableHwStatusTests(unittest.TestCase):
             "samsung_dma_heap must remain blacklisted in Stage 1",
         )
 
-    def test_xun_device_profile_and_os_upgrade_registration(self) -> None:
+    def test_xun_device_profile_and_boot_ctl_registration(self) -> None:
         if os.name == "posix":
             res = subprocess.run(
                 [
@@ -3546,27 +3317,30 @@ class PortableHwStatusTests(unittest.TestCase):
                 "xun|sm6225|mainline|4|1|0|0|4744000.mmc||none|",
             )
 
-        # os-upgrade writes only boot + init_boot on xun: its ABL needs the stock vendor_boot and dtbo
-        os_upgrade_path = REPO_ROOT / "rootfs" / "overlay" / "usr" / "local" / "sbin" / "os-upgrade"
-        ou_loader = importlib.machinery.SourceFileLoader("headless_os_upgrade_xun", str(os_upgrade_path))
-        ou_spec = importlib.util.spec_from_file_location("headless_os_upgrade_xun", os_upgrade_path, loader=ou_loader)
-        assert ou_spec and ou_spec.loader
-        ou_mod = importlib.util.module_from_spec(ou_spec)
-        sys.modules[ou_spec.name] = ou_mod
-        ou_spec.loader.exec_module(ou_mod)
-        xun_prof = ou_mod._KNOWN_DEVICE_BOOT_PROFILES.get("xun")
-        self.assertEqual(
-            xun_prof,
-            (4, ("boot", "init_boot"), ()),
+        # boot-ctl writes only boot + init_boot on xun: its ABL needs the stock vendor_boot and dtbo
+        bc_ctl = load_script_module(
+            REPO_ROOT / "rootfs" / "overlay" / "usr" / "local" / "sbin" / "boot-ctl",
+            "headless_boot_ctl_xun",
         )
+        self.assertEqual(
+            bc_ctl._KNOWN_DEVICE_BOOT_PROFILES.get("xun"),
+            (4, ("boot", "init_boot"), (), False),
+        )
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            (root / "etc" / "headless-phone").mkdir(parents=True)
+            (root / "etc" / "headless-phone" / "device").write_text("xun\n", encoding="utf-8")
+            (root / "etc" / "headless-phone" / "device.conf").write_text("DEVICE_CODENAME=xun\n", encoding="utf-8")
+            dev_info = bc_ctl.read_device_info(bc_ctl.BootContext(root_dir=root, require_root=False, require_blkdev=False))
+            self.assertEqual(dev_info["boot_header_version"], "4")
+            self.assertEqual(dev_info["required_boot_partitions"], "boot,init_boot")
+            self.assertEqual(dev_info["requires_vendor_boot_modules"], "0")
 
         # Verify audio-ctl recognizes sm6225 AudioReach token
-        audio_ctl_path = REPO_ROOT / "rootfs" / "overlay" / "usr" / "local" / "bin" / "audio-ctl"
-        ac_loader = importlib.machinery.SourceFileLoader("headless_audio_ctl_xun", str(audio_ctl_path))
-        ac_spec = importlib.util.spec_from_file_location("headless_audio_ctl_xun", audio_ctl_path, loader=ac_loader)
-        assert ac_spec and ac_spec.loader
-        ac_mod = importlib.util.module_from_spec(ac_spec)
-        ac_spec.loader.exec_module(ac_mod)
+        ac_mod = load_script_module(
+            REPO_ROOT / "rootfs" / "overlay" / "usr" / "local" / "bin" / "audio-ctl",
+            "headless_audio_ctl_xun",
+        )
         self.assertIn("sm6225", ac_mod.QCOM_AUDIOREACH_TOKENS)
 
 

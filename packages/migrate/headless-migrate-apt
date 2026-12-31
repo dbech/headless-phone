@@ -35,8 +35,18 @@ EOF
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --repo-url) REPO_URL="${2:-}"; shift 2 ;;
-    --suite) SUITE="${2:-}"; shift 2 ;;
+    --repo-url)
+      if [[ $# -lt 2 || -z "${2:-}" ]]; then
+        echo "[headless-migrate-apt] ERROR: --repo-url requires a non-empty URL" >&2
+        exit 2
+      fi
+      REPO_URL="$2"; shift 2 ;;
+    --suite)
+      if [[ $# -lt 2 || -z "${2:-}" ]]; then
+        echo "[headless-migrate-apt] ERROR: --suite requires a non-empty Debian suite name" >&2
+        exit 2
+      fi
+      SUITE="$2"; shift 2 ;;
     --skip-kernel) SKIP_KERNEL="1"; shift ;;
     --dry-run) DRY_RUN="1"; shift ;;
     -y|--yes) ASSUME_YES="1"; shift ;;
@@ -50,72 +60,6 @@ REPO_URL="${REPO_URL%/}"
 if [[ "${DRY_RUN}" != "1" && "$(id -u)" -ne 0 ]]; then
   echo "[headless-migrate-apt] ERROR: must be run as root (re-run with sudo)" >&2
   exit 1
-fi
-
-_restore_missing_stashed_conffiles() {
-  python3 - <<'PY' || true
-import json, os, pathlib, shutil
-state = pathlib.Path("/var/lib/headless-phone")
-scopes = {
-    "device": {
-        "/etc/headless-phone/device",
-        "/etc/headless-phone/device.conf",
-        "/etc/headless-phone/bootctrl.conf",
-        "/etc/headless-phone/vendor.conf",
-    },
-    "system": {
-        "/etc/apt/sources.list.d/headless-phone.sources",
-        "/etc/apt/preferences.d/90-headless-phone",
-        "/etc/ssh/sshd_config.d/90-headless-phone.conf",
-        "/etc/cloud/cloud.cfg.d/90-headless-nocloud.cfg",
-    },
-}
-for scope, allowed in scopes.items():
-    mp = state / f"pre-apt-conffiles-{scope}.json"
-    if not mp.is_file():
-        continue
-    sdir = state / "pre-apt-conffiles" / scope
-    try:
-        saved = json.loads(mp.read_text(encoding="utf-8"))
-    except Exception:
-        continue
-    if not isinstance(saved, dict):
-        continue
-    for orig_abs, entry in saved.items():
-        if orig_abs not in allowed:
-            continue
-        if isinstance(entry, str):
-            sname = entry
-        elif isinstance(entry, dict):
-            sname = entry.get("stash")
-        else:
-            continue
-        if not isinstance(sname, str) or "/" in sname or sname in ("", ".", ".."):
-            continue
-        sp = sdir / sname
-        dp = pathlib.Path(orig_abs)
-        if sp.is_file() and not sp.is_symlink() and not dp.exists() and not dp.is_symlink():
-            dp.parent.mkdir(parents=True, exist_ok=True)
-            tmp = dp.parent / f".{dp.name}.{os.getpid()}.tmp"
-            shutil.copy2(sp, tmp)
-            with tmp.open("rb") as fh:
-                os.fsync(fh.fileno())
-            os.replace(tmp, dp)
-            try:
-                dfd = os.open(str(dp.parent), os.O_RDONLY)
-                try:
-                    os.fsync(dfd)
-                finally:
-                    os.close(dfd)
-            except OSError:
-                pass
-PY
-}
-
-# Recover any missing conffiles left behind by an interrupted pre-adoption stash
-# before reading /etc/headless-phone/device.
-if [[ "${DRY_RUN}" != "1" ]]; then
-  _restore_missing_stashed_conffiles
 fi
 
 DISTRO="debian"
@@ -155,7 +99,7 @@ if p.is_symlink() or not p.is_file():
 else:
     try:
         obj = json.loads(p.read_text(encoding="utf-8"))
-    except Exception:
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
         print("legacy")
     else:
         if isinstance(obj, dict) and obj.get("policy") == "inactive-ab" and "slot_policy" not in obj:
@@ -227,7 +171,6 @@ REPO_BACKUP_DIR="${TMP_DIR}/repo-backup"
 WAS_APT_SYNC_ENABLED="0"
 REPO_BACKUP_PATHS=(
   "/usr/share/keyrings/headless-phone.asc"
-  "/etc/apt/keyrings/headless-phone.asc"
   "/etc/apt/sources.list.d/headless-phone.sources"
   "/etc/apt/preferences.d/90-headless-phone"
   "/etc/headless-phone/apt/disabled"
@@ -292,19 +235,25 @@ _backup_repo_configs() {
 }
 
 _restore_repo_configs() {
-  local idx=0 p st
+  local idx=0 p st dir tmp
   for p in "${REPO_BACKUP_PATHS[@]}"; do
     st="$(cat "${REPO_BACKUP_DIR}/${idx}.state" 2>/dev/null || true)"
     if [[ "${st}" == "present" && ( -e "${REPO_BACKUP_DIR}/${idx}.bak" || -L "${REPO_BACKUP_DIR}/${idx}.bak" ) ]]; then
-      mkdir -p "$(dirname "${p}")"
-      rm -f "${p}"
-      cp -aT "${REPO_BACKUP_DIR}/${idx}.bak" "${p}" || true
+      dir="$(dirname "${p}")"
+      mkdir -p "${dir}"
+      tmp="$(mktemp "${dir}/.headless-restore.XXXXXX")"
+      if cp -aT "${REPO_BACKUP_DIR}/${idx}.bak" "${tmp}" && mv -fT "${tmp}" "${p}"; then
+        :
+      else
+        rm -f "${tmp}"
+        echo "[headless-migrate-apt] WARN: failed to restore backup for ${p}" >&2
+      fi
     elif [[ "${st}" == "absent" ]]; then
       if [[ "${p}" == "/usr/share/keyrings/headless-phone.asc" ]] && _is_system_pkg_present; then
         idx=$((idx + 1))
         continue
       fi
-      rm -f "${p}" || true
+      rm -f "${p}" || echo "[headless-migrate-apt] WARN: failed to remove ${p}" >&2
     fi
     idx=$((idx + 1))
   done
@@ -314,9 +263,6 @@ _restore_repo_configs() {
 }
 
 _cleanup_on_exit() {
-  if [[ "${APT_SUCCEEDED}" != "1" ]]; then
-    _restore_missing_stashed_conffiles
-  fi
   if [[ "${REPO_BACKUP_ACTIVE}" == "1" && "${APT_SUCCEEDED}" != "1" ]]; then
     if [[ "${PRE_SYSTEM_PRESENT}" != "1" ]] && _is_system_pkg_present; then
       echo "[headless-migrate-apt] NOTE: headless-phone-system is already unpacked/installed by dpkg; keeping the new APT repository configuration and signing key. Repair package state with \`sudo dpkg --configure -a\` (or \`sudo apt --fix-broken install\`), then re-run \`sudo headless-migrate-apt\` with your original options to ensure all migration packages are installed." >&2

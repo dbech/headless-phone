@@ -146,11 +146,6 @@ def resolve_test_targets(targets: list[str], *, tests_dir: pathlib.Path) -> list
     return resolved
 
 
-def resolve_test_modules(targets: list[str], *, tests_dir: pathlib.Path) -> list[str]:
-    """Resolve CLI test paths or module names into dotted `tests.<mod>` names."""
-    return [t.name for t in resolve_test_targets(targets, tests_dir=tests_dir)]
-
-
 def _load_module_from_target(target: ModuleTarget, tests_root: pathlib.Path):
     """Load `target.path` directly so installed third-party `tests` packages cannot shadow repo tests."""
     parent_dir = str(tests_root.parent)
@@ -222,6 +217,12 @@ def _format_status(r: ModuleResult, fail_on_skip: bool) -> str:
     return "OK"
 
 
+def _print_verbose_result(r: ModuleResult, fail_on_skip: bool) -> None:
+    status = _format_status(r, fail_on_skip)
+    skip_note = f", {len(r.skipped)} skipped" if r.skipped else ""
+    print(f"[{status}] {r.module} ({r.tests_run} tests{skip_note}, {r.duration_s:.2f}s)", flush=True)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Run headless-phone Python unit tests in parallel.")
     parser.add_argument("targets", nargs="*", help="Optional test files, directories, or module names")
@@ -272,9 +273,7 @@ def main(argv: list[str] | None = None) -> int:
             r = _run_module_worker(target, tests_root, capture_output=capture_output, parallel=False)
             results.append(r)
             if args.verbose:
-                status = _format_status(r, args.fail_on_skip)
-                skip_note = f", {len(r.skipped)} skipped" if r.skipped else ""
-                print(f"[{status}] {r.module} ({r.tests_run} tests{skip_note}, {r.duration_s:.2f}s)", flush=True)
+                _print_verbose_result(r, args.fail_on_skip)
     else:
         with concurrent.futures.ProcessPoolExecutor(max_workers=workers) as pool:
             fut_map = {
@@ -300,9 +299,7 @@ def main(argv: list[str] | None = None) -> int:
                     )
                 results.append(r)
                 if args.verbose:
-                    status = _format_status(r, args.fail_on_skip)
-                    skip_note = f", {len(r.skipped)} skipped" if r.skipped else ""
-                    print(f"[{status}] {r.module} ({r.tests_run} tests{skip_note}, {r.duration_s:.2f}s)", flush=True)
+                    _print_verbose_result(r, args.fail_on_skip)
 
     wall_s = time.perf_counter() - t_wall0
     cpu_sum_s = sum(r.duration_s for r in results)

@@ -214,6 +214,9 @@ start:
 	mov	x1, #4
 	bl	bar
 
+	msr	daifset, #0xf		/* arm64 Linux boot protocol: mask D, A, I, F */
+	isb
+
 	mov	x0, x25			/* our DTB */
 	mov	x1, xzr
 	mov	x2, xzr

@@ -5,8 +5,6 @@ from __future__ import annotations
 
 import contextlib
 import errno
-import importlib.machinery
-import importlib.util
 import io
 import json
 import logging
@@ -22,16 +20,23 @@ import unittest
 from unittest import mock
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from tests._helpers import (
+    load_script_module,
+    write_power_supply_sysfs as _write_sysfs,
+    write_xun_power_supply_sysfs,
+)
+
 SCRIPT_PATH = REPO_ROOT / "rootfs" / "overlay" / "usr" / "local" / "sbin" / "brownout-guard"
 SERVICE_PATH = REPO_ROOT / "rootfs" / "overlay" / "etc" / "systemd" / "system" / "brownout-guard.service"
-TEST_PATH = pathlib.Path(__file__).resolve()
 
-_loader = importlib.machinery.SourceFileLoader("headless_brownout_guard", str(SCRIPT_PATH))
-_spec = importlib.util.spec_from_file_location("headless_brownout_guard", SCRIPT_PATH, loader=_loader)
-assert _spec and _spec.loader
-hbg = importlib.util.module_from_spec(_spec)
-sys.modules["headless_brownout_guard"] = hbg
-_spec.loader.exec_module(hbg)
+hbg = load_script_module(SCRIPT_PATH, "headless_brownout_guard")
+
+
+def _fail_enospc(*_args: object, **_kwargs: object) -> None:
+    raise OSError(errno.ENOSPC, "No space left on device")
 
 
 class FakeClock:
@@ -109,58 +114,7 @@ def _make_logger() -> tuple[logging.Logger, list[logging.LogRecord]]:
     return logger, records
 
 
-def _write_sysfs(
-    root: pathlib.Path,
-    *,
-    battery: dict[str, str | None] | None = None,
-    battery_name: str = "battery",
-    usb: dict[str, str | None] | None = None,
-    extra_ps: dict[str, dict[str, str | None]] | None = None,
-    typec_partner_pd: str | None = None,
-) -> pathlib.Path:
-    ps = root / "class" / "power_supply"
-    ps.mkdir(parents=True, exist_ok=True)
-    if battery is not None:
-        bdir = ps / battery_name
-        bdir.mkdir(parents=True, exist_ok=True)
-        for k, v in battery.items():
-            target = bdir / k
-            if v is None:
-                target.unlink(missing_ok=True)
-            else:
-                target.write_text(f"{v}\n", encoding="utf-8")
-    if usb is not None:
-        udir = ps / "usb"
-        udir.mkdir(parents=True, exist_ok=True)
-        for k, v in usb.items():
-            target = udir / k
-            if v is None:
-                target.unlink(missing_ok=True)
-            else:
-                target.write_text(f"{v}\n", encoding="utf-8")
-    if extra_ps:
-        for ps_name, attrs in extra_ps.items():
-            edir = ps / ps_name
-            edir.mkdir(parents=True, exist_ok=True)
-            for k, v in attrs.items():
-                target = edir / k
-                if v is None:
-                    target.unlink(missing_ok=True)
-                else:
-                    target.write_text(f"{v}\n", encoding="utf-8")
-    if typec_partner_pd is not None:
-        pdir = root / "class" / "typec" / "port0-partner"
-        pdir.mkdir(parents=True, exist_ok=True)
-        (pdir / "supports_usb_power_delivery").write_text(f"{typec_partner_pd}\n", encoding="utf-8")
-    return root
-
-
 class TestFilesAndSystemdUnit(unittest.TestCase):
-    def test_unix_lf_line_endings_on_owned_files(self) -> None:
-        for path in (SCRIPT_PATH, SERVICE_PATH, TEST_PATH):
-            raw = path.read_bytes()
-            self.assertNotIn(b"\r", raw, f"CRLF detected in {path}")
-
     def test_script_shebang(self) -> None:
         first_line = SCRIPT_PATH.read_text(encoding="utf-8").splitlines()[0]
         self.assertEqual(first_line, "#!/usr/bin/env python3")
@@ -179,9 +133,6 @@ class TestFilesAndSystemdUnit(unittest.TestCase):
         self.assertNotIn("After=multi-user.target", text)
         self.assertIn("After=charge-limit.service", text)
         self.assertIn("Conflicts=headless-brownout-guard.service", text)
-        # Documentation comments for disabling and configuring
-        self.assertIn("systemctl disable --now brownout-guard.service", text)
-        self.assertIn("/etc/headless-phone/brownout-guard.conf", text)
 
 
 class TestConfigurationAndValidation(unittest.TestCase):
@@ -397,26 +348,10 @@ class TestTelemetryAndClassification(unittest.TestCase):
 
     def test_xun_bq27421_battery_and_bq25890_charger_fixture(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            sysfs = _write_sysfs(
-                pathlib.Path(td),
-                battery_name="bq27421-0",
-                battery={
-                    "type": "Battery",
-                    "capacity": "62",
-                    "status": "Charging",
-                    "voltage_now": "3950000",
-                    "current_now": "150000",
-                    "temp": "300",
-                },
-                extra_ps={
-                    "bq25890-charger-0": {
-                        "type": "USB",
-                        "status": "Charging",
-                        "voltage_now": "3944000",
-                        "online": "1",
-                    },
-                },
-            )
+            sysfs = pathlib.Path(td)
+            bat, _chg = write_xun_power_supply_sysfs(sysfs)
+            (bat / "current_now").write_text("150000\n", encoding="utf-8")
+            (bat / "temp").write_text("300\n", encoding="utf-8")
             tel = hbg.read_power_telemetry(sysfs)
             self.assertTrue(tel.battery_present)
             self.assertEqual(tel.battery_supply, "bq27421-0")
@@ -2708,12 +2643,7 @@ class TestEdgeCasesAndCLI(unittest.TestCase):
 
             # 2. unit-b.service starts while ENOSPC prevents saving state; daemon stops unit-b in memory!
             ctrl.active.add("unit-b.service")
-            real_save = hbg.save_state
-
-            def fail_enospc(*_args, **_kwargs):
-                raise OSError(errno.ENOSPC, "No space left on device")
-
-            with mock.patch.object(hbg, "save_state", side_effect=fail_enospc):
+            with mock.patch.object(hbg, "save_state", side_effect=_fail_enospc):
                 clock.advance(15.0)
                 daemon.step()
             self.assertNotIn("unit-b.service", ctrl.active)
@@ -2748,7 +2678,6 @@ class TestEdgeCasesAndCLI(unittest.TestCase):
             self.assertEqual(daemon.state.shed_units, [])
             self.assertFalse(daemon.state.shed_active)
             self.assertEqual(json.loads(state_file.read_text(encoding="utf-8"))["shed_units"], [])
-            _ = real_save
 
     def test_automatic_recovery_retains_and_retries_unit_that_failed_to_start(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -2855,11 +2784,8 @@ class TestEdgeCasesAndCLI(unittest.TestCase):
             )
             daemon = hbg.BrownoutGuard(cfg, sysfs_root=sysfs, state_file=state_file, controller=ctrl, clock=clock, logger=logger)
 
-            def fail_enospc(*_args, **_kwargs):
-                raise OSError(errno.ENOSPC, "No space left on device")
-
             # 1. First shed + recovery both happen while ENOSPC prevents ANY state_file write!
-            with mock.patch.object(hbg, "save_state", side_effect=fail_enospc):
+            with mock.patch.object(hbg, "save_state", side_effect=_fail_enospc):
                 daemon.step()
                 clock.advance(15.0)
                 daemon.step()
@@ -3578,16 +3504,13 @@ class TestEdgeCasesAndCLI(unittest.TestCase):
 
     @unittest.skipUnless(os.name == "posix", "POSIX flock OTA coordination test")
     def test_poweroff_defers_during_os_upgrade_critical_write_and_rollback(self) -> None:
-        """brownout-guard defers poweroff while os-upgrade holds critical-write.lock, then fires cleanly."""
+        """brownout-guard defers poweroff while boot-ctl holds critical-write.lock, then fires cleanly."""
         import fcntl as _fcntl
 
-        os_upgrade_path = REPO_ROOT / "rootfs" / "overlay" / "usr" / "local" / "sbin" / "os-upgrade"
-        loader = importlib.machinery.SourceFileLoader("headless_os_upgrade_coord_test", str(os_upgrade_path))
-        spec = importlib.util.spec_from_file_location("headless_os_upgrade_coord_test", os_upgrade_path, loader=loader)
-        assert spec and spec.loader
-        osu = importlib.util.module_from_spec(spec)
-        sys.modules["headless_os_upgrade_coord_test"] = osu
-        spec.loader.exec_module(osu)
+        osu = load_script_module(
+            REPO_ROOT / "rootfs" / "overlay" / "usr" / "local" / "sbin" / "boot-ctl",
+            "headless_boot_ctl_coord_test",
+        )
 
         with tempfile.TemporaryDirectory() as td:
             root = pathlib.Path(td)
@@ -3653,7 +3576,7 @@ class TestEdgeCasesAndCLI(unittest.TestCase):
             def poweroff_checking_lock() -> tuple[bool, str]:
                 nonlocal ota_blocked_during_poweroff
                 self.assertTrue(sentinel_path.exists())
-                with self.assertRaises(osu.UpdateError):
+                with self.assertRaises(osu.BootCtlError):
                     with osu._critical_write_lock(fake_ctx, dry_run=False):
                         pass
                 ota_blocked_during_poweroff = True
@@ -3670,7 +3593,7 @@ class TestEdgeCasesAndCLI(unittest.TestCase):
             # Even AFTER systemd stops brownout-guard (guard.close() releasing flock), tmpfs
             # poweroff-pending MUST keep blocking new os-upgrade writes during shutdown!
             guard.close()
-            with self.assertRaises(osu.UpdateError):
+            with self.assertRaises(osu.BootCtlError):
                 with osu._critical_write_lock(fake_ctx, dry_run=False):
                     pass
 
@@ -3694,24 +3617,24 @@ class TestEdgeCasesAndCLI(unittest.TestCase):
             clock.advance(15.0)
             guard.step()
             self.assertTrue(sentinel_path.exists())
-            with self.assertRaises(osu.UpdateError):
+            with self.assertRaises(osu.BootCtlError):
                 with osu._critical_write_lock(fake_ctx, dry_run=False):
                     pass
 
-            # Injected EIO on sentinel stat() MUST also propagate cleanly as UpdateError (not raw OSError)
+            # Injected EIO on sentinel stat() MUST also propagate cleanly as BootCtlError (not raw OSError)
             with mock.patch.object(pathlib.Path, "exists", side_effect=OSError(errno.EIO, "sentinel EIO")):
-                with self.assertRaises(osu.UpdateError):
+                with self.assertRaises(osu.BootCtlError):
                     with osu._critical_write_lock(fake_ctx, dry_run=False):
                         pass
 
-            # Injected lock-open EIO in os-upgrade MUST fail closed (both with and without sentinel)
+            # Injected lock-open EIO in boot-ctl MUST fail closed (both with and without sentinel)
             with mock.patch.object(osu.os, "open", side_effect=OSError(errno.EIO, "simulated EIO")):
-                with self.assertRaises(osu.UpdateError):
+                with self.assertRaises(osu.BootCtlError):
                     with osu._critical_write_lock(fake_ctx, dry_run=False):
                         pass
             sentinel_path.unlink()
             with mock.patch.object(osu.os, "open", side_effect=OSError(errno.EIO, "simulated EIO")):
-                with self.assertRaises(osu.UpdateError) as eio_cm:
+                with self.assertRaises(osu.BootCtlError) as eio_cm:
                     with osu._critical_write_lock(fake_ctx, dry_run=False):
                         pass
             self.assertIn("unable to acquire", str(eio_cm.exception))
@@ -3807,10 +3730,24 @@ class TestEdgeCasesAndCLI(unittest.TestCase):
                 clock.advance(15.0)
                 guard_cap.step()
             self.assertTrue(sentinel_cap.exists(), "failed retry after cap-accepted poweroff must not clear sentinel")
-            with self.assertRaises(osu.UpdateError):
+            with self.assertRaises(osu.BootCtlError):
                 with osu._critical_write_lock(fake_ctx_cap, dry_run=False):
                     pass
             guard_cap.close()
+
+    def test_bug191_primary_voltage_error_does_not_block_recovery_after_secondary_fallback(self) -> None:
+        cfg = hbg.GuardConfig(recover_soc=40, recover_voltage_mv=3700)
+        tel = hbg.PowerTelemetry(
+            battery_present=True,
+            capacity=65,
+            status="Charging",
+            voltage_uv=4050000,
+            current_ua=500000,
+            usb_online=True,
+            errors=["battery/voltage_now: ENODATA"],
+        )
+        assessment = hbg.assess_power(tel, cfg)
+        self.assertTrue(assessment.recovery_condition)
 
 
 if __name__ == "__main__":

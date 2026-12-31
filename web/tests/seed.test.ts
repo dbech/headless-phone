@@ -210,7 +210,16 @@ describe("Arch first boot", () => {
       expect(script).toContain('bash "${TMP_DIR}/examples/kde-desktop/setup.sh" --user operator ' +
         (autologin ? "--autologin" : "--no-autologin"));
       expect(script.indexOf('touch "$STAMP"')).toBeGreaterThan(script.indexOf("setup.sh"));
-      expect(spawnSync("bash", ["-n"], { input: script }).status).toBe(0);
+      // BUG233: KDE bootstrap waits up to 120s for DNS/HTTPS reachability and serializes via flock
+      const setupInvoke = 'bash "${TMP_DIR}/examples/kde-desktop/setup.sh"';
+      expect(script).toContain("https://github.com");
+      expect(script.indexOf("flock -w 600 9")).toBeGreaterThan(script.indexOf("sha256sum -c -"));
+      expect(script.indexOf("flock -w 600 9")).toBeLessThan(script.indexOf(setupInvoke));
+      expect(script.lastIndexOf("flock -u 9")).toBeGreaterThan(script.indexOf(setupInvoke));
+      expect(script).toContain("systemctl disable kde-desktop-bootstrap.timer");
+      if (process.platform !== "win32") {
+        expect(spawnSync("bash", ["-n"], { input: script }).status).toBe(0);
+      }
       expect(files.get("/etc/systemd/system/kde-desktop-bootstrap.service")).toContain("ssh.service sshd.service");
       expect(files.get("/etc/systemd/system/kde-desktop-bootstrap.timer")).toContain("!/var/lib/headless-phone/kde-desktop-bootstrap-done");
       expect(data).toContain("enable --now --no-block kde-desktop-bootstrap.timer");
@@ -686,7 +695,7 @@ describe("cloud-init NoCloud seed generation (tools/mkconfig.py parity + extensi
     cfg.wifiMode = "ap";
     cfg.wifiSsid = "RavenHotspot";
     cfg.wifiSecurity = "wpa2";
-    cfg.wifiPsk = "super#secret\\123";
+    cfg.wifiPsk = "super#secret!123";
     cfg.wifiCountry = "US";
 
     const v = validateHeadlessConfig(cfg);
@@ -708,7 +717,7 @@ describe("cloud-init NoCloud seed generation (tools/mkconfig.py parity + extensi
     expect(ud).toContain("frequency=2437");
     expect(ud).toContain("key_mgmt=WPA-PSK SAE");
     expect(ud).toContain("ieee80211w=1");
-    expect(ud).toContain('psk="super#secret\\123"');
+    expect(ud).toContain('psk="super#secret!123"');
 
     expect(ud).toContain('path: "/etc/systemd/network/05-headless-wifi-ap.network"');
     expect(ud).toContain("RequiredForOnline=no");
@@ -791,6 +800,10 @@ describe("cloud-init NoCloud seed generation (tools/mkconfig.py parity + extensi
     expect(validateHeadlessConfig(badQuote).valid).toBe(false);
     expect(validateHeadlessConfig(badQuote).errors.some((e) => e.includes("double quotes"))).toBe(true);
 
+    const badBackslash = { ...cfg, wifiPsk: "bad\\pass123" };
+    expect(validateHeadlessConfig(badBackslash).valid).toBe(false);
+    expect(validateHeadlessConfig(badBackslash).errors.some((e) => e.includes("backslashes"))).toBe(true);
+
     const badNetAddr = { ...cfg, wifiApIpCidr: "10.42.0.0/24" };
     expect(validateHeadlessConfig(badNetAddr).valid).toBe(false);
 
@@ -856,7 +869,6 @@ describe("cloud-init NoCloud seed generation (tools/mkconfig.py parity + extensi
       customize: true,
       vbmetaMode: "auto",
       includeUserdata: true,
-      avbHashFooter: false,
     });
     expect(autoCli).toContain("set -euo pipefail");
     expect(autoCli).toContain('BOOT_DIR="$(mktemp -d "./boot-raven-XXXXXX")"\ntar --zstd -xf headless-phone-boot-raven.tar.zst -C "$BOOT_DIR"/');
@@ -878,7 +890,6 @@ describe("cloud-init NoCloud seed generation (tools/mkconfig.py parity + extensi
       customize: true,
       vbmetaMode: "custom",
       includeUserdata: true,
-      avbHashFooter: false,
     });
     expect(customFallback).not.toContain("avb_footer.py");
     expect(customFallback).toContain("--vbmeta path/to/stock-vbmeta.img");
@@ -890,7 +901,6 @@ describe("cloud-init NoCloud seed generation (tools/mkconfig.py parity + extensi
       vbmetaMode: "custom",
       customVbmetaFileName: "grapheneos-raven vbmeta.img",
       includeUserdata: true,
-      avbHashFooter: false,
     });
     expect(customNamed).not.toContain("avb_footer.py");
     expect(customNamed).toContain("--vbmeta 'grapheneos-raven vbmeta.img'");
@@ -902,7 +912,6 @@ describe("cloud-init NoCloud seed generation (tools/mkconfig.py parity + extensi
       customize: false,
       vbmetaMode: "skip",
       includeUserdata: false,
-      avbHashFooter: false,
     });
     expect(skipCli).not.toContain("avb_footer.py");
     expect(skipCli).not.toContain("--vbmeta");
@@ -915,7 +924,6 @@ describe("cloud-init NoCloud seed generation (tools/mkconfig.py parity + extensi
       customize: false,
       vbmetaMode: "auto",
       includeUserdata: true,
-      avbHashFooter: true,
     });
     expect(autoCli).toContain("headless-phone-boot-pdx223.tar.zst");
     expect(autoCli).toContain("zstd -d userdata-pdx223.simg.zst");
@@ -932,7 +940,6 @@ describe("cloud-init NoCloud seed generation (tools/mkconfig.py parity + extensi
       vbmetaMode: "custom",
       customVbmetaFileName: "sony-xq-ct72-vbmeta.img",
       includeUserdata: true,
-      avbHashFooter: true,
     });
     expect(customCli).not.toContain("avb_footer.py");
     expect(customCli).toContain("--vbmeta sony-xq-ct72-vbmeta.img");
@@ -943,7 +950,6 @@ describe("cloud-init NoCloud seed generation (tools/mkconfig.py parity + extensi
       customize: false,
       vbmetaMode: "skip",
       includeUserdata: false,
-      avbHashFooter: true,
     });
     expect(skipCli).not.toContain("avb_footer.py");
     expect(skipCli).not.toContain("--vbmeta");
@@ -957,7 +963,7 @@ describe("cloud-init NoCloud seed generation (tools/mkconfig.py parity + extensi
       customize: false,
       vbmetaMode: "custom",
       includeUserdata: true,
-      vbmetaFileName: "my stock vbmeta.img",
+      customVbmetaFileName: "my stock vbmeta.img",
     });
     expect(releaseCustomVbmeta).toContain("--vbmeta 'my stock vbmeta.img'");
     expect(releaseCustomVbmeta).not.toContain("path/to/stock-vbmeta.img");
@@ -987,7 +993,7 @@ describe("cloud-init NoCloud seed generation (tools/mkconfig.py parity + extensi
     expect(localBundleCli).toContain("WARNING: local boot bundle is missing SHA256SUMS.txt");
     expect(localBundleCli).toContain('--boot-dir "$BOOT_DIR"');
     expect(localBundleCli).toContain(
-      `TARGET_FILE="$f" awk '{ h=substr($0, 1, 64); s=substr($0, 65, 2); n=substr($0, 67); f=ENVIRON["TARGET_FILE"]; if (length(h) == 64 && h ~ /^[0-9a-fA-F]+$/ && (s == "  " || s == " *") && (n == f || n == "./" f)) ok=1 } END { exit !ok }' SHA256SUMS.txt || { echo "ERROR: missing SHA-256 digest for $f in SHA256SUMS.txt" >&2; exit 1; }`
+      `TARGET_FILE="$f" awk '{ sub(/\\r$/, ""); h=substr($0, 1, 64); s=substr($0, 65, 2); n=substr($0, 67); f=ENVIRON["TARGET_FILE"]; if (length(h) == 64 && h ~ /^[0-9a-fA-F]+$/ && (s == "  " || s == " *") && (n == f || n == "./" f)) ok=1 } END { exit !ok }' SHA256SUMS.txt || { echo "ERROR: missing SHA-256 digest for $f in SHA256SUMS.txt" >&2; exit 1; }`
     );
     expect(localBundleCli).toContain("sha256sum -c SHA256SUMS.txt");
     expect(localBundleCli).toContain("zstd -d my-rango-rootfs.simg.zst");

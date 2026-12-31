@@ -22,6 +22,8 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "${HERE}/../.." && pwd)"
 # shellcheck source=../build.sh
 source "${REPO_ROOT}/rootfs/build.sh"
+# shellcheck source=../../packages/_pkg_common.sh
+source "${REPO_ROOT}/packages/_pkg_common.sh"
 
 usage() {
   echo "Usage: rootfs/debian/build.sh <device>"
@@ -57,8 +59,17 @@ DEVICE_DEB_PATH="${DEVICE_DEB_PATH:-}"
 KERNEL_DEB_DIR="${KERNEL_DEB_DIR:-}"
 APT_REPO_URL="${APT_REPO_URL:-${APT_REPO_URL_DEFAULT:-https://repo.headless-phone.funnyhat.club/apt}}"
 
+if ! [[ "${DEFAULT_USER}" =~ ^[a-z_][a-z0-9_-]{0,31}$ && "${DEFAULT_USER}" != "root" ]]; then
+  echo "ERROR: invalid DEFAULT_USER '${DEFAULT_USER}'" >&2
+  exit 1
+fi
+if [[ "${DEFAULT_PASS}" == *$'\n'* || "${DEFAULT_PASS}" == *$'\r'* ]]; then
+  echo "ERROR: invalid DEFAULT_PASS (must not contain CR or LF)" >&2
+  exit 1
+fi
+
 # Resolve a deterministic, Debian-valid package version for headless-phone-{system,device,kernel}.
-DEB_VERSION="$(resolve_headless_pkg_version)"
+DEB_VERSION="$(resolve_headless_pkg_version "${REPO_ROOT}")"
 
 if [[ "${BOOTSTRAP_MODE}" == "auto" ]]; then
   if [[ "$(id -u)" -eq 0 ]]; then
@@ -89,10 +100,11 @@ if [[ "${HOST_ARCH}" != "aarch64" ]]; then
   fi
 fi
 
-MODULES_TAR="$(find "${OUT_DIR}/boot" -maxdepth 1 -name 'modules-*.tar.zst' -print -quit 2>/dev/null || true)"
-if [[ -z "${MODULES_TAR}" ]]; then
-  echo "ERROR: modules archive not found under ${OUT_DIR}/boot (run initramfs/build.sh first)" >&2
-  exit 1
+if [[ -z "${KERNEL_DEB_DIR}" ]]; then
+  if [[ -z "$(find "${OUT_DIR}/boot" -maxdepth 1 -name 'modules-*.tar.zst' -print -quit 2>/dev/null || true)" ]]; then
+    echo "ERROR: modules archive not found under ${OUT_DIR}/boot (run initramfs/build.sh first)" >&2
+    exit 1
+  fi
 fi
 
 rm -rf "${ROOTFS_OUT}"
@@ -285,7 +297,7 @@ chmod 0644 "${ROOTFS_OUT}/debs/SHA256SUMS.txt"
 PKG_CSV="$(IFS=,; echo "${PACKAGES[*]}")"
 
 echo "=== Bootstrapping Debian ${DEBIAN_SUITE} (arm64, mode=${BOOTSTRAP_MODE}, docker=${INSTALL_DOCKER}) for ${DEVICE} ==="
-mmdebstrap \
+HEADLESS_DEFAULT_PASS="${DEFAULT_PASS}" mmdebstrap \
   --mode="${BOOTSTRAP_MODE}" \
   --architectures=arm64 \
   --variant=minbase \
@@ -294,8 +306,8 @@ mmdebstrap \
   --customize-hook="install -d -m 0755 \"\$1/etc/headless-phone\" && install -m 0644 '${CONF_STAGE}/distro' \"\$1/etc/headless-phone/distro\" && install -m 0644 '${CONF_STAGE}/factory-user' \"\$1/etc/headless-phone/factory-user\"" \
   --customize-hook="printf '%s\n' 'headless-phone' > \"\$1/etc/hostname\"" \
   --customize-hook="chroot \"\$1\" sh -c 'for g in plugdev kvm audio video render; do getent group \"\$g\" >/dev/null || groupadd -r \"\$g\"; done; useradd -m -s /bin/bash -G ${USER_GROUPS} \"${DEFAULT_USER}\"'" \
-  --customize-hook="printf '%s:%s\n' '${DEFAULT_USER}' '${DEFAULT_PASS}' | chroot \"\$1\" chpasswd" \
-  --customize-hook="printf '%s ALL=(ALL) NOPASSWD:ALL\n' '${DEFAULT_USER}' > \"\$1/etc/sudoers.d/90-headless-phone\" && chmod 0440 \"\$1/etc/sudoers.d/90-headless-phone\"" \
+  --customize-hook="printf '%s:%s\n' '${DEFAULT_USER}' \"\${HEADLESS_DEFAULT_PASS}\" | chroot \"\$1\" chpasswd" \
+  --customize-hook="printf '%s ALL=(ALL:ALL) NOPASSWD:ALL\n' '${DEFAULT_USER}' > \"\$1/etc/sudoers.d/90-headless-phone\" && chmod 0440 \"\$1/etc/sudoers.d/90-headless-phone\"" \
   --customize-hook="chroot \"\$1\" passwd -l root" \
   --customize-hook="install -d -m 0755 \"\$1/tmp/headless-debs\" && cp '${DEB_STAGE}/'*.deb \"\$1/tmp/headless-debs/\" && chroot \"\$1\" sh -c 'HEADLESS_SKIP_BOOT_FLASH=1 exec dpkg -i /tmp/headless-debs/*.deb' && rm -rf \"\$1/tmp/headless-debs\"" \
   --customize-hook="audit_out=\"\$(chroot \"\$1\" dpkg --audit)\" && test -z \"\${audit_out}\"" \
