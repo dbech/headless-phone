@@ -3,7 +3,15 @@ import { autoBootctrlMinReleaseLabel } from "../config/schema";
 import { describeWebUsbError, type WebUsbFastbootClient } from "../fastboot/client";
 import type { SlotName } from "../fastboot/guardrails";
 import { getPreflightBlockingErrorsForSlot, runFastbootPreflight, type PreflightReport } from "../fastboot/preflight";
-import { DISTRO_LABELS, getEffectiveVerificationStatus, isExperimentalArchInstall, matchesDeviceProduct, type DeviceProfile, type Distro } from "../types/devices";
+import {
+  DEFAULT_DISTRO,
+  DISTRO_LABELS,
+  getEffectiveVerificationStatus,
+  isExperimentalDistroInstall,
+  matchesDeviceProduct,
+  type DeviceProfile,
+  type Distro,
+} from "../types/devices";
 import type { BrowserEnvironment } from "./Environment";
 import { Check, Disclosure, Notice, StepTitle, cx } from "./ui";
 
@@ -53,7 +61,7 @@ export function ConnectStep({
   needsBootloaderGate,
   needsVbmetaGate,
   needsExperimentalGate,
-  distro = "debian",
+  distro = DEFAULT_DISTRO,
   autoBootctrlSupport,
   selectedReleaseTag,
   gatesSatisfied,
@@ -484,19 +492,19 @@ export function ConnectStep({
                 )}
                 {needsExperimentalGate && (
                   <Check checked={experimentalDeviceAcked} onChange={onExperimentalDeviceAckedChange}>
-                    {isExperimentalArchInstall(device, distro, !includeUserdata) && device.verificationStatus === "verified" ? (
+                    {isExperimentalDistroInstall(device, distro, !includeUserdata) && device.verificationStatus === "verified" ? (
                       <>
                         {DISTRO_LABELS[distro]} is experimental on {device.name} (<code>{device.codename}</code>) and
                         ships with automatic boot-success marking disabled (<code>BOOTCTRL_BACKEND=none</code>). Reboots
                         will count down slot retries until marked successful manually. I accept the risks of installing
                         an unverified OS.
                       </>
-                    ) : !includeUserdata && distro === "arch" && getEffectiveVerificationStatus(device, distro) === "experimental" && device.verificationStatus === "verified" ? (
+                    ) : !includeUserdata && distro !== DEFAULT_DISTRO && getEffectiveVerificationStatus(device, distro) === "experimental" && device.verificationStatus === "verified" ? (
                       <>
                         Boot-only updates only the shared boot images on {device.name} (<code>{device.codename}</code>)
                         and keeps the existing rootfs in place. {DISTRO_LABELS[distro]} is experimental on this device
-                        and ships with <code>BOOTCTRL_BACKEND=none</code>; if the installed rootfs is Arch Linux ARM,
-                        reboots will count down slot retries until marked successful manually.
+                        and ships with <code>BOOTCTRL_BACKEND=none</code>; if the installed rootfs is{" "}
+                        {DISTRO_LABELS[distro]}, reboots will count down slot retries until marked successful manually.
                       </>
                     ) : (
                       <>

@@ -12,8 +12,10 @@
  */
 
 import {
+  DEFAULT_DISTRO,
+  DISTRO_LABELS,
   getAcceptedFastbootProducts,
-  isExperimentalArchInstall,
+  isExperimentalDistroInstall,
   matchesDeviceProduct,
   type DeviceProfile,
   type Distro,
@@ -137,9 +139,9 @@ export function requiredBootPartitionsForSlot(
 
 export function evaluatePreflight(input: PreflightEvalInput): PreflightReport {
   const { device } = input;
-  const effectiveDistro: Distro = input.distro ?? "debian";
+  const effectiveDistro: Distro = input.distro ?? DEFAULT_DISTRO;
   const effectiveBootOnly = Boolean(input.bootOnly);
-  const experimentalArchRootfs = isExperimentalArchInstall(device, effectiveDistro, effectiveBootOnly);
+  const experimentalDistroRootfs = isExperimentalDistroInstall(device, effectiveDistro, effectiveBootOnly);
   const baseBlockingErrors: string[] = [];
   const warnings: string[] = [];
   const product = input.product.trim();
@@ -236,9 +238,9 @@ export function evaluatePreflight(input: PreflightEvalInput): PreflightReport {
         `${slotDesc} bootloader (${input.versionBootloader || "unknown"}) isn't on the tested list (${device.allowedBootloaders.join(", ")}). If the installed slot boots an untested bootloader, automatic boot-success marking won't run and the phone may fail to boot or roll back after a few reboots. Update to a supported firmware version (or verify the target slot's bootloader) and reconnect to re-check before installing.`
       );
     }
-    if (experimentalArchRootfs && device.verificationStatus === "verified") {
+    if (experimentalDistroRootfs && device.verificationStatus === "verified") {
       warnings.push(
-        `Arch Linux ARM on ${device.name} (${device.codename}) is experimental and ships with automatic boot-success marking disabled (BOOTCTRL_BACKEND=none). Reboots will count down slot retries until marked successful manually.`
+        `${DISTRO_LABELS[effectiveDistro]} on ${device.name} (${device.codename}) is experimental and ships with automatic boot-success marking disabled (BOOTCTRL_BACKEND=none). Reboots will count down slot retries until marked successful manually.`
       );
     }
   }
@@ -282,7 +284,7 @@ export function getPreflightBlockingErrorsForSlot(report: PreflightReport, targe
 export async function runFastbootPreflight(
   client: WebUsbFastbootClient,
   device: DeviceProfile,
-  distro: Distro = "debian",
+  distro: Distro = DEFAULT_DISTRO,
   bootOnly = false
 ): Promise<PreflightReport> {
   const usbSessionId = client.sessionId;

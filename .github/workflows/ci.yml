@@ -83,10 +83,13 @@ jobs:
     timeout-minutes: 10
     outputs:
       run_build: ${{ steps.plan.outputs.run_build }}
+      run_rootfs_build: ${{ steps.plan.outputs.run_rootfs_build }}
       run_debian_build: ${{ steps.plan.outputs.run_debian_build }}
       run_arch_build: ${{ steps.plan.outputs.run_arch_build }}
       devices: ${{ steps.plan.outputs.devices }}
       kernel_matrix: ${{ steps.plan.outputs.kernel_matrix }}
+      rootfs_matrix: ${{ steps.plan.outputs.rootfs_matrix }}
+      distro_devices: ${{ steps.plan.outputs.distro_devices }}
       rootfs_devices: ${{ steps.plan.outputs.rootfs_devices }}
       arch_devices: ${{ steps.plan.outputs.arch_devices }}
       package_sources: ${{ steps.plan.outputs.package_sources }}
@@ -112,109 +115,69 @@ jobs:
           # Push, PR and release builds are limited to hardware-verified profiles.
           DEVICES_JSON='["raven","oriole","pdx223","rango","flame"]'
           ARCH_DEVICES_JSON='["raven","flame"]'
+          ALL_DISPATCH_DEVICES_JSON='["raven","oriole","pdx223","rango","flame","xun"]'
           RUN_ARCH_BUILD="false"
+          RUN_ROOTFS_BUILD="false"
           KERNEL_DEVICES_JSON="${DEVICES_JSON}"
           ROOTFS_DEVICES_JSON="${DEVICES_JSON}"
+          DISTRO_DEVICES_JSON="{}"
+          ROOTFS_MATRIX_JSON="[]"
           PACKAGE_SOURCES="false"
           RUN_BUILD="false"
           RUN_DEBIAN_BUILD="false"
           PLAN_REASONS=""
 
           if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
-            if [[ "${INPUT_DEVICE}" == "all" ]]; then
-              DEVICES_JSON='["raven","oriole","pdx223","rango","flame","xun"]'
-            elif [[ "${INPUT_DEVICE}" =~ ^[a-z0-9_-]+$ && -f "devices/${INPUT_DEVICE}/device.env" ]]; then
-              DEVICES_JSON="[\"${INPUT_DEVICE}\"]"
-            else
-              echo "ERROR: unknown device '${INPUT_DEVICE}'" >&2
-              exit 1
-            fi
-
-            case "${INPUT_DISTRO:-debian}" in
-              debian)
-                ARCH_DEVICES_JSON='[]'
-                ;;
-              arch|all)
-                # Only manual builds may include experimental Arch profiles.
-                ARCH_DEVICES_JSON="$(python3 - "${DEVICES_JSON}" <<'PY'
-          import json, sys
-          from pathlib import Path
-          from tools.verify_device_profiles import collect_arch_statuses
-
-          supported = collect_arch_statuses(Path.cwd())
-          print(json.dumps([dev for dev in json.loads(sys.argv[1]) if dev in supported], separators=(",", ":")))
-          PY
-                )"
-                if [[ "${ARCH_DEVICES_JSON}" != '[]' ]]; then
-                  RUN_ARCH_BUILD="true"
-                elif [[ "${INPUT_DISTRO}" == arch ]]; then
-                  echo "ERROR: ${INPUT_DEVICE} does not list arch in SUPPORTED_DISTROS" >&2
-                  exit 1
-                fi
-                if [[ "${INPUT_DISTRO}" == arch ]]; then
-                  # Build kernels only for devices that will consume them.
-                  DEVICES_JSON="${ARCH_DEVICES_JSON}"
-                fi
-                ;;
-              *) echo "ERROR: unknown distro '${INPUT_DISTRO}'" >&2; exit 1 ;;
-            esac
-            # A panel belongs to one device: refuse it before any kernel is built.
-            if [[ -n "${INPUT_PANEL:-}" ]]; then
-              if [[ "${DEVICES_JSON}" == *,* ]]; then
-                echo "ERROR: panel='${INPUT_PANEL}' needs a single device, not ${DEVICES_JSON}" >&2
-                exit 1
-              fi
-              PANEL_DEVICE="${DEVICES_JSON//[^a-z0-9_-]/}"
-              PANEL_DTBS="$(unset PANEL_DTBS; source "devices/${PANEL_DEVICE}/device.env"; echo "${PANEL_DTBS:-}")"
-              PANEL_FOUND="false"
-              for entry in ${PANEL_DTBS}; do
-                if [[ "${entry}" == *=?* && "${entry%%=*}" == "${INPUT_PANEL}" ]]; then
-                  PANEL_FOUND="true"
-                fi
-              done
-              if [[ "${PANEL_FOUND}" != "true" ]]; then
-                echo "ERROR: ${PANEL_DEVICE} has no panel '${INPUT_PANEL}' in PANEL_DTBS (${PANEL_DTBS:-none})" >&2
-                exit 1
-              fi
-            fi
-
-            if [[ "${INPUT_BUILD_MODE:-custom}" == "baseline" && ("${DEVICES_JSON}" == *'"pdx223"'* || "${DEVICES_JSON}" == *'"rango"'* || "${DEVICES_JSON}" == *'"flame"'* || "${DEVICES_JSON}" == *'"xun"'*) ]]; then
-              echo "ERROR: build_mode=baseline cannot build a bootable pdx223, rango, flame, or xun bundle (pdx223 requires UFS/ABL patches; rango stock lga_defconfig disables devtmpfs and enables BTF exceeding ABL's Image size limit; flame requires board DTS and text_offset=0x80000 ABL patches; xun requires board DTS and ABL patches). Select build_mode=custom or target raven/oriole for baseline builds." >&2
-              exit 1
-            fi
-
-            RUN_BUILD="true"
-            KERNEL_DEVICES_JSON="${DEVICES_JSON}"
-            if [[ "${INPUT_DISTRO:-debian}" == arch ]]; then
-              RUN_DEBIAN_BUILD="false"
-              ROOTFS_DEVICES_JSON='[]'
-            else
-              RUN_DEBIAN_BUILD="true"
-              ROOTFS_DEVICES_JSON="${DEVICES_JSON}"
-            fi
-            if [[ "${INPUT_PACKAGE_SOURCES:-true}" == "true" || "${GITHUB_REF:-}" == refs/tags/v* ]]; then
-              PACKAGE_SOURCES="true"
-            elif [[ "${RUN_ARCH_BUILD}" == "true" ]]; then
-              echo "ERROR: workflow_dispatch with distro=arch or distro=all requires package_sources=true so rootfs-arch receives the matching boot-bundle artifact." >&2
-              exit 1
-            fi
-            PLAN_REASONS="workflow_dispatch: device=${INPUT_DEVICE}, distro=${INPUT_DISTRO:-debian}, package_sources=${PACKAGE_SOURCES}"
+            PLAN_JSON="$(python3 tools/ci_plan.py dispatch \
+              --device "${INPUT_DEVICE}" \
+              --distro "${INPUT_DISTRO:-debian}" \
+              --all-devices "${ALL_DISPATCH_DEVICES_JSON}" \
+              --panel "${INPUT_PANEL:-}" \
+              --build-mode "${INPUT_BUILD_MODE:-custom}" \
+              --package-sources "${INPUT_PACKAGE_SOURCES:-true}" \
+              --ref "${GITHUB_REF:-}")"
           else
+            # Assemble verified per-distro matrices from static literal assignments above.
+            DISTRO_LIST="$(python3 tools/distros.py list)"
+            while IFS= read -r d; do
+              [[ -n "${d}" ]] || continue
+              var="$(python3 tools/distros.py field "${d}" ci_matrix_var)"
+              if [[ -v "${var}" ]]; then
+                export "${var}"
+              fi
+            done <<< "${DISTRO_LIST}"
+            VERIFIED_DISTRO_JSON="$(python3 - <<'PY'
+          import json, os
+          from tools import distros
+
+          reg = distros.REGISTRY
+          by_distro = {}
+          for d in reg.order:
+              var = reg.ci_matrix_var(d)
+              by_distro[d] = json.loads(os.environ.get(var, "[]"))
+          print(json.dumps(by_distro, separators=(",", ":")))
+          PY
+            )"
             PLAN_JSON="$(python3 tools/ci_plan.py plan \
               --event "${GITHUB_EVENT_NAME}" \
               --ref "${GITHUB_REF}" \
               --verified-devices "${DEVICES_JSON}" \
-              --verified-arch-devices "${ARCH_DEVICES_JSON}" \
+              --verified-distro-devices "${VERIFIED_DISTRO_JSON}" \
               --event-before "${GITHUB_EVENT_BEFORE:-}")"
-            PLAN_ENV="$(python3 - "${PLAN_JSON}" <<'PY'
+          fi
+
+          PLAN_ENV="$(python3 - "${PLAN_JSON}" <<'PY'
           import json, shlex, sys
 
           p = json.loads(sys.argv[1])
           pairs = {
               "RUN_BUILD": "true" if p["run_build"] else "false",
+              "RUN_ROOTFS_BUILD": "true" if p["run_rootfs_build"] else "false",
               "RUN_DEBIAN_BUILD": "true" if p["run_debian_build"] else "false",
               "RUN_ARCH_BUILD": "true" if p["run_arch_build"] else "false",
               "KERNEL_DEVICES_JSON": json.dumps(p["kernel_devices"], separators=(",", ":")),
+              "DISTRO_DEVICES_JSON": json.dumps(p["distro_devices"], separators=(",", ":")),
+              "ROOTFS_MATRIX_JSON": json.dumps(p["rootfs_matrix"], separators=(",", ":")),
               "ROOTFS_DEVICES_JSON": json.dumps(p["rootfs_devices"], separators=(",", ":")),
               "ARCH_DEVICES_JSON": json.dumps(p["arch_devices"], separators=(",", ":")),
               "PACKAGE_SOURCES": "true" if p["package_sources"] else "false",
@@ -223,17 +186,33 @@ jobs:
           for k, v in pairs.items():
               print(f"{k}={shlex.quote(v)}")
           PY
-            )"
-            eval "${PLAN_ENV}"
+          )"
+          eval "${PLAN_ENV}"
 
-            python3 tools/verify_device_profiles.py --check-ci-devices "${DEVICES_JSON}"
+          if [[ "${GITHUB_EVENT_NAME}" != "workflow_dispatch" ]]; then
+            VERIFY_ARGS=(--check-ci-devices "${DEVICES_JSON}")
             if [[ "${KERNEL_DEVICES_JSON}" != "[]" ]]; then
-              python3 tools/verify_device_profiles.py --check-ci-devices "${KERNEL_DEVICES_JSON}"
+              VERIFY_ARGS+=(--check-ci-devices "${KERNEL_DEVICES_JSON}")
             fi
-            if [[ "${ROOTFS_DEVICES_JSON}" != "[]" ]]; then
-              python3 tools/verify_device_profiles.py --check-ci-devices "${ROOTFS_DEVICES_JSON}"
-            fi
-            python3 tools/verify_device_profiles.py --check-ci-arch-devices "${ARCH_DEVICES_JSON}"
+            VERIFY_SPECS="$(python3 - "${VERIFIED_DISTRO_JSON}" "${DISTRO_DEVICES_JSON}" <<'PY'
+          import json, sys
+          from tools import distros
+
+          reg = distros.REGISTRY
+          static_map = json.loads(sys.argv[1])
+          resolved_map = json.loads(sys.argv[2])
+          for d in reg.order:
+              for mapping in (static_map, resolved_map):
+                  devs = mapping.get(d, [])
+                  if d == reg.default_distro and not devs:
+                      continue
+                  print(f"{d}={json.dumps(devs, separators=(',', ':'))}")
+          PY
+            )"
+            while IFS= read -r spec; do
+              [[ -n "${spec}" ]] && VERIFY_ARGS+=(--check-ci-distro-devices "${spec}")
+            done <<< "${VERIFY_SPECS}"
+            python3 tools/verify_device_profiles.py "${VERIFY_ARGS[@]}"
           fi
 
           KERNEL_MATRIX_JSON="$(python3 - "${KERNEL_DEVICES_JSON}" <<'PY'
@@ -255,10 +234,13 @@ jobs:
 
           echo "CI build plan: ${PLAN_REASONS}"
           echo "run_build=${RUN_BUILD}" | tee -a "${GITHUB_OUTPUT}"
+          echo "run_rootfs_build=${RUN_ROOTFS_BUILD}" | tee -a "${GITHUB_OUTPUT}"
           echo "run_debian_build=${RUN_DEBIAN_BUILD}" | tee -a "${GITHUB_OUTPUT}"
           echo "run_arch_build=${RUN_ARCH_BUILD}" | tee -a "${GITHUB_OUTPUT}"
           echo "devices=${KERNEL_DEVICES_JSON}" | tee -a "${GITHUB_OUTPUT}"
           echo "kernel_matrix=${KERNEL_MATRIX_JSON}" | tee -a "${GITHUB_OUTPUT}"
+          echo "rootfs_matrix=${ROOTFS_MATRIX_JSON}" | tee -a "${GITHUB_OUTPUT}"
+          echo "distro_devices=${DISTRO_DEVICES_JSON}" | tee -a "${GITHUB_OUTPUT}"
           echo "rootfs_devices=${ROOTFS_DEVICES_JSON}" | tee -a "${GITHUB_OUTPUT}"
           echo "arch_devices=${ARCH_DEVICES_JSON}" | tee -a "${GITHUB_OUTPUT}"
           echo "package_sources=${PACKAGE_SOURCES}" | tee -a "${GITHUB_OUTPUT}"
@@ -270,8 +252,7 @@ jobs:
           | Field | Value |
           |---|---|
           | Kernel & Boot matrix | \`${KERNEL_DEVICES_JSON}\` (run=\`${RUN_BUILD}\`) |
-          | Debian Rootfs matrix | \`${ROOTFS_DEVICES_JSON}\` (run=\`${RUN_DEBIAN_BUILD}\`) |
-          | Arch Rootfs matrix | \`${ARCH_DEVICES_JSON}\` (run=\`${RUN_ARCH_BUILD}\`) |
+          | Rootfs per-distro matrix | \`${DISTRO_DEVICES_JSON}\` (run=\`${RUN_ROOTFS_BUILD}\`) |
           | Package GPL sources & upload binaries | \`${PACKAGE_SOURCES}\` |
           | Scope rationale | ${PLAN_REASONS} |
           EOF
@@ -289,7 +270,8 @@ jobs:
             fi
           done < <(git ls-files 'rootfs/overlay/usr/local/bin/*' 'rootfs/overlay/usr/local/sbin/*' \
             'devices/*/overlay/usr/local/bin/*' 'devices/*/overlay/usr/local/sbin/*' \
-            'rootfs/arch/overlay/usr/local/bin/*' 'rootfs/arch/overlay/usr/local/sbin/*')
+            'rootfs/*/overlay/usr/local/bin/*' 'rootfs/*/overlay/usr/local/sbin/*' \
+            'devices/*/*/overlay/usr/local/bin/*' 'devices/*/*/overlay/usr/local/sbin/*')
           test "${#sh_files[@]}" -gt 0
           for f in "${sh_files[@]}"; do
             echo "bash -n ${f}"
@@ -330,7 +312,8 @@ jobs:
           mapfile -t py_files < <(git ls-files '*.py')
           git ls-files --stage '*.sh' 'rootfs/overlay/usr/local/bin/*' 'rootfs/overlay/usr/local/sbin/*' \
             'devices/*/overlay/usr/local/bin/*' 'devices/*/overlay/usr/local/sbin/*' \
-            'rootfs/arch/overlay/usr/local/bin/*' 'rootfs/arch/overlay/usr/local/sbin/*' > "${RUNNER_TEMP}/scripts"
+            'rootfs/*/overlay/usr/local/bin/*' 'rootfs/*/overlay/usr/local/sbin/*' \
+            'devices/*/*/overlay/usr/local/bin/*' 'devices/*/*/overlay/usr/local/sbin/*' > "${RUNNER_TEMP}/scripts"
           while read -r mode _ _ overlay_script; do
             if [[ "${mode}" != 100755 ]] || grep -q $'\r' "${overlay_script}"; then
               echo "ERROR: ${overlay_script} must be tracked as 100755 with LF line endings" >&2
@@ -1410,93 +1393,15 @@ jobs:
           retention-days: 7
           if-no-files-found: ignore
 
+  # Unified N-distro rootfs build job (release tags and manual package_sources=true).
+  # Dispatches each {distro, device, rootfs_subdir} matrix entry to its registered composite action.
   rootfs:
-    name: Rootfs (${{ matrix.device }}, arm64)
+    name: Rootfs (${{ matrix.distro }}, ${{ matrix.device }}, arm64)
     needs: [checks, kernel]
     if: >-
       !cancelled() &&
       needs.checks.result == 'success' &&
-      needs.checks.outputs.run_debian_build == 'true' &&
-      needs.checks.outputs.package_sources == 'true' &&
-      needs.kernel.result == 'success'
-    runs-on: ubuntu-24.04-arm
-    timeout-minutes: 45
-    strategy:
-      fail-fast: false
-      matrix:
-        device: ${{ fromJson(needs.checks.outputs.rootfs_devices || '["raven","oriole","pdx223","rango","flame"]') }}
-    env:
-      DEBIAN_FRONTEND: noninteractive
-      DEVICE: ${{ matrix.device }}
-      INPUT_INSTALL_DOCKER: ${{ inputs.install_docker }}
-      PACKAGE_SOURCES: ${{ needs.checks.outputs.package_sources }}
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Download boot bundle artifact from kernel job
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: boot-bundle-${{ matrix.device }}
-          path: out/ci/boot-bundle-${{ matrix.device }}
-
-      - name: Build and verify Debian arm64 rootfs
-        uses: ./.github/actions/build-rootfs-debian
-        with:
-          apt_repo_url: ${{ vars.APT_REPO_URL }}
-
-      - name: Upload rootfs artifact
-        if: needs.checks.outputs.package_sources == 'true'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: rootfs-${{ matrix.device }}
-          path: out/ci/rootfs-${{ matrix.device }}
-          compression-level: 0
-          retention-days: 14
-          if-no-files-found: error
-
-  # Verification-only Debian rootfs (PRs, master pushes, and manual package_sources=false)
-  # uses ci-verify-stub and never uploads downloadable binaries, so it runs immediately in
-  # parallel with `kernel` instead of waiting 30-82 min behind kernel builds.
-  rootfs-verify:
-    name: Rootfs Verify (${{ matrix.device }}, arm64)
-    needs: [checks]
-    if: >-
-      !cancelled() &&
-      needs.checks.result == 'success' &&
-      needs.checks.outputs.run_debian_build == 'true' &&
-      needs.checks.outputs.package_sources != 'true'
-    runs-on: ubuntu-24.04-arm
-    timeout-minutes: 45
-    strategy:
-      fail-fast: false
-      matrix:
-        device: ${{ fromJson(needs.checks.outputs.rootfs_devices || '["raven","oriole","pdx223","rango","flame"]') }}
-    env:
-      DEBIAN_FRONTEND: noninteractive
-      DEVICE: ${{ matrix.device }}
-      INPUT_INSTALL_DOCKER: ${{ inputs.install_docker }}
-      PACKAGE_SOURCES: ${{ needs.checks.outputs.package_sources }}
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Build and verify Debian arm64 rootfs
-        uses: ./.github/actions/build-rootfs-debian
-        with:
-          apt_repo_url: ${{ vars.APT_REPO_URL }}
-
-  rootfs-arch:
-    name: Rootfs Arch (${{ matrix.device }}, arm64)
-    needs: [checks, kernel]
-    if: >-
-      !cancelled() &&
-      needs.checks.result == 'success' &&
-      needs.checks.outputs.run_arch_build == 'true' &&
+      needs.checks.outputs.run_rootfs_build == 'true' &&
       needs.checks.outputs.package_sources == 'true' &&
       needs.kernel.result == 'success'
     runs-on: ubuntu-24.04-arm
@@ -1504,9 +1409,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        device: ${{ fromJson(needs.checks.outputs.arch_devices || '[]') }}
+        include: ${{ fromJson(needs.checks.outputs.rootfs_matrix || '[]') }}
     env:
+      DEBIAN_FRONTEND: noninteractive
       DEVICE: ${{ matrix.device }}
+      DISTRO: ${{ matrix.distro }}
+      INPUT_INSTALL_DOCKER: ${{ inputs.install_docker || '1' }}
       INSTALL_DOCKER: ${{ inputs.install_docker || '1' }}
       PACKAGE_SOURCES: ${{ needs.checks.outputs.package_sources }}
     steps:
@@ -1521,39 +1429,45 @@ jobs:
           name: boot-bundle-${{ matrix.device }}
           path: out/ci/boot-bundle-${{ matrix.device }}
 
-      - name: Build and verify Arch Linux ARM rootfs
-        uses: ./.github/actions/build-rootfs-arch
+      - name: Build and verify rootfs
+        uses: ./.github/actions/build-rootfs
         with:
+          distro: ${{ matrix.distro }}
+          apt_repo_url: ${{ vars.APT_REPO_URL }}
           pacman_repo_url: ${{ vars.PACMAN_REPO_URL }}
 
-      - name: Upload Arch rootfs artifact
+      - name: Upload rootfs artifact
         if: needs.checks.outputs.package_sources == 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: rootfs-arch-${{ matrix.device }}
-          path: out/ci/rootfs-arch-${{ matrix.device }}
+          name: ${{ matrix.rootfs_subdir }}-${{ matrix.device }}
+          path: out/ci/${{ matrix.rootfs_subdir }}-${{ matrix.device }}
           compression-level: 0
           retention-days: 14
           if-no-files-found: error
 
-  # Verification-only Arch Linux ARM rootfs runs immediately in parallel with `kernel`
-  # using ci-verify-stub and --mode local-only (zero binary upload).
-  rootfs-arch-verify:
-    name: Rootfs Arch Verify (${{ matrix.device }}, arm64)
+  # Verification-only N-distro rootfs (PRs, master pushes, and manual package_sources=false)
+  # uses ci-verify-stub and never uploads downloadable binaries, so it runs immediately in
+  # parallel with `kernel` instead of waiting 30-82 min behind kernel builds.
+  rootfs-verify:
+    name: Rootfs Verify (${{ matrix.distro }}, ${{ matrix.device }}, arm64)
     needs: [checks]
     if: >-
       !cancelled() &&
       needs.checks.result == 'success' &&
-      needs.checks.outputs.run_arch_build == 'true' &&
+      needs.checks.outputs.run_rootfs_build == 'true' &&
       needs.checks.outputs.package_sources != 'true'
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
-        device: ${{ fromJson(needs.checks.outputs.arch_devices || '[]') }}
+        include: ${{ fromJson(needs.checks.outputs.rootfs_matrix || '[]') }}
     env:
+      DEBIAN_FRONTEND: noninteractive
       DEVICE: ${{ matrix.device }}
+      DISTRO: ${{ matrix.distro }}
+      INPUT_INSTALL_DOCKER: ${{ inputs.install_docker || '1' }}
       INSTALL_DOCKER: ${{ inputs.install_docker || '1' }}
       PACKAGE_SOURCES: ${{ needs.checks.outputs.package_sources }}
     steps:
@@ -1562,16 +1476,18 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Build and verify Arch Linux ARM rootfs
-        uses: ./.github/actions/build-rootfs-arch
+      - name: Build and verify rootfs
+        uses: ./.github/actions/build-rootfs
         with:
+          distro: ${{ matrix.distro }}
+          apt_repo_url: ${{ vars.APT_REPO_URL }}
           pacman_repo_url: ${{ vars.PACMAN_REPO_URL }}
 
-  # Publishes verified Debian and Arch Linux ARM release artifacts with complete
+  # Publishes verified release artifacts across all built distros with complete
   # corresponding sources for every shipped GPL/copyleft binary.
   release:
     name: Publish GitHub Release
-    needs: [checks, kernel, rootfs, rootfs-arch]
+    needs: [checks, kernel, rootfs]
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
     timeout-minutes: 25
@@ -1635,11 +1551,34 @@ jobs:
           LIVE_SHA="$(sha256sum "${LIVE_DEB}" | awk '{print $1}')"
 
           shopt -s nullglob
+          DISTRO_LIST="$(python3 tools/distros.py list)"
+          non_default_rootfs_subdirs=()
+          while IFS= read -r d; do
+            [[ -n "${d}" && "${d}" != "debian" ]] || continue
+            non_default_rootfs_subdirs+=("$(python3 tools/distros.py field "${d}" rootfs_subdir)")
+          done <<< "${DISTRO_LIST}"
+          matches_longer_distro_subdir() {
+            local base_dir="$1" own_subdir="$2" other
+            for other in "${non_default_rootfs_subdirs[@]}"; do
+              if (( ${#other} > ${#own_subdir} )) && [[ "${base_dir}" == "${other}-"* ]]; then
+                return 0
+              fi
+            done
+            return 1
+          }
           rootfs_dirs=(release-artifacts/rootfs-*)
           checked_debian_rootfs=0
           for dir in "${rootfs_dirs[@]}"; do
             [[ -d "${dir}" ]] || continue
-            [[ "$(basename "${dir}")" == rootfs-arch-* ]] && continue
+            base_dir="$(basename "${dir}")"
+            is_non_default=0
+            for nd_subdir in "${non_default_rootfs_subdirs[@]}"; do
+              if [[ "${base_dir}" == "${nd_subdir}-"* ]]; then
+                is_non_default=1
+                break
+              fi
+            done
+            (( is_non_default )) && continue
             (cd "${dir}" && sha256sum -c SHA256SUMS.txt)
             DIGEST_FILE="${dir}/btop-deb.sha256"
             if [[ ! -s "${DIGEST_FILE}" ]]; then
@@ -1705,6 +1644,9 @@ jobs:
           checked_arch_rootfs=0
           for dir in release-artifacts/rootfs-arch-*; do
             [[ -d "${dir}" ]] || continue
+            if matches_longer_distro_subdir "$(basename "${dir}")" "rootfs-arch"; then
+              continue
+            fi
             DIGEST_FILE="${dir}/btop-pkg.sha256"
             if [[ ! -s "${DIGEST_FILE}" ]]; then
               echo "ERROR: missing ${DIGEST_FILE} in Arch rootfs artifact" >&2
@@ -1790,9 +1732,32 @@ jobs:
             debian_src_sums+=("${src_sha}  $(basename "${src_tar}")")
           done
           checked_debian_notices=0
+          DISTRO_LIST="$(python3 tools/distros.py list)"
+          non_default_rootfs_subdirs=()
+          while IFS= read -r d; do
+            [[ -n "${d}" && "${d}" != "debian" ]] || continue
+            non_default_rootfs_subdirs+=("$(python3 tools/distros.py field "${d}" rootfs_subdir)")
+          done <<< "${DISTRO_LIST}"
+          matches_longer_distro_subdir() {
+            local base_dir="$1" own_subdir="$2" other
+            for other in "${non_default_rootfs_subdirs[@]}"; do
+              if (( ${#other} > ${#own_subdir} )) && [[ "${base_dir}" == "${other}-"* ]]; then
+                return 0
+              fi
+            done
+            return 1
+          }
           for dir in release-artifacts/rootfs-*; do
             [[ -d "${dir}" ]] || continue
-            [[ "$(basename "${dir}")" == rootfs-arch-* ]] && continue
+            base_dir="$(basename "${dir}")"
+            is_non_default=0
+            for nd_subdir in "${non_default_rootfs_subdirs[@]}"; do
+              if [[ "${base_dir}" == "${nd_subdir}-"* ]]; then
+                is_non_default=1
+                break
+              fi
+            done
+            (( is_non_default )) && continue
             dev="${dir##*/rootfs-}"
             notice="release-dist/SOURCES-AND-LICENSES-rootfs-${dev}.txt"
             test -s "${notice}"
@@ -1807,35 +1772,55 @@ jobs:
           done
           test "${checked_debian_notices}" -gt 0
 
-          # Verify every Arch Linux ARM artifact carries full corresponding source archives (< 2 GiB each).
-          arch_dirs=(release-artifacts/rootfs-arch-*)
-          test "${#arch_dirs[@]}" -gt 0
-          for dir in "${arch_dirs[@]}"; do
-            [[ -d "${dir}" ]] || continue
-            dev="${dir##*/rootfs-arch-}"
-            test -s "${dir}/userdata-${dev}-arch.simg.zst"
-            test ! -e "${dir}/headless-phone-system-${dev}-arch.tar.zst"
-            test -d "${dir}/pkgs"
-            (cd "${dir}/pkgs" && sha256sum -c SHA256SUMS.txt)
-            notice="${dir}/SOURCES-AND-LICENSES-rootfs-${dev}-arch.txt"
-            test -s "${notice}"
-            if grep -Fq 'LOCAL DEVELOPMENT ONLY' "${notice}"; then
-              echo "ERROR: ${notice} is a local-only build without upstream corresponding sources" >&2
-              exit 1
+          # Verify every non-default distro artifact (e.g. Arch Linux ARM) carries full
+          # corresponding source archives (< 2 GiB each) and matching license notices.
+          non_default_rootfs_src_tars=()
+          non_default_rootfs_license_docs=()
+          while IFS= read -r d; do
+            [[ -n "${d}" && "${d}" != "debian" ]] || continue
+            nd_subdir="$(python3 tools/distros.py field "${d}" rootfs_subdir)"
+            nd_suffix="$(python3 tools/distros.py field "${d}" image_suffix)"
+            nd_dirs=()
+            for cand in release-artifacts/"${nd_subdir}"-*; do
+              [[ -d "${cand}" ]] || continue
+              if matches_longer_distro_subdir "$(basename "${cand}")" "${nd_subdir}"; then
+                continue
+              fi
+              nd_dirs+=("${cand}")
+            done
+            if [[ "${d}" == "arch" ]]; then
+              test "${#nd_dirs[@]}" -gt 0
             fi
-            dev_src_tars=("${dir}"/rootfs-arch-source-"${dev}"*.tar)
-            test "${#dev_src_tars[@]}" -gt 0
-            for src_tar in "${dev_src_tars[@]}"; do
-              test -s "${src_tar}"
-              src_sz="$(stat -c%s "${src_tar}")"
-              if (( src_sz >= 2000000000 )); then
-                echo "ERROR: ${src_tar} (${src_sz} bytes) exceeds GitHub 2 GiB release asset limit" >&2
+            for dir in "${nd_dirs[@]}"; do
+              dev="${dir##*/${nd_subdir}-}"
+              test -s "${dir}/userdata-${dev}${nd_suffix}.simg.zst"
+              test ! -e "${dir}/headless-phone-system-${dev}${nd_suffix}.tar.zst"
+              if [[ "${d}" == "arch" ]]; then
+                test -d "${dir}/pkgs"
+                (cd "${dir}/pkgs" && sha256sum -c SHA256SUMS.txt)
+              fi
+              notice="${dir}/SOURCES-AND-LICENSES-rootfs-${dev}${nd_suffix}.txt"
+              test -s "${notice}"
+              if grep -Fq 'LOCAL DEVELOPMENT ONLY' "${notice}"; then
+                echo "ERROR: ${notice} is a local-only build without upstream corresponding sources" >&2
                 exit 1
               fi
-              src_sha="$(sha256sum "${src_tar}" | awk '{print $1}')"
-              grep -Fq "${src_sha}  $(basename "${src_tar}")" "${notice}"
+              dev_src_tars=("${dir}"/rootfs-"${d}"-source-"${dev}"*.tar)
+              test "${#dev_src_tars[@]}" -gt 0
+              for src_tar in "${dev_src_tars[@]}"; do
+                test -s "${src_tar}"
+                src_sz="$(stat -c%s "${src_tar}")"
+                if (( src_sz >= 2000000000 )); then
+                  echo "ERROR: ${src_tar} (${src_sz} bytes) exceeds GitHub 2 GiB release asset limit" >&2
+                  exit 1
+                fi
+                src_sha="$(sha256sum "${src_tar}" | awk '{print $1}')"
+                grep -Fq "${src_sha}  $(basename "${src_tar}")" "${notice}"
+              done
+              non_default_rootfs_src_tars+=("${dev_src_tars[@]}")
+              non_default_rootfs_license_docs+=("${notice}")
             done
-          done
+          done <<< "${DISTRO_LIST}"
 
           boot_tars=(release-artifacts/boot-bundle-*/headless-phone-boot-*.tar.zst)
           kernel_src_tars=(release-artifacts/boot-bundle-*/kernel-source-*.tar.zst)
@@ -1843,16 +1828,14 @@ jobs:
           e2fsck_src_tars=(release-artifacts/boot-bundle-*/e2fsprogs-source-*.tar.zst)
           boot_license_docs=(release-artifacts/boot-bundle-*/SOURCES-AND-LICENSES*.txt)
           rootfs_imgs=(release-artifacts/rootfs-*/userdata-*.simg.zst)
-          arch_rootfs_src_tars=(release-artifacts/rootfs-arch-*/rootfs-arch-source-*.tar)
-          arch_rootfs_license_docs=(release-artifacts/rootfs-arch-*/SOURCES-AND-LICENSES*.txt)
           test "${#boot_tars[@]}" -gt 0
           test "${#kernel_src_tars[@]}" -gt 0
           test "${#bb_src_tars[@]}" -gt 0
           test "${#e2fsck_src_tars[@]}" -gt 0
           test "${#boot_license_docs[@]}" -gt 0
           test "${#rootfs_imgs[@]}" -gt 0
-          test "${#arch_rootfs_src_tars[@]}" -gt 0
-          test "${#arch_rootfs_license_docs[@]}" -gt 0
+          test "${#non_default_rootfs_src_tars[@]}" -gt 0
+          test "${#non_default_rootfs_license_docs[@]}" -gt 0
 
           cp \
             "${boot_tars[@]}" \
@@ -1861,8 +1844,8 @@ jobs:
             "${e2fsck_src_tars[@]}" \
             "${boot_license_docs[@]}" \
             "${rootfs_imgs[@]}" \
-            "${arch_rootfs_src_tars[@]}" \
-            "${arch_rootfs_license_docs[@]}" \
+            "${non_default_rootfs_src_tars[@]}" \
+            "${non_default_rootfs_license_docs[@]}" \
             release-dist/
           (
             cd release-dist
@@ -1872,8 +1855,7 @@ jobs:
               busybox-source-*.tar.zst \
               e2fsprogs-source-*.tar.zst \
               userdata-*.simg.zst \
-              rootfs-debian-source*.tar \
-              rootfs-arch-source-*.tar \
+              rootfs-*-source*.tar \
               SOURCES-AND-LICENSES*.txt \
               > SHA256SUMS.txt
             sha256sum -c SHA256SUMS.txt >/dev/null
@@ -1898,9 +1880,24 @@ jobs:
             # Inspect existing remote assets BEFORE uploading with --clobber so we never
             # overwrite or remove shared/legacy Debian sources for a retained Debian device.
             remote_assets="$(gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" --json assets --jq '.assets[].name')"
+            DISTRO_LIST="$(python3 tools/distros.py list)"
+            non_default_image_suffixes=()
+            while IFS= read -r d; do
+              [[ -n "${d}" && "${d}" != "debian" ]] || continue
+              sfx="$(python3 tools/distros.py field "${d}" image_suffix)"
+              [[ -n "${sfx}" ]] && non_default_image_suffixes+=("${sfx}")
+            done <<< "${DISTRO_LIST}"
             while IFS= read -r remote_asset; do
               [[ -n "${remote_asset}" ]] || continue
-              if [[ "${remote_asset}" =~ ^userdata-([a-z0-9_-]+)\.simg\.zst$ && "${remote_asset}" != *-arch.simg.zst ]]; then
+              if [[ "${remote_asset}" =~ ^userdata-([a-z0-9_-]+)\.simg\.zst$ ]]; then
+                is_non_default_img=0
+                for sfx in "${non_default_image_suffixes[@]}"; do
+                  if [[ "${remote_asset}" == *"${sfx}.simg.zst" ]]; then
+                    is_non_default_img=1
+                    break
+                  fi
+                done
+                (( is_non_default_img )) && continue
                 retained_dev="${BASH_REMATCH[1]}"
                 if [[ ! -f "release-dist/userdata-${retained_dev}.simg.zst" || ! -f "release-dist/SOURCES-AND-LICENSES-rootfs-${retained_dev}.txt" ]]; then
                   echo "ERROR: remote release ${TAG} retains Debian image ${remote_asset} for device '${retained_dev}' not staged in release-dist/; refusing to overwrite shared Debian source archive." >&2
@@ -1996,10 +1993,25 @@ jobs:
           trap 'rm -rf "${DEB_STAGE}" "${LIVE_SNAP}" "${GPG_WORK_DIR}"' EXIT
           chmod 0700 "${GPG_WORK_DIR}"
 
-          # Collect unique .deb packages across per-device rootfs artifacts (verifying SHA-256
+          # Collect unique .deb packages across per-device Debian rootfs artifacts (verifying SHA-256
           # identity whenever the same package like headless-phone-system or btop appears twice).
+          DISTRO_LIST="$(python3 tools/distros.py list)"
+          non_default_rootfs_subdirs=()
+          while IFS= read -r d; do
+            [[ -n "${d}" && "${d}" != "debian" ]] || continue
+            non_default_rootfs_subdirs+=("$(python3 tools/distros.py field "${d}" rootfs_subdir)")
+          done <<< "${DISTRO_LIST}"
           for dir in release-artifacts/rootfs-*; do
             [[ -d "${dir}/debs" ]] || continue
+            base_dir="$(basename "${dir}")"
+            is_non_default=0
+            for nd_subdir in "${non_default_rootfs_subdirs[@]}"; do
+              if [[ "${base_dir}" == "${nd_subdir}-"* ]]; then
+                is_non_default=1
+                break
+              fi
+            done
+            (( is_non_default )) && continue
             (cd "${dir}/debs" && sha256sum -c SHA256SUMS.txt)
             for deb in "${dir}/debs/"*.deb; do
               [[ -f "${deb}" ]] || continue

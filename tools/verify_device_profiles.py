@@ -11,10 +11,12 @@ Policy enforced fail-closed in CI (ci.yml, web.yml, docs.yml) and before web ins
     testing is recorded in `devices/<codename>/hardware-verification.json` binding the exact
     tested kernel backend, pinned kernel commit, A/B slot layout, boot header & partition layout,
     bootctrl backend, tested bootloader versions, fastboot product allowlist, and required checks.
-  - `SUPPORTED_DISTROS` (default "debian") declares which OS images a profile builds. The top-level
-    record attests Debian; Arch has its own `ARCH_VERIFICATION_STATUS` (default "experimental") and
-    can only be "verified" with a separate real-hardware attestation under `distros.arch`, which
-    binds the same kernel, partition layout, bootctrl and bootloader fields as the Debian record.
+  - `SUPPORTED_DISTROS` (default "debian") declares which OS images a profile builds (registered
+    centrally in `rootfs/distros.json`). The top-level record attests the default OS (Debian);
+    every non-default distro `<name>` has its own `<DISTRO>_VERIFICATION_STATUS` (default
+    "experimental") and can only be "verified" with a separate real-hardware attestation under
+    `distros.<name>`, which binds the same kernel, partition layout, bootctrl and bootloader
+    fields as the top-level Debian record.
 
 License: AGPL-3.0-only
 """
@@ -32,11 +34,19 @@ import subprocess
 import sys
 from typing import Any
 
+_TOOLS_DIR = pathlib.Path(__file__).resolve().parent
+if str(_TOOLS_DIR.parent) not in sys.path:
+    sys.path.insert(0, str(_TOOLS_DIR.parent))
+
+from tools import distros as distro_registry  # noqa: E402
+
 SUPPORTED_KERNEL_BACKENDS = frozenset({"grapheneos-6.1", "grapheneos-6.18", "mainline"})
 SUPPORTED_VERIFICATION_STATUSES = frozenset({"experimental", "verified"})
 SUPPORTED_BOOTCTRL_BACKENDS = frozenset({"none", "devinfo", "gpt-ab", "bcb"})
-KNOWN_DISTROS = frozenset({"debian", "arch"})
-DEFAULT_SUPPORTED_DISTROS = "debian"
+DEFAULT_DISTRO = distro_registry.DEFAULT_DISTRO
+KNOWN_DISTROS = distro_registry.KNOWN_DISTROS
+NON_DEFAULT_DISTROS = distro_registry.NON_DEFAULT_DISTROS
+DEFAULT_SUPPORTED_DISTROS = DEFAULT_DISTRO
 CORE_HARDWARE_CHECKS = (
     "bootloader_unlocked",
     "stage1_initramfs_boot",
@@ -46,9 +56,10 @@ CORE_HARDWARE_CHECKS = (
     "docker_verified",
 )
 # Same bar as CORE_HARDWARE_CHECKS, with the OS-neutral name for the cold-boot check.
-ARCH_CORE_HARDWARE_CHECKS = tuple(
+NON_DEFAULT_CORE_HARDWARE_CHECKS = tuple(
     "os_cold_boot_ssh" if chk == "debian_cold_boot_ssh" else chk for chk in CORE_HARDWARE_CHECKS
 )
+ARCH_CORE_HARDWARE_CHECKS = NON_DEFAULT_CORE_HARDWARE_CHECKS
 # Pre-gate shipped profiles promoted before Stage 7 attestation fields were added.
 # Only these specific unrecorded historical checks may remain `false` until confirmed live;
 # never add new devices here (all newly promoted devices must pass every applicable Stage 7 check).
@@ -73,6 +84,9 @@ DISALLOWED_SHELL_EXPR_RE = re.compile(r"\$(?!\{[A-Z][A-Z0-9_]*(?::-[^}$]*)?\})|`
 DISALLOWED_DQUOTE_ESCAPE_RE = re.compile(r'\\[\\"$`\n]|\\$')
 UNQUOTED_VALUE_RE = re.compile(r"^(?:[A-Za-z0-9_./:+,-]|\$\{[A-Z][A-Z0-9_]*(?::-[A-Za-z0-9_./:+,-]*)?\})*$")
 # Fields read literally (without shell variable expansion) by tools/flash.py, tools/update-firmware.py, or gate policy.
+DISTRO_VERIFICATION_ENV_VARS = tuple(
+    distro_registry.verification_env_var(d) for d in NON_DEFAULT_DISTROS
+)
 LITERAL_FLAG_KEYS = frozenset(
     {
         "DEVICE_CODENAME",
@@ -92,7 +106,7 @@ LITERAL_FLAG_KEYS = frozenset(
         "FASTBOOT_PRODUCTS",
         "REQUIRED_DTB_SYMBOLS",
         "SUPPORTED_DISTROS",
-        "ARCH_VERIFICATION_STATUS",
+        *DISTRO_VERIFICATION_ENV_VARS,
         "EXTRA_DTB_FILES",
         "PANEL_DTBS",
     }
@@ -106,10 +120,6 @@ PANEL_DTB_TOKEN_RE = re.compile(
 )
 ABL_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 DEVICES_JSON_RE = re.compile(r"""^DEVICES_JSON='(\[[^\n']*\])'(?:\s+#.*)?$""")
-ARCH_DEVICES_JSON_RE = re.compile(r"""^(?:export\s+)?ARCH_DEVICES_JSON='(\[[^\n']*\])'(?:\s+#.*)?$""")
-ARCH_DEVICES_EMPTY_RE = re.compile(r"""^(?:export\s+)?ARCH_DEVICES_JSON=(?:""|''|"?\[\]"?)?(?:\s+#.*)?$""")
-# Any assignment, also after `export`, with `+=` or behind another command.
-ARCH_DEVICES_ASSIGN_RE = re.compile(r"(?<![A-Za-z0-9_])ARCH_DEVICES_JSON\+?=")
 WORKFLOW_DISPATCH_IF_RE = re.compile(r"""==\s*["']?workflow_dispatch\b""")
 
 BASH_CROSSCHECK_KEYS = (
@@ -135,7 +145,7 @@ BASH_CROSSCHECK_KEYS = (
     "BOOTCTRL_ALLOW_SLOT_SWITCH",
     "DEVICE_KERNEL_COMMIT",
     "SUPPORTED_DISTROS",
-    "ARCH_VERIFICATION_STATUS",
+    *DISTRO_VERIFICATION_ENV_VARS,
     "EXTRA_DTB_FILES",
     "PANEL_DTBS",
 )
@@ -155,12 +165,30 @@ def _expand_vars(text: str, scope: dict[str, str]) -> str:
     return VAR_EXPAND_RE.sub(_repl, text)
 
 
+def _literal_flag_keys(registry: distro_registry.DistroRegistry | None = None) -> frozenset[str]:
+    if registry is None:
+        return LITERAL_FLAG_KEYS
+    return LITERAL_FLAG_KEYS | frozenset(registry.verification_env_var(d) for d in registry.non_default_distros)
+
+
+def _bash_crosscheck_keys(registry: distro_registry.DistroRegistry | None = None) -> tuple[str, ...]:
+    if registry is None:
+        return BASH_CROSSCHECK_KEYS
+    extra = tuple(
+        v
+        for v in (registry.verification_env_var(d) for d in registry.non_default_distros)
+        if v not in BASH_CROSSCHECK_KEYS
+    )
+    return BASH_CROSSCHECK_KEYS + extra
+
+
 def parse_env_file(
     text: str,
     base_scope: dict[str, str] | None = None,
     *,
     source_label: str = "<env>",
     strict: bool = True,
+    registry: distro_registry.DistroRegistry | None = None,
 ) -> dict[str, str]:
     """Parse strict declarative shell KEY="VALUE" files (matching web/scripts/sync-devices.mjs).
 
@@ -168,6 +196,7 @@ def parse_env_file(
     unclosed quotes, trailing non-comment syntax, and non-assignment executable lines so
     validators and Bash sourcing always agree on every resolved value.
     """
+    literal_keys = _literal_flag_keys(registry)
     vars_map: dict[str, str] = dict(base_scope or {})
     seen_keys: set[str] = set()
     lines = text.replace("\r\n", "\n").split("\n")
@@ -232,7 +261,7 @@ def parse_env_file(
                     f"{source_label}:{line_no}: disallowed shell expansion/escape in {key!r}; "
                     "use only ${VAR} or ${VAR:-default}"
                 )
-            if strict and key in LITERAL_FLAG_KEYS and "${" in val:
+            if strict and key in literal_keys and "${" in val:
                 raise ValueError(
                     f"{source_label}:{line_no}: {key} must be a literal value (no ${{VAR}} expansion; tools/flash.py reads it literally)"
                 )
@@ -279,7 +308,7 @@ def parse_env_file(
                         f"{source_label}:{line_no}: disallowed unquoted syntax in {key!r}: {val_raw!r} "
                         "(quote values containing spaces or special characters)"
                     )
-                if key in LITERAL_FLAG_KEYS and "${" in val_raw:
+                if key in literal_keys and "${" in val_raw:
                     raise ValueError(
                         f"{source_label}:{line_no}: {key} must be a literal value (no ${{VAR}} expansion; tools/flash.py reads it literally)"
                     )
@@ -313,24 +342,30 @@ def parse_fastboot_products(raw: str | None, codename: str) -> list[str]:
     return result
 
 
-def parse_supported_distros(raw: str | None) -> list[str]:
-    """Parse SUPPORTED_DISTROS (unset means Debian only); reject empty, unknown, or repeated tokens."""
-    text = DEFAULT_SUPPORTED_DISTROS if raw is None else raw
+def parse_supported_distros(
+    raw: str | None,
+    *,
+    known_distros: frozenset[str] | None = None,
+    default_distro: str = DEFAULT_DISTRO,
+) -> list[str]:
+    """Parse SUPPORTED_DISTROS (unset means default OS only); reject empty, unknown, or repeated tokens."""
+    allowed = KNOWN_DISTROS if known_distros is None else known_distros
+    text = default_distro if raw is None else raw
     # Same splitting as Bash's default IFS, so commas and Unicode whitespace fail closed.
     tokens = [tok for tok in re.split(r"[ \t\n]+", text) if tok]
     if not tokens:
-        raise ValueError("SUPPORTED_DISTROS must list at least one distro (omit it for Debian only)")
+        raise ValueError(f"SUPPORTED_DISTROS must list at least one distro (omit it for {default_distro} only)")
     for tok in tokens:
-        if tok not in KNOWN_DISTROS:
+        if tok not in allowed:
             raise ValueError(
                 f"unsupported SUPPORTED_DISTROS token: {tok!r} "
-                f"(expected space-separated tokens from {sorted(KNOWN_DISTROS)})"
+                f"(expected space-separated tokens from {sorted(allowed)})"
             )
     if len(set(tokens)) != len(tokens):
         raise ValueError(f"SUPPORTED_DISTROS lists a distro more than once: {text!r}")
-    if tokens[0] != "debian":
+    if tokens[0] != default_distro:
         raise ValueError(
-            f"SUPPORTED_DISTROS must list 'debian' first as the default OS (got {text!r})"
+            f"SUPPORTED_DISTROS must list {default_distro!r} first as the default OS (got {text!r})"
         )
     return tokens
 
@@ -358,6 +393,8 @@ def _crosscheck_with_bash(
     env_path: pathlib.Path,
     versions_path: pathlib.Path | None,
     parsed: dict[str, str],
+    *,
+    registry: distro_registry.DistroRegistry | None = None,
 ) -> list[str]:
     """Verify that Bash sourcing resolves safety-critical keys identically to parse_env_file()."""
     if os.name != "posix":
@@ -368,7 +405,7 @@ def _crosscheck_with_bash(
     if not bash_bin:
         return [f"{env_path}: bash executable not found for crosscheck"]
 
-    keys_arg = " ".join(BASH_CROSSCHECK_KEYS)
+    keys_arg = " ".join(_bash_crosscheck_keys(registry))
     script = (
         "set -euo pipefail\n"
         'if [[ -n "$1" ]]; then source "$1"; fi\n'
@@ -798,31 +835,40 @@ def _validate_boot_chain_hashes(
     return errors
 
 
-def _arch_attestation(record: Any) -> Any:
-    """Return the raw `distros.arch` value of a hardware record (None when absent or malformed)."""
+def _distro_attestation(record: Any, distro: str) -> Any:
+    """Return the raw `distros.<distro>` value of a hardware record (None when absent or malformed)."""
     distros = record.get("distros") if isinstance(record, dict) else None
-    return distros.get("arch") if isinstance(distros, dict) else None
+    return distros.get(distro) if isinstance(distros, dict) else None
 
 
-def validate_distros_shape(record: Any, *, source_label: str) -> list[str]:
+def validate_distros_shape(
+    record: Any,
+    *,
+    source_label: str,
+    non_default_distros: tuple[str, ...] | frozenset[str] = NON_DEFAULT_DISTROS,
+) -> list[str]:
     """Validate the optional top-level `distros` object, whatever the verification status is."""
     if not isinstance(record, dict) or "distros" not in record:
         return []
     distros = record["distros"]
     if not isinstance(distros, dict):
         return [f"{source_label}: distros must be a JSON object"]
+    allowed = set(non_default_distros)
+    allowed_desc = ", ".join(repr(d) for d in sorted(allowed)) or "(none)"
     errors = [
-        f"{source_label}: distros.{name} is not supported (only 'arch'; Debian uses the top-level record)"
-        for name in sorted(set(distros) - {"arch"})
+        f"{source_label}: distros.{name} is not supported (expected {allowed_desc}; {DEFAULT_DISTRO} uses the top-level record)"
+        for name in sorted(set(distros) - allowed)
     ]
-    if "arch" in distros and not isinstance(distros["arch"], dict):
-        errors.append(f"{source_label}: distros.arch must be a JSON object")
+    for name in sorted(set(distros) & allowed):
+        if not isinstance(distros[name], dict):
+            errors.append(f"{source_label}: distros.{name} must be a JSON object")
     return errors
 
 
-def validate_arch_verification_record(
+def validate_distro_verification_record(
     record: Any,
     *,
+    distro: str,
     codename: str,
     fastboot_products: list[str],
     kernel_backend: str,
@@ -840,8 +886,9 @@ def validate_arch_verification_record(
     source_label: str,
     allowed_abl_sha256: list[str] | None = None,
     allowed_xbl_sha256: list[str] | None = None,
+    verification_var: str | None = None,
 ) -> list[str]:
-    """Validate the `distros.arch` attestation required by ARCH_VERIFICATION_STATUS='verified'.
+    """Validate the `distros.<distro>` attestation required by `<DISTRO>_VERIFICATION_STATUS='verified'`.
 
     The rules mirror Debian's, including for non-A/B devices: they may be verified, but stay
     CLI-only (webusb_install_verified=false) with BOOTCTRL_BACKEND='none'.
@@ -856,21 +903,26 @@ def validate_arch_verification_record(
     if record.get("device") != codename:
         errors.append(f"{source_label}: device {record.get('device')!r} must match codename {codename!r}")
 
-    arch = _arch_attestation(record)
-    if not isinstance(arch, dict):
+    env_var = verification_var or (
+        distro_registry.verification_env_var(distro)
+        if distro in KNOWN_DISTROS
+        else f"{distro.upper().replace('-', '_')}_VERIFICATION_STATUS"
+    )
+    entry = _distro_attestation(record, distro)
+    if not isinstance(entry, dict):
         errors.append(
-            f"{source_label}: ARCH_VERIFICATION_STATUS='verified' requires a distros.arch attestation object"
+            f"{source_label}: {env_var}='verified' requires a distros.{distro} attestation object"
         )
         return errors
 
-    label = f"{source_label}: distros.arch"
-    if arch.get("verified_on_real_hardware") is not True:
+    label = f"{source_label}: distros.{distro}"
+    if entry.get("verified_on_real_hardware") is not True:
         errors.append(f"{label}: verified_on_real_hardware must be boolean true")
-    _require_iso_date(arch, "verified_date", label, errors)
+    _require_iso_date(entry, "verified_date", label, errors)
     for field in ("verified_by", "hardware_units", "kernel_release", "notes"):
-        _require_nonempty_string(arch, field, label, errors)
+        _require_nonempty_string(entry, field, label, errors)
     tested_bootloaders = _validate_build_binding(
-        arch,
+        entry,
         label,
         errors,
         fastboot_products=fastboot_products,
@@ -887,11 +939,11 @@ def validate_arch_verification_record(
         is_ab=is_ab,
     )
 
-    expected_checks = dict.fromkeys((*ARCH_CORE_HARDWARE_CHECKS, "same_slot_ota_verified"), True)
+    expected_checks = dict.fromkeys((*NON_DEFAULT_CORE_HARDWARE_CHECKS, "same_slot_ota_verified"), True)
     expected_checks["webusb_install_verified"] = is_ab
     expected_checks["ab_bootctrl_verified"] = bootctrl_backend != "none"
     expected_checks["cross_slot_ota_verified"] = bootctrl_allow_slot_switch
-    checks = arch.get("required_checks")
+    checks = entry.get("required_checks")
     if not isinstance(checks, dict):
         errors.append(f"{label}: required_checks must be a JSON object")
     else:
@@ -910,14 +962,14 @@ def validate_arch_verification_record(
     elif not is_ab:
         errors.append(f"{label}: non-A/B device '{codename}' must use BOOTCTRL_BACKEND='none'")
     elif set(tested_bootloaders) != set(allowed_bootloaders):
-        # The allowlist is shared by both OSes, so Arch must have been tested on all of it.
+        # The allowlist is shared across OSes, so each verified distro must have been tested on all of it.
         errors.append(
             f"{label}: BOOTCTRL_ALLOW_BOOTLOADERS {sorted(allowed_bootloaders)} must exactly match "
             f"hardware-tested bootloader_versions {sorted(tested_bootloaders)}"
         )
     errors.extend(
         _validate_boot_chain_hashes(
-            arch,
+            entry,
             codename=codename,
             is_ab=is_ab,
             bootctrl_backend=bootctrl_backend,
@@ -929,14 +981,21 @@ def validate_arch_verification_record(
     return errors
 
 
+def validate_arch_verification_record(record: Any, **kwargs: Any) -> list[str]:
+    """Backward-compatible wrapper validating `distros.arch`."""
+    return validate_distro_verification_record(record, distro="arch", **kwargs)
+
+
 def validate_device_profile_dir(
     device_dir: pathlib.Path,
     base_versions: dict[str, str],
     *,
     versions_path: pathlib.Path | None = None,
     crosscheck_bash: bool = True,
+    registry: distro_registry.DistroRegistry | None = None,
 ) -> list[str]:
     """Validate one devices/<codename>/ directory and its hardware-verification gate."""
+    reg = registry or distro_registry.REGISTRY
     errors: list[str] = []
     dir_name = device_dir.name
     env_path = device_dir / "device.env"
@@ -949,21 +1008,24 @@ def validate_device_profile_dir(
             base_versions,
             source_label=str(env_path),
             strict=True,
+            registry=reg,
         )
     except ValueError as exc:
         return [str(exc)]
 
     if crosscheck_bash:
-        errors.extend(_crosscheck_with_bash(env_path, versions_path, parsed))
+        errors.extend(_crosscheck_with_bash(env_path, versions_path, parsed, registry=reg))
 
     codename = parsed.get("DEVICE_CODENAME", "")
     if codename != dir_name:
         errors.append(f"{env_path}: DEVICE_CODENAME={codename!r} must match directory name {dir_name!r}")
-    if codename.endswith("-arch") or dir_name.endswith("-arch"):
-        errors.append(
-            f"{env_path}: DEVICE_CODENAME={codename!r} must not end in '-arch'; "
-            "that suffix marks Arch images (userdata-<codename>-arch.simg.zst)"
-        )
+    for d in reg.non_default_distros:
+        spec = reg.get(d)
+        if spec.image_suffix and (codename.endswith(spec.image_suffix) or dir_name.endswith(spec.image_suffix)):
+            errors.append(
+                f"{env_path}: DEVICE_CODENAME={codename!r} must not end in {spec.image_suffix!r}; "
+                f"that suffix marks {spec.label} images (userdata-<codename>{spec.image_suffix}.simg.zst)"
+            )
 
     if not parsed.get("DEVICE_NAME", "").strip():
         errors.append(f"{env_path}: DEVICE_NAME must be non-empty")
@@ -1023,17 +1085,26 @@ def validate_device_profile_dir(
         )
 
     try:
-        supports_arch = "arch" in parse_supported_distros(parsed.get("SUPPORTED_DISTROS"))
+        supported_distros = parse_supported_distros(
+            parsed.get("SUPPORTED_DISTROS"),
+            known_distros=reg.known_distros,
+            default_distro=reg.default_distro,
+        )
     except ValueError as exc:
         errors.append(f"{env_path}: {exc}")
-        supports_arch = False
-    arch_status = parsed.get("ARCH_VERIFICATION_STATUS", "experimental")
-    if arch_status not in SUPPORTED_VERIFICATION_STATUSES:
-        errors.append(
-            f"{env_path}: unsupported ARCH_VERIFICATION_STATUS={arch_status!r} (expected 'experimental' or 'verified')"
-        )
-    if "ARCH_VERIFICATION_STATUS" in parsed and not supports_arch:
-        errors.append(f"{env_path}: ARCH_VERIFICATION_STATUS requires 'arch' in SUPPORTED_DISTROS")
+        supported_distros = [reg.default_distro]
+
+    non_default_statuses: dict[str, str] = {}
+    for d in reg.non_default_distros:
+        env_var = reg.verification_env_var(d)
+        d_status = parsed.get(env_var, "experimental")
+        non_default_statuses[d] = d_status
+        if d_status not in SUPPORTED_VERIFICATION_STATUSES:
+            errors.append(
+                f"{env_path}: unsupported {env_var}={d_status!r} (expected 'experimental' or 'verified')"
+            )
+        if env_var in parsed and d not in supported_distros:
+            errors.append(f"{env_path}: {env_var} requires {d!r} in SUPPORTED_DISTROS")
 
     is_ab_raw = parsed.get("IS_AB_DEVICE", "1")
     if is_ab_raw not in ("0", "1"):
@@ -1142,48 +1213,61 @@ def validate_device_profile_dir(
                         f"{env_path} still declares DEVICE_VERIFICATION_STATUS={ver_status!r}"
                     )
 
-    if supports_arch and arch_status == "verified" and not hw_ver_path.is_file():
-        errors.append(
-            f"{env_path}: ARCH_VERIFICATION_STATUS='verified' is blocked by the hardware-verification gate: "
-            f"missing {hw_ver_path.name} with a distros.arch attestation"
-        )
-    elif hw_ver_path.is_file():
+    if not hw_ver_path.is_file():
+        for d in reg.non_default_distros:
+            if d in supported_distros and non_default_statuses[d] == "verified":
+                env_var = reg.verification_env_var(d)
+                errors.append(
+                    f"{env_path}: {env_var}='verified' is blocked by the hardware-verification gate: "
+                    f"missing {hw_ver_path.name} with a distros.{d} attestation"
+                )
+    else:
         try:
             record = json.loads(hw_ver_path.read_text(encoding="utf-8"))
         except json.JSONDecodeError:
             # Reported above, unless DEVICE_VERIFICATION_STATUS itself is invalid (also an error).
             return errors
-        errors.extend(validate_distros_shape(record, source_label=str(hw_ver_path)))
-        if supports_arch and arch_status == "verified":
-            errors.extend(
-                validate_arch_verification_record(
-                    record,
-                    codename=codename or dir_name,
-                    fastboot_products=fastboot_products,
-                    kernel_backend=backend,
-                    expected_kernel_commit=expected_commit,
-                    boot_header_version=boot_hdr_int,
-                    has_init_boot=has_init_boot,
-                    has_vendor_boot=has_vendor_boot,
-                    has_vendor_kernel_boot=has_vendor_kernel_boot,
-                    has_dtbo=has_dtbo,
-                    avb_hash_footer=avb_hash_footer,
-                    bootctrl_backend=bootctrl_backend,
-                    bootctrl_allow_slot_switch=bootctrl_allow_slot_switch,
-                    allowed_bootloaders=allowed_bootloaders,
-                    is_ab=is_ab,
-                    source_label=str(hw_ver_path),
-                    allowed_abl_sha256=allowed_abl_sha256,
-                    allowed_xbl_sha256=allowed_xbl_sha256,
-                )
+        errors.extend(
+            validate_distros_shape(
+                record,
+                source_label=str(hw_ver_path),
+                non_default_distros=reg.non_default_distros,
             )
-        else:
-            arch = _arch_attestation(record)
-            if isinstance(arch, dict) and arch.get("verified_on_real_hardware") is True:
-                errors.append(
-                    f"{hw_ver_path}: distros.arch.verified_on_real_hardware is true while {env_path} "
-                    "does not declare Arch as verified (SUPPORTED_DISTROS / ARCH_VERIFICATION_STATUS)"
+        )
+        for d in reg.non_default_distros:
+            env_var = reg.verification_env_var(d)
+            if d in supported_distros and non_default_statuses[d] == "verified":
+                errors.extend(
+                    validate_distro_verification_record(
+                        record,
+                        distro=d,
+                        codename=codename or dir_name,
+                        fastboot_products=fastboot_products,
+                        kernel_backend=backend,
+                        expected_kernel_commit=expected_commit,
+                        boot_header_version=boot_hdr_int,
+                        has_init_boot=has_init_boot,
+                        has_vendor_boot=has_vendor_boot,
+                        has_vendor_kernel_boot=has_vendor_kernel_boot,
+                        has_dtbo=has_dtbo,
+                        avb_hash_footer=avb_hash_footer,
+                        bootctrl_backend=bootctrl_backend,
+                        bootctrl_allow_slot_switch=bootctrl_allow_slot_switch,
+                        allowed_bootloaders=allowed_bootloaders,
+                        is_ab=is_ab,
+                        source_label=str(hw_ver_path),
+                        allowed_abl_sha256=allowed_abl_sha256,
+                        allowed_xbl_sha256=allowed_xbl_sha256,
+                        verification_var=env_var,
+                    )
                 )
+            else:
+                entry = _distro_attestation(record, d)
+                if isinstance(entry, dict) and entry.get("verified_on_real_hardware") is True:
+                    errors.append(
+                        f"{hw_ver_path}: distros.{d}.verified_on_real_hardware is true while {env_path} "
+                        f"does not declare {reg.get(d).label} as verified (SUPPORTED_DISTROS / {env_var})"
+                    )
 
     return errors
 
@@ -1192,8 +1276,25 @@ def validate_docs_device_tables(
     repo_root: pathlib.Path,
     statuses: dict[str, str],
     arch_statuses: dict[str, str] | None = None,
+    *,
+    distro_statuses: dict[str, dict[str, str]] | None = None,
+    registry: distro_registry.DistroRegistry | None = None,
 ) -> list[str]:
     """Ensure README.md and docs-site overview never label an experimental device or OS as Verified."""
+    reg = registry or distro_registry.REGISTRY
+    per_distro: dict[str, dict[str, str]] = {}
+    if distro_statuses is not None:
+        per_distro.update(distro_statuses)
+    elif arch_statuses is not None:
+        per_distro["arch"] = arch_statuses
+
+    distro_by_doc_label: dict[str, tuple[str, distro_registry.DistroSpec]] = {}
+    for d in reg.non_default_distros:
+        if d in per_distro:
+            spec = reg.get(d)
+            distro_by_doc_label[spec.docs_table_label.lower()] = (d, spec)
+            distro_by_doc_label[spec.label.lower()] = (d, spec)
+
     errors: list[str] = []
     targets = (
         repo_root / "README.md",
@@ -1207,9 +1308,11 @@ def validate_docs_device_tables(
             if not stripped.startswith("|"):
                 continue
             cells = [c.strip() for c in stripped.strip("|").split("|")]
-            if arch_statuses is not None and len(cells) >= 2:
+            if distro_by_doc_label and len(cells) >= 2:
                 os_label = " ".join(cells[0].replace("*", "").replace("_", "").replace("`", "").split()).lower()
-                if os_label == "arch linux arm":
+                if os_label in distro_by_doc_label:
+                    d_id, d_spec = distro_by_doc_label[os_label]
+                    d_statuses = per_distro[d_id]
                     # A semicolon separates device groups with independent status labels.
                     for cell_text in cells[1].split(";"):
                         cell_norm = " ".join(cell_text.replace("*", "").replace("_", "").split()).lower()
@@ -1221,19 +1324,19 @@ def validate_docs_device_tables(
                         )
                         claims_verified = has_verified_lbl or not has_exp_lbl
                         listed_devs = list(dict.fromkeys(re.findall(r"`([a-z0-9][a-z0-9._-]*)`", cell_text)))
-                        for known_dev in sorted(set(statuses) | set(arch_statuses)):
+                        for known_dev in sorted(set(statuses) | set(d_statuses)):
                             if known_dev not in listed_devs and re.search(rf"\b{re.escape(known_dev)}\b", cell_norm):
                                 listed_devs.append(known_dev)
                         for dev in listed_devs:
-                            if dev not in arch_statuses:
+                            if dev not in d_statuses:
                                 errors.append(
-                                    f"{doc_path}:{line_no}: Arch Linux ARM table lists '{dev}', "
-                                    "which does not declare 'arch' in SUPPORTED_DISTROS"
+                                    f"{doc_path}:{line_no}: {d_spec.label} table lists '{dev}', "
+                                    f"which does not declare '{d_id}' in SUPPORTED_DISTROS"
                                 )
-                            elif claims_verified and arch_statuses[dev] != "verified":
+                            elif claims_verified and d_statuses[dev] != "verified":
                                 errors.append(
-                                    f"{doc_path}:{line_no}: Arch Linux ARM table claims '{dev}' is verified, "
-                                    f"but devices/{dev}/device.env has ARCH_VERIFICATION_STATUS={arch_statuses[dev]!r}"
+                                    f"{doc_path}:{line_no}: {d_spec.label} table claims '{dev}' is verified, "
+                                    f"but devices/{dev}/device.env has {d_spec.verification_env_var}={d_statuses[dev]!r}"
                                 )
                     continue
             if len(cells) < 4:
@@ -1259,15 +1362,18 @@ def validate_docs_device_tables(
                         f"devices/{codename_cell}/device.env but table claims {cells[3]!r} "
                         f"(expected one of {sorted(DOCS_EXPERIMENTAL_STATUS_LABELS)})"
                     )
-            if arch_statuses is not None and len(cells) >= 5:
+            if per_distro and len(cells) >= 5:
                 notes_norm = " ".join(cells[4].replace("*", "").replace("_", "").split()).lower()
-                if "arch linux arm" in notes_norm and "experimental" not in notes_norm:
-                    if arch_statuses.get(codename_cell) != "verified":
-                        errors.append(
-                            f"{doc_path}:{line_no}: device '{codename_cell}' Notes mention 'Arch Linux ARM' "
-                            f"without an experimental qualifier, but ARCH_VERIFICATION_STATUS="
-                            f"{arch_statuses.get(codename_cell)!r}"
-                        )
+                for d_id, d_statuses in per_distro.items():
+                    d_spec = reg.get(d_id)
+                    label_lc = d_spec.label.lower()
+                    if label_lc in notes_norm and "experimental" not in notes_norm:
+                        if d_statuses.get(codename_cell) != "verified":
+                            errors.append(
+                                f"{doc_path}:{line_no}: device '{codename_cell}' Notes mention '{d_spec.label}' "
+                                f"without an experimental qualifier, but {d_spec.verification_env_var}="
+                                f"{d_statuses.get(codename_cell)!r}"
+                            )
     return errors
 
 
@@ -1298,35 +1404,75 @@ def validate_ci_devices_json(
     return errors
 
 
+def validate_ci_distro_devices_json(
+    devices_json: str,
+    distro: str,
+    distro_statuses: dict[str, str],
+    *,
+    source_label: str | None = None,
+    registry: distro_registry.DistroRegistry | None = None,
+) -> list[str]:
+    """Validate a non-default distro's `<DISTRO>_DEVICES_JSON` matrix (every device supports and verifies it)."""
+    reg = registry or distro_registry.REGISTRY
+    spec = reg.get(distro)
+    matrix_var = spec.ci_matrix_var
+    label = source_label or f"--check-ci-{distro}-devices"
+    try:
+        devices = json.loads(devices_json)
+    except json.JSONDecodeError as exc:
+        return [f"{label}: invalid {matrix_var} literal: {exc}"]
+    if not isinstance(devices, list):
+        return [f"{label}: {matrix_var} must be a JSON array of device codenames"]
+    errors: list[str] = []
+    for dev in devices:
+        if not isinstance(dev, str) or dev not in distro_statuses:
+            errors.append(f"{label}: {matrix_var} lists {dev!r}, which has no {distro!r} in SUPPORTED_DISTROS")
+        elif distro_statuses[dev] != "verified":
+            errors.append(
+                f"{label}: default {spec.short_label} CI/release matrix includes unverified device {dev!r} "
+                f"({spec.verification_env_var}={distro_statuses[dev]!r}); keep it in workflow_dispatch only"
+            )
+    return errors
+
+
 def validate_ci_arch_devices_json(
     devices_json: str,
     arch_statuses: dict[str, str],
     *,
     source_label: str = "--check-ci-arch-devices",
 ) -> list[str]:
-    """Validate an ARCH_DEVICES_JSON matrix: every device supports Arch and is Arch-verified (may be empty)."""
-    try:
-        devices = json.loads(devices_json)
-    except json.JSONDecodeError as exc:
-        return [f"{source_label}: invalid ARCH_DEVICES_JSON literal: {exc}"]
-    if not isinstance(devices, list):
-        return [f"{source_label}: ARCH_DEVICES_JSON must be a JSON array of device codenames"]
-    errors: list[str] = []
-    for dev in devices:
-        if not isinstance(dev, str) or dev not in arch_statuses:
-            errors.append(f"{source_label}: ARCH_DEVICES_JSON lists {dev!r}, which has no 'arch' in SUPPORTED_DISTROS")
-        elif arch_statuses[dev] != "verified":
-            errors.append(
-                f"{source_label}: default Arch CI/release matrix includes unverified device {dev!r} "
-                f"(ARCH_VERIFICATION_STATUS={arch_statuses[dev]!r}); keep it in workflow_dispatch only"
-            )
-    return errors
+    """Backward-compatible wrapper validating ARCH_DEVICES_JSON."""
+    return validate_ci_distro_devices_json(
+        devices_json,
+        "arch",
+        arch_statuses,
+        source_label=source_label,
+    )
 
 
-def _validate_ci_arch_matrices(
-    lines: list[str], arch_statuses: dict[str, str], ci_path: pathlib.Path
+def _validate_ci_distro_matrices(
+    lines: list[str],
+    distro_statuses: dict[str, dict[str, str]],
+    ci_path: pathlib.Path,
+    *,
+    registry: distro_registry.DistroRegistry | None = None,
 ) -> list[str]:
-    """Check every ARCH_DEVICES_JSON assignment that can run outside workflow_dispatch."""
+    """Check every non-default `<DISTRO>_DEVICES_JSON` assignment that can run outside workflow_dispatch."""
+    reg = registry or distro_registry.REGISTRY
+    patterns: list[tuple[str, str, re.Pattern[str], re.Pattern[str], re.Pattern[str]]] = []
+    for d in reg.non_default_distros:
+        var = reg.ci_matrix_var(d)
+        escaped = re.escape(var)
+        patterns.append(
+            (
+                d,
+                var,
+                re.compile(rf"(?<![A-Za-z0-9_]){escaped}\+?="),
+                re.compile(rf"""^(?:export\s+)?{escaped}='(\[[^\n']*\])'(?:\s+#.*)?$"""),
+                re.compile(rf"""^(?:export\s+)?{escaped}=(?:""|''|"?\[\]"?)?(?:\s+#.*)?$"""),
+            )
+        )
+
     errors: list[str] = []
     # One entry per open shell `if`: is the current branch limited to workflow_dispatch?
     branches: list[bool] = []
@@ -1339,40 +1485,87 @@ def _validate_ci_arch_matrices(
             branches[-1] = is_dispatch
         elif branches and stripped == "fi":
             branches.pop()
-        if ARCH_DEVICES_ASSIGN_RE.search(stripped) and not stripped.startswith("#") and not any(branches):
-            label = f"{ci_path}:{line_no}"
-            m = ARCH_DEVICES_JSON_RE.fullmatch(stripped)
-            if m:
-                errors.extend(validate_ci_arch_devices_json(m.group(1), arch_statuses, source_label=label))
-            elif not ARCH_DEVICES_EMPTY_RE.fullmatch(stripped):
-                errors.append(
-                    f"{label}: ARCH_DEVICES_JSON outside workflow_dispatch must be a single-quoted JSON array literal"
-                )
+        if stripped.startswith("#") or any(branches):
+            continue
+        for d, var, assign_re, json_re, empty_re in patterns:
+            if assign_re.search(stripped):
+                label = f"{ci_path}:{line_no}"
+                m = json_re.fullmatch(stripped)
+                if m:
+                    errors.extend(
+                        validate_ci_distro_devices_json(
+                            m.group(1),
+                            d,
+                            distro_statuses.get(d, {}),
+                            source_label=label,
+                            registry=reg,
+                        )
+                    )
+                elif not empty_re.fullmatch(stripped):
+                    errors.append(
+                        f"{label}: {var} outside workflow_dispatch must be a single-quoted JSON array literal"
+                    )
     return errors
 
 
-def collect_arch_statuses(repo_root: pathlib.Path) -> dict[str, str]:
-    """Map each device that lists 'arch' in SUPPORTED_DISTROS to its ARCH_VERIFICATION_STATUS."""
+def collect_distro_statuses(
+    repo_root: pathlib.Path,
+    distro: str,
+    *,
+    registry: distro_registry.DistroRegistry | None = None,
+) -> dict[str, str]:
+    """Map each device that lists `distro` in SUPPORTED_DISTROS to its verification status."""
+    reg = registry or distro_registry.REGISTRY
+    spec = reg.get(distro)
     result: dict[str, str] = {}
     for env_path in sorted((repo_root / "devices").glob("*/device.env")):
         try:
-            parsed = parse_env_file(env_path.read_text(encoding="utf-8"), source_label=str(env_path))
-            if "arch" in parse_supported_distros(parsed.get("SUPPORTED_DISTROS")):
-                result[env_path.parent.name] = parsed.get("ARCH_VERIFICATION_STATUS", "experimental")
+            parsed = parse_env_file(
+                env_path.read_text(encoding="utf-8"),
+                source_label=str(env_path),
+                registry=reg,
+            )
+            supported = parse_supported_distros(
+                parsed.get("SUPPORTED_DISTROS"),
+                known_distros=reg.known_distros,
+                default_distro=reg.default_distro,
+            )
+            if distro in supported:
+                result[env_path.parent.name] = parsed.get(spec.verification_env_var, "experimental")
         except ValueError:
             continue  # reported by validate_device_profile_dir()
     return result
+
+
+def collect_all_distro_statuses(
+    repo_root: pathlib.Path,
+    *,
+    registry: distro_registry.DistroRegistry | None = None,
+) -> dict[str, dict[str, str]]:
+    """Map every non-default distro ID to `{device_codename: verification_status}`."""
+    reg = registry or distro_registry.REGISTRY
+    return {d: collect_distro_statuses(repo_root, d, registry=reg) for d in reg.non_default_distros}
+
+
+def collect_arch_statuses(repo_root: pathlib.Path) -> dict[str, str]:
+    """Backward-compatible wrapper mapping Arch-supporting devices to ARCH_VERIFICATION_STATUS."""
+    return collect_distro_statuses(repo_root, "arch")
 
 
 def validate_ci_default_matrices(
     repo_root: pathlib.Path,
     statuses: dict[str, str],
     arch_statuses: dict[str, str] | None = None,
+    *,
+    distro_statuses: dict[str, dict[str, str]] | None = None,
+    registry: distro_registry.DistroRegistry | None = None,
 ) -> list[str]:
     """Ensure .github/workflows/ci.yml default push/PR/release matrices contain only verified devices.
 
-    ARCH_DEVICES_JSON is optional; when present it is held to the same rule per ARCH_VERIFICATION_STATUS.
+    Per-distro matrices (`<DISTRO>_DEVICES_JSON`, e.g. `ARCH_DEVICES_JSON`) are optional; when
+    present outside workflow_dispatch they are held to the same rule per `<DISTRO>_VERIFICATION_STATUS`.
     """
+    reg = registry or distro_registry.REGISTRY
     errors: list[str] = []
     ci_path = repo_root / ".github" / "workflows" / "ci.yml"
     if not ci_path.is_file():
@@ -1402,9 +1595,71 @@ def validate_ci_default_matrices(
             f"{ci_path}: no non-workflow_dispatch DEVICES_JSON matrix assignments found; "
             "refusing silent pass (update verify_device_profiles.py if ci.yml matrix logic changed)"
         )
-    if arch_statuses is None:
-        arch_statuses = collect_arch_statuses(repo_root)
-    errors.extend(_validate_ci_arch_matrices(lines, arch_statuses, ci_path))
+    if distro_statuses is None:
+        distro_statuses = collect_all_distro_statuses(repo_root, registry=reg)
+    else:
+        distro_statuses = dict(distro_statuses)
+    if arch_statuses is not None:
+        distro_statuses["arch"] = arch_statuses
+    errors.extend(_validate_ci_distro_matrices(lines, distro_statuses, ci_path, registry=reg))
+    # Verify composite rootfs dispatcher wires every registered distro's ci_action when present.
+    dispatcher_path = repo_root / ".github" / "actions" / "build-rootfs" / "action.yml"
+    if dispatcher_path.is_file():
+        dispatcher_text = dispatcher_path.read_text(encoding="utf-8")
+        for d in reg.order:
+            action_ref = f"./{reg.get(d).ci_action}"
+            if action_ref not in dispatcher_text:
+                errors.append(
+                    f"{dispatcher_path}: distro {d!r} is registered in rootfs/distros.json "
+                    f"but its ci_action ({action_ref!r}) is not wired in build-rootfs/action.yml"
+                )
+    # Verify workflow_dispatch.inputs.distro.options includes every registered distro when present.
+    for idx, line in enumerate(lines):
+        m_distro_key = re.fullmatch(r"(\s+)distro:\s*", line)
+        if not m_distro_key:
+            continue
+        distro_indent = len(m_distro_key.group(1))
+        opts: set[str] | None = None
+        scan = idx + 1
+        while scan < len(lines):
+            sub = lines[scan]
+            stripped_sub = sub.strip()
+            if not stripped_sub or stripped_sub.startswith("#"):
+                scan += 1
+                continue
+            sub_indent = len(sub) - len(sub.lstrip(" "))
+            if sub_indent <= distro_indent:
+                break
+            m_flow = re.fullmatch(r"options:\s*\[([^\]]*)\]", stripped_sub)
+            if m_flow:
+                opts = {tok.strip().strip("'\"") for tok in m_flow.group(1).split(",") if tok.strip()}
+                break
+            if re.fullmatch(r"options:\s*", stripped_sub):
+                opts = set()
+                opt_indent = sub_indent
+                scan += 1
+                while scan < len(lines):
+                    item_line = lines[scan]
+                    item_stripped = item_line.strip()
+                    if not item_stripped or item_stripped.startswith("#"):
+                        scan += 1
+                        continue
+                    item_indent = len(item_line) - len(item_line.lstrip(" "))
+                    if item_indent <= opt_indent:
+                        break
+                    m_item = re.fullmatch(r"-\s*(['\"]?)([^'\"]+)\1", item_stripped)
+                    if m_item:
+                        opts.add(m_item.group(2).strip())
+                    scan += 1
+                break
+            scan += 1
+        if opts is not None:
+            for d in reg.order:
+                if d not in opts:
+                    errors.append(
+                        f"{ci_path}:{idx + 1}: workflow_dispatch.inputs.distro.options is missing registered distro {d!r}"
+                    )
+        break
     return errors
 
 
@@ -1413,7 +1668,16 @@ def validate_repo_devices(
     *,
     crosscheck_bash: bool = True,
 ) -> tuple[list[str], list[tuple[str, str]]]:
-    """Validate all devices/*/device.env profiles, docs tables, and CI default matrices."""
+    """Validate rootfs/distros.json, all devices/*/device.env profiles, docs tables, and CI default matrices."""
+    manifest_path = repo_root / "rootfs" / "distros.json"
+    if manifest_path.is_file():
+        try:
+            reg = distro_registry.load_distro_registry(repo_root)
+        except ValueError as exc:
+            return [str(exc)], []
+    else:
+        reg = distro_registry.REGISTRY
+
     versions_path = repo_root / "kernel" / "VERSIONS.env"
     devices_dir = repo_root / "devices"
     if not versions_path.is_file():
@@ -1442,6 +1706,7 @@ def validate_repo_devices(
             base_versions,
             versions_path=versions_path,
             crosscheck_bash=crosscheck_bash,
+            registry=reg,
         )
         all_errors.extend(errs)
         env_path = ddir / "device.env"
@@ -1452,15 +1717,20 @@ def validate_repo_devices(
                     base_versions,
                     source_label=str(env_path),
                     strict=True,
+                    registry=reg,
                 )
                 summary.append((ddir.name, parsed.get("DEVICE_VERIFICATION_STATUS", "experimental")))
             except ValueError:
                 summary.append((ddir.name, "<parse-error>"))
 
     statuses = dict(summary)
-    arch_statuses = collect_arch_statuses(repo_root)
-    all_errors.extend(validate_docs_device_tables(repo_root, statuses, arch_statuses=arch_statuses))
-    all_errors.extend(validate_ci_default_matrices(repo_root, statuses, arch_statuses=arch_statuses))
+    all_distro_statuses = collect_all_distro_statuses(repo_root, registry=reg)
+    all_errors.extend(
+        validate_docs_device_tables(repo_root, statuses, distro_statuses=all_distro_statuses, registry=reg)
+    )
+    all_errors.extend(
+        validate_ci_default_matrices(repo_root, statuses, distro_statuses=all_distro_statuses, registry=reg)
+    )
     return all_errors, summary
 
 
@@ -1476,8 +1746,9 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--check-ci-devices",
-        default=None,
-        help="Optional resolved JSON array of CI target devices to validate as verified-only",
+        action="append",
+        default=[],
+        help="Optional resolved JSON array of CI target devices to validate as verified-only (repeatable)",
     )
     parser.add_argument(
         "--check-ci-arch-devices",
@@ -1485,16 +1756,73 @@ def main(argv: list[str] | None = None) -> int:
         metavar="JSON",
         help="Optional resolved JSON array of CI Arch devices to validate as Arch-verified only (may be [])",
     )
+    parser.add_argument(
+        "--check-ci-distro-devices",
+        action="append",
+        default=[],
+        metavar="DISTRO=JSON",
+        help="Optional resolved per-distro JSON array (e.g. arch='[\"raven\"]') to validate as verified only",
+    )
     args = parser.parse_args(argv)
     errors, summary = validate_repo_devices(args.repo_root)
-    if args.check_ci_devices is not None:
-        errors.extend(validate_ci_devices_json(args.check_ci_devices, dict(summary)))
-    arch_statuses = collect_arch_statuses(args.repo_root)
-    if args.check_ci_arch_devices is not None:
-        errors.extend(validate_ci_arch_devices_json(args.check_ci_arch_devices, arch_statuses))
+    for ci_devices_json in args.check_ci_devices:
+        errors.extend(validate_ci_devices_json(ci_devices_json, dict(summary)))
+    try:
+        reg = (
+            distro_registry.load_distro_registry(args.repo_root)
+            if (args.repo_root / "rootfs" / "distros.json").is_file()
+            else distro_registry.REGISTRY
+        )
+    except ValueError:
+        reg = None
+    all_distro_statuses = collect_all_distro_statuses(args.repo_root, registry=reg) if reg is not None else {}
+    if reg is not None and args.check_ci_arch_devices is not None:
+        errors.extend(
+            validate_ci_distro_devices_json(
+                args.check_ci_arch_devices,
+                "arch",
+                all_distro_statuses.get("arch", {}),
+                source_label="--check-ci-arch-devices",
+                registry=reg,
+            )
+        )
+    for spec in args.check_ci_distro_devices if reg is not None else []:
+        if "=" not in spec:
+            errors.append(f"--check-ci-distro-devices: expected DISTRO=JSON (got {spec!r})")
+            continue
+        distro_name, devices_json = spec.split("=", 1)
+        distro_name = distro_name.strip()
+        if distro_name == reg.default_distro:
+            errors.extend(
+                validate_ci_devices_json(
+                    devices_json,
+                    dict(summary),
+                    source_label=f"--check-ci-distro-devices {distro_name}",
+                )
+            )
+        elif distro_name not in reg.known_distros:
+            errors.append(
+                f"--check-ci-distro-devices: unknown distro {distro_name!r} "
+                f"(expected one of {sorted(reg.known_distros)})"
+            )
+        else:
+            errors.extend(
+                validate_ci_distro_devices_json(
+                    devices_json,
+                    distro_name,
+                    all_distro_statuses.get(distro_name, {}),
+                    source_label=f"--check-ci-distro-devices {distro_name}",
+                    registry=reg,
+                )
+            )
     for codename, status in summary:
-        arch_note = f" (arch={arch_statuses[codename]})" if codename in arch_statuses else ""
-        print(f"  device profile {codename:12s}: verification_status={status}{arch_note}")
+        extra_notes = [
+            f"{d}={all_distro_statuses[d][codename]}"
+            for d in (reg.non_default_distros if reg is not None else ())
+            if codename in all_distro_statuses.get(d, {})
+        ]
+        note_str = f" ({', '.join(extra_notes)})" if extra_notes else ""
+        print(f"  device profile {codename:12s}: verification_status={status}{note_str}")
     if errors:
         print("ERROR: device profile / hardware-verification gate failed:", file=sys.stderr)
         for err in errors:

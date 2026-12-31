@@ -27,6 +27,8 @@ import {
 import { createEmptyDisabledVbmeta, patchVbmetaDisableVerityAndVerification } from "../fastboot/vbmeta";
 import {
   DISTRO_LABELS,
+  distroSupportsWorkload,
+  getDistroMetadata,
   matchesDeviceProduct,
   supportsFrigateInternalCamera,
   supportsFrigatePreset,
@@ -878,7 +880,7 @@ function Completion({ device, releases, imageSelection, config, outcome, onReset
                   : <> / <code>headless</code> and change the password with <code>passwd</code>.</>}
               </li>
               <li>
-                {imageSelection.selectedDistro === "arch" ? (
+                {getDistroMetadata(imageSelection.selectedDistro).serialWifiHintKind === "nmcli" ? (
                   <>Join Wi-Fi with <code>sudo nmcli device wifi connect "YourNetwork" --ask</code>, then use SSH.</>
                 ) : "Configure Wi-Fi with Netplan before using SSH."}
               </li>
@@ -911,7 +913,7 @@ function Completion({ device, releases, imageSelection, config, outcome, onReset
             </li>
           )}
           <li>{device.fastbootReturnHint}</li>
-          {config.customize && imageSelection.selectedDistro === "debian" && supportsFrigatePreset(device) && config.frigate.enabled && seeded && (
+          {config.customize && distroSupportsWorkload(imageSelection.selectedDistro, "frigate") && supportsFrigatePreset(device) && config.frigate.enabled && seeded && (
             <li>
               Frigate installs in the background after SSH is up: <code>tail -f /var/log/frigate-bootstrap.log</code>
             </li>
@@ -921,7 +923,7 @@ function Completion({ device, releases, imageSelection, config, outcome, onReset
               KDE Plasma installs in the background. Follow progress with <code>journalctl -fu kde-desktop-bootstrap.service</code>.
             </li>
           )}
-          {config.customize && imageSelection.selectedDistro === "debian" && config.kismet.enabled && seeded && (
+          {config.customize && distroSupportsWorkload(imageSelection.selectedDistro, "kismet") && config.kismet.enabled && seeded && (
             <li>
               Kismet installs in the background after SSH is up: <code>tail -f /var/log/kismet-bootstrap.log</code>.{" "}
               {config.kismet.webAccess === "lan" ? (

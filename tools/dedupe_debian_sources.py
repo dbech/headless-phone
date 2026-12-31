@@ -203,14 +203,24 @@ def _parse_specs_tsv(specs_path: Path) -> list[tuple[str, str]]:
     return specs
 
 
+def _non_default_rootfs_prefixes() -> tuple[str, ...]:
+    try:
+        from tools import distros as distro_registry
+    except ImportError:
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import distros as distro_registry  # type: ignore[no-redef]
+    return tuple(f"{distro_registry.get_distro(d).rootfs_subdir}-" for d in distro_registry.NON_DEFAULT_DISTROS)
+
+
 def _discover_debian_artifact_dirs(artifacts_dir: Path) -> list[tuple[str, Path]]:
     if not artifacts_dir.is_dir():
         raise DebianSourceDedupeError(f"artifacts directory does not exist: {artifacts_dir}")
+    non_default_prefixes = _non_default_rootfs_prefixes()
     found: list[tuple[str, Path]] = []
     for entry in sorted(artifacts_dir.iterdir(), key=lambda p: p.name):
         if not entry.is_dir():
             continue
-        if not entry.name.startswith("rootfs-") or entry.name.startswith("rootfs-arch-"):
+        if not entry.name.startswith("rootfs-") or entry.name.startswith(non_default_prefixes):
             continue
         device = entry.name[len("rootfs-") :]
         if not SAFE_DEVICE_RE.match(device):

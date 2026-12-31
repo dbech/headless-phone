@@ -111,8 +111,13 @@ BOOTCTRL_XBL_VAL="${BOOTCTRL_ALLOW_XBL_SHA256:-}"
 BOOTCTRL_SLOT_SWITCH_VAL="${BOOTCTRL_ALLOW_SLOT_SWITCH:-1}"
 
 # BOOTCTRL_* in device.env is qualified on Debian. Arch receives no bootloader
-# writes until ARCH_VERIFICATION_STATUS="verified" passes its own hardware gate.
-if [[ "${ARCH_VERIFICATION_STATUS:-experimental}" != "verified" ]]; then
+# writes until its canonical verification var (ARCH_VERIFICATION_STATUS) passes its hardware gate.
+ARCH_VER_VAR="$(python3 "${REPO_ROOT}/tools/distros.py" --repo-root "${REPO_ROOT}" field arch verification_env_var)"
+ARCH_VER_STATUS="experimental"
+if [[ "${ARCH_VER_VAR}" =~ ^[A-Z][A-Z0-9_]*$ ]]; then
+  ARCH_VER_STATUS="${!ARCH_VER_VAR:-experimental}"
+fi
+if [[ "${ARCH_VER_STATUS}" != "verified" ]]; then
   BOOTCTRL_BACKEND_VAL="none"
   BOOTCTRL_BOOTLOADERS_VAL=""
   BOOTCTRL_ABL_VAL=""

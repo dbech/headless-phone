@@ -10,8 +10,10 @@ Outputs (0700 dir, 0600 credential-bearing files on POSIX):
   <out-dir>/user-data
   <out-dir>/network-config   (only when network overrides/Wi-Fi are specified)
 
-Debian images get their network settings as Netplan. Arch Linux ARM images (--distro arch) get
-NetworkManager profiles through user-data, and network-config only stops cloud-init from adding its own.
+Seed format is selected from distro capabilities in rootfs/distros.json:
+  - network_backend == "netplan": renders Netplan v2 network-config (plus wpa_supplicant AP unit).
+  - network_backend == "networkmanager": renders NetworkManager keyfiles via user-data and disables
+    cloud-init network generation so NetworkManager owns the profiles cleanly.
 """
 
 from __future__ import annotations
@@ -28,6 +30,12 @@ import struct
 import sys
 import uuid
 from pathlib import Path
+
+_TOOLS_DIR = Path(__file__).resolve().parent
+if str(_TOOLS_DIR.parent) not in sys.path:
+    sys.path.insert(0, str(_TOOLS_DIR.parent))
+
+from tools import distros as distro_registry  # noqa: E402
 
 try:
     import yaml
@@ -49,7 +57,8 @@ FACTORY_USER = "admin"
 LEGACY_FACTORY_USER = "pixel"
 DEFAULT_WIFI_AP_IP = "10.42.0.1/24"
 WIFI_AP_BAND_FREQ = {"2.4ghz": 2437, "5ghz": 5180}
-DISTROS = ("debian", "arch")
+DEFAULT_DISTRO = distro_registry.DEFAULT_DISTRO
+DISTROS = distro_registry.DISTROS
 NM_WIFI_AP_BAND = {"2.4ghz": "bg", "5ghz": "a"}
 NM_CONNECTIONS_DIR = "/etc/NetworkManager/system-connections"
 # SSIDs NetworkManager reads back unchanged as plain text; anything else is written as a byte list.
@@ -348,16 +357,24 @@ def _build_wifi_ap_files(
     ]
 
 
-def resolve_distro(cfg: dict, distro: str | None = None) -> str:
+def resolve_distro(
+    cfg: dict,
+    distro: str | None = None,
+    *,
+    registry: distro_registry.DistroRegistry | None = None,
+) -> str:
     """Pick the target distro from the caller and the config file; they must agree when both are set."""
+    reg = registry or distro_registry.REGISTRY
     raw_cfg = cfg.get("distro")
     from_cfg = str(raw_cfg).strip().lower() if raw_cfg is not None else ""
+    allowed = reg.order
     for value in (distro, from_cfg):
-        if value and value not in DISTROS:
-            raise SystemExit(f"ERROR: invalid distro {value!r} (expected 'debian' or 'arch')")
+        if value and value not in allowed:
+            expected = ", ".join(repr(d) for d in allowed)
+            raise SystemExit(f"ERROR: invalid distro {value!r} (expected one of: {expected})")
     if distro and from_cfg and distro != from_cfg:
         raise SystemExit(f"ERROR: config sets distro {from_cfg!r}, but the target image is {distro!r}")
-    return distro or from_cfg or "debian"
+    return distro or from_cfg or reg.default_distro
 
 
 def _nm_ssid(ssid: str) -> str:
@@ -476,9 +493,13 @@ def build_seed(
     *,
     image_factory_user: str | None = None,
     distro: str | None = None,
+    registry: distro_registry.DistroRegistry | None = None,
 ) -> dict[str, str]:
-    """Render the NoCloud files. `distro` defaults to cfg["distro"], then "debian"."""
-    is_arch = resolve_distro(cfg, distro) == "arch"
+    """Render the NoCloud files. `distro` defaults to cfg["distro"], then the registry default."""
+    reg = registry or distro_registry.REGISTRY
+    target_distro = resolve_distro(cfg, distro, registry=reg)
+    distro_spec = reg.get(target_distro)
+    uses_nm = distro_spec.network_backend == "networkmanager"
     raw_hostname = cfg.get("hostname")
     hostname = str(raw_hostname).strip() if raw_hostname is not None else ""
     if hostname and not HOSTNAME_RE.match(hostname):
@@ -540,10 +561,7 @@ def build_seed(
     ud.append(f"ssh_pwauth: {'false' if disable_pwauth else 'true'}")
     ud.append("users:")
     ud.append(f"  - name: {yaml_scalar(username)}")
-    if is_arch:
-        ud.append("    groups: [wheel, dialout, plugdev, kvm, audio, video, render, input]")
-    else:
-        ud.append("    groups: [sudo, dialout, plugdev]")
+    ud.append(f"    groups: [{', '.join(distro_spec.user_groups)}]")
     ud.append("    shell: /bin/bash")
     ud.append("    sudo: ALL=(ALL) NOPASSWD:ALL")
     ud.append("    lock_passwd: false")
@@ -639,8 +657,8 @@ def build_seed(
 
     write_files: list[tuple[str, str, str, str]] = []
     nm_profiles: list[str] = []
-    if is_arch:
-        # As on Debian, static_ip is for wired Ethernet; Wi-Fi clients use DHCP.
+    if uses_nm:
+        # As with Netplan, static_ip is for wired Ethernet; Wi-Fi clients use DHCP.
         if static_ip:
             nm_profiles.append("headless-wired")
             write_files.append(
@@ -685,16 +703,16 @@ def build_seed(
             ud.append("    content: |")
             ud.append(_indent_block(wf_content.rstrip("\n"), 6))
 
-    # cloud-init applies `groups:` only to users it creates, so an existing Arch user needs all of them here.
-    optional_groups = "docker kvm audio video render"
-    if is_arch:
-        optional_groups = f"wheel dialout plugdev {optional_groups} input"
-    runcmd: list[str] = [
-        # Grant optional container/hardware groups only when present in the image
-        # (consistent across INSTALL_DOCKER=0/1 and devices with varying hardware groups).
-        f'for g in {optional_groups}; do if getent group "$g" >/dev/null; then usermod -aG "$g" {username}; fi; done',
-    ]
-    if is_arch:
+    # cloud-init applies `groups:` only to users it creates, so pre-existing users receive optional groups here.
+    optional_groups = " ".join(distro_spec.optional_groups)
+    runcmd: list[str] = []
+    if optional_groups:
+        runcmd.append(
+            # Grant optional container/hardware groups only when present in the image
+            # (consistent across INSTALL_DOCKER=0/1 and devices with varying hardware groups).
+            f'for g in {optional_groups}; do if getent group "$g" >/dev/null; then usermod -aG "$g" {username}; fi; done'
+        )
+    if uses_nm:
         if has_wifi:
             runcmd.append("rfkill unblock wifi 2>/dev/null || true")
         if wifi_country:
@@ -704,14 +722,15 @@ def build_seed(
             # Replaces a default DHCP profile that is already up. Without a link this fails,
             # and NetworkManager connects by itself later.
             runcmd.extend(f"nmcli --wait 0 connection up id {name} 2>/dev/null || true" for name in nm_profiles)
-        # The unit is sshd.service on Arch; pick up the ssh_pwauth setting.
-        runcmd.append(
-            "systemctl try-reload-or-restart sshd.service 2>/dev/null || "
-            "systemctl try-reload-or-restart ssh.service 2>/dev/null || true"
-        )
     elif has_wifi_ap:
         runcmd.append(
             "systemctl daemon-reload && (networkctl reload 2>/dev/null || true) && (networkctl reconfigure wlan0 2>/dev/null || true) && systemctl enable --now --no-block headless-wifi-ap.service"
+        )
+    if distro_spec.ssh_service != "ssh.service":
+        # Pick up ssh_pwauth when the distro's SSH unit is not Debian's ssh.service.
+        runcmd.append(
+            f"systemctl try-reload-or-restart {distro_spec.ssh_service} 2>/dev/null || "
+            "systemctl try-reload-or-restart ssh.service 2>/dev/null || true"
         )
     runcmd.extend(str(c) for c in (cfg.get("runcmd") or []))
 
@@ -726,7 +745,7 @@ def build_seed(
     # Use separate en* and eth* stanzas because Netplan match.name takes a single glob, not "|".
     # In Wi-Fi AP mode, keep explicit ethernets: stanzas (without wifis: wlan0:) so cloud-init never
     # generates an auto-DHCP fallback on wlan0/dummy0 while 05-headless-wifi-ap.network owns wlan0.
-    if is_arch:
+    if uses_nm:
         if nm_profiles:
             # Otherwise cloud-init writes its own DHCP profile, with a higher priority than ours.
             files["network-config"] = "config: disabled\n"

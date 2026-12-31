@@ -31,7 +31,7 @@ from pathlib import Path
 from typing import Any
 
 from avb_footer import verify_hash_footer
-from mkconfig import DISTROS, LEGACY_FACTORY_USER, USERNAME_RE, build_seed, load_yaml_config, write_seed_dir
+from mkconfig import DEFAULT_DISTRO, DISTROS, LEGACY_FACTORY_USER, USERNAME_RE, build_seed, load_yaml_config, write_seed_dir
 from triage import (
     _parse_int_size,
     classify_fastboot_layout,
@@ -335,16 +335,17 @@ def _resolve_ext4_factory_user_from_reader(
 
 
 def _resolve_ext4_distro_from_reader(read_at: Any, logical_size: int, path: Path) -> str:
-    """Read /etc/headless-phone/distro; only images without the file are taken to be Debian."""
+    """Read /etc/headless-phone/distro; only images without the file default to the default distro."""
     status, raw = _lookup_ext4_path_from_reader(read_at, logical_size, "/etc/headless-phone/distro", max_bytes=64)
     if status == "absent":
-        return "debian"
+        return DEFAULT_DISTRO
     if status != "ok" or raw is None:
         raise SystemExit(f"ERROR: invalid or unreadable /etc/headless-phone/distro in {path} ({status})")
     distro = raw.decode("utf-8", errors="replace").strip()
     if distro not in DISTROS:
+        expected = ", ".join(repr(d) for d in DISTROS)
         raise SystemExit(
-            f"ERROR: invalid /etc/headless-phone/distro in {path}: {distro!r} (expected 'debian' or 'arch')"
+            f"ERROR: invalid /etc/headless-phone/distro in {path}: {distro!r} (expected one of: {expected})"
         )
     return distro
 

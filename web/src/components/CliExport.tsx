@@ -10,7 +10,10 @@ import { validateHeadlessConfig, type HeadlessConfig } from "../config/schema";
 import { buildNoCloudSeed } from "../config/seed";
 import type { SlotName } from "../fastboot/guardrails";
 import {
+  DEFAULT_DISTRO,
   DISTRO_LABELS,
+  distroSupportsWorkload,
+  getDistroMetadata,
   getEffectiveVerificationStatus,
   supportsFrigateInternalCamera,
   supportsFrigatePreset,
@@ -69,10 +72,11 @@ export function CliExportDialog({
 
   const bootOnly = imageSelection.bootOnly;
   const distro = imageSelection.selectedDistro;
+  const distroMeta = getDistroMetadata(distro);
   const vbmetaMode = imageSelection.vbmeta.mode;
   const customize = config.customize && !bootOnly;
-  const effectiveFrigateSupported = distro === "debian" && frigateSupported && supportsFrigatePreset(device);
-  const effectiveKismetSupported = distro === "debian" && device.supportsKismet;
+  const effectiveFrigateSupported = distroSupportsWorkload(distro, "frigate") && frigateSupported && supportsFrigatePreset(device);
+  const effectiveKismetSupported = distroSupportsWorkload(distro, "kismet") && device.supportsKismet;
   const frigateInternalCameraSupported = supportsFrigateInternalCamera(device);
   const seedOptions = useMemo(
     () => ({
@@ -136,7 +140,7 @@ export function CliExportDialog({
   );
   const localUnresolvedNoCreds =
     customize &&
-    distro === "debian" &&
+    distroMeta.hasLegacyFactoryUser &&
     imageSelection.mode === "local" &&
     !config.password &&
     validation.parsedSshKeys.length === 0;
@@ -171,26 +175,29 @@ export function CliExportDialog({
   const customVbmetaFileName =
     imageSelection.vbmeta.mode === "custom" ? (imageSelection.vbmeta.file?.name ?? null) : null;
   const exportNodeYaml = () => buildFlashPyNodeYaml(config, { device, distro, selectedReleaseTag });
-  const experimentalArchSelection =
-    distro === "arch" && getEffectiveVerificationStatus(device, distro) === "experimental";
+  const isNonDefaultDistro = distro !== DEFAULT_DISTRO;
+  const experimentalDistroSelection =
+    isNonDefaultDistro && getEffectiveVerificationStatus(device, distro) === "experimental";
   const requireExplicitTestSlot =
-    (device.preferInactiveSlot || (!device.preferDefaultSlot && distro === "arch")) && !slotConfirmed;
+    (device.preferInactiveSlot || (!device.preferDefaultSlot && isNonDefaultDistro)) && !slotConfirmed;
   const releaseUnavailableMsg = useMemo(() => {
     if (imageSelection.mode !== "release" || bootOnly) return null;
     const rel = findSelectedRelease(releases, device, imageSelection.selectedReleaseTag);
     const bundle = rel?.devices[device.codename] ?? null;
+    const distroLabel = DISTRO_LABELS[distro];
+    const article = /^[aeiou]/i.test(distroLabel) ? "an" : "a";
     if (rel && bundle?.bootBundle && !rootfsForDistro(bundle, distro)) {
-      return distro === "arch"
-        ? `Release ${rel.tag} does not include an Arch Linux ARM rootfs for ${device.codename}. Build one locally with "rootfs/build.sh --distro arch ${device.codename}" and switch to "Use local image files" to generate flash commands.`
-        : `Release ${rel.tag} does not include a ${DISTRO_LABELS[distro]} rootfs for ${device.codename}. Choose boot images only or switch to "Use local image files".`;
+      return isNonDefaultDistro
+        ? `Release ${rel.tag} does not include ${article} ${distroLabel} rootfs for ${device.codename}. Build one locally with "rootfs/build.sh --distro ${distro} ${device.codename}" and switch to "Use local image files" to generate flash commands.`
+        : `Release ${rel.tag} does not include ${article} ${distroLabel} rootfs for ${device.codename}. Choose boot images only or switch to "Use local image files".`;
     }
-    if (distro === "arch" && (!rel || !bundle?.bootBundle || !rootfsForDistro(bundle, distro))) {
+    if (isNonDefaultDistro && (!rel || !bundle?.bootBundle || !rootfsForDistro(bundle, distro))) {
       return releasesLoading && releases.length === 0
         ? "Loading release metadata…"
-        : `No published GitHub Release includes an Arch Linux ARM rootfs for ${device.codename} yet. Build one locally with "rootfs/build.sh --distro arch ${device.codename}" and switch to "Use local image files" to generate flash commands.`;
+        : `No published GitHub Release includes ${article} ${distroLabel} rootfs for ${device.codename} yet. Build one locally with "rootfs/build.sh --distro ${distro} ${device.codename}" and switch to "Use local image files" to generate flash commands.`;
     }
     return null;
-  }, [imageSelection.mode, imageSelection.selectedReleaseTag, releases, releasesLoading, device, bootOnly, distro]);
+  }, [imageSelection.mode, imageSelection.selectedReleaseTag, releases, releasesLoading, device, bootOnly, distro, isNonDefaultDistro]);
   const keepStockPartitions = [
     ...(device.bootHeaderVersion >= 3 && !device.hasVendorBoot && !device.hasVendorKernelBoot ? ["vendor_boot"] : []),
     ...(!device.hasDtbo ? ["dtbo"] : []),
@@ -207,7 +214,7 @@ export function CliExportDialog({
           includeUserdata: !bootOnly,
           keepStockPartitions,
           avbHashFooter: device.avbHashFooter,
-          experimentalDistro: experimentalArchSelection,
+          experimentalDistro: experimentalDistroSelection,
           sourceMode: imageSelection.mode,
           local: localCliInfo,
           kismetPostBootCommand,

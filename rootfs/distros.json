@@ -1,0 +1,50 @@
+{
+  "schema_version": 1,
+  "default_distro": "debian",
+  "distros": {
+    "debian": {
+      "id": "debian",
+      "label": "Debian 13 (trixie)",
+      "short_label": "Debian",
+      "builder": "rootfs/debian/build.sh",
+      "rootfs_subdir": "rootfs",
+      "image_suffix": "",
+      "verification_env_var": "DEVICE_VERIFICATION_STATUS",
+      "attestation_location": "top_level",
+      "ci_matrix_var": "DEVICES_JSON",
+      "ci_action": ".github/actions/build-rootfs-debian",
+      "network_backend": "netplan",
+      "ssh_service": "ssh.service",
+      "user_groups": ["sudo", "dialout", "plugdev"],
+      "optional_groups": ["docker", "kvm", "audio", "video", "render"],
+      "package_manager": "apt",
+      "supported_workloads": ["frigate", "kismet"],
+      "has_legacy_factory_user": true,
+      "ap_band_shows_channel": true,
+      "serial_wifi_hint_kind": "netplan",
+      "docs_table_label": "Debian 13"
+    },
+    "arch": {
+      "id": "arch",
+      "label": "Arch Linux ARM",
+      "short_label": "Arch",
+      "builder": "rootfs/arch/build.sh",
+      "rootfs_subdir": "rootfs-arch",
+      "image_suffix": "-arch",
+      "verification_env_var": "ARCH_VERIFICATION_STATUS",
+      "attestation_location": "distros",
+      "ci_matrix_var": "ARCH_DEVICES_JSON",
+      "ci_action": ".github/actions/build-rootfs-arch",
+      "network_backend": "networkmanager",
+      "ssh_service": "sshd.service",
+      "user_groups": ["wheel", "dialout", "plugdev", "kvm", "audio", "video", "render", "input"],
+      "optional_groups": ["wheel", "dialout", "plugdev", "docker", "kvm", "audio", "video", "render", "input"],
+      "package_manager": "pacman",
+      "supported_workloads": ["kde-desktop"],
+      "has_legacy_factory_user": false,
+      "ap_band_shows_channel": false,
+      "serial_wifi_hint_kind": "nmcli",
+      "docs_table_label": "Arch Linux ARM"
+    }
+  }
+}
