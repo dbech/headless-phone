@@ -1,4 +1,4 @@
-import { rootfsForDistro, type ReleaseSummary } from "../api/releases";
+import { resolveReleaseRootfsPlan, type ReleaseSummary } from "../api/releases";
 import { getRequiredBootPartitionSpecs } from "../fastboot/guardrails";
 import type { VbmetaInspection } from "../fastboot/vbmeta";
 import { DEFAULT_DISTRO, DISTRO_LABELS, type Distro, type DeviceProfile } from "./devices";
@@ -13,6 +13,7 @@ export interface LocalImageSelection {
   vendorKernelBootImgFile: File | null;
   dtboImgFile: File | null;
   userdataFile: File | null;
+  devicePkgsFile: File | null;
 }
 
 export type VbmetaMode = "auto" | "custom" | "skip";
@@ -48,6 +49,7 @@ export function createEmptyLocalSelection(): LocalImageSelection {
     vendorKernelBootImgFile: null,
     dtboImgFile: null,
     userdataFile: null,
+    devicePkgsFile: null,
   };
 }
 
@@ -225,7 +227,7 @@ export function imageSelectionProblem(
     if (!release || !bundle?.bootBundle) {
       return releasesLoading ? "Loading releases…" : `No published release for ${device.codename}. Use local image files.`;
     }
-    if (!selection.bootOnly && !rootfsForDistro(bundle, selection.selectedDistro)) {
+    if (!selection.bootOnly && !resolveReleaseRootfsPlan(release, device.codename, selection.selectedDistro)) {
       return `Release ${release.tag} has no rootfs for ${device.codename} (${DISTRO_LABELS[selection.selectedDistro]}). Choose boot images only or local files.`;
     }
     return null;

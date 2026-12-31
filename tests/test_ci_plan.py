@@ -21,12 +21,15 @@ WORKFLOW = yaml.safe_load(CI_TEXT)
 DEBIAN_ROOTFS_ACTION_PATH = REPO_ROOT / ".github" / "actions" / "build-rootfs-debian" / "action.yml"
 ARCH_ROOTFS_ACTION_PATH = REPO_ROOT / ".github" / "actions" / "build-rootfs-arch" / "action.yml"
 DISPATCH_ROOTFS_ACTION_PATH = REPO_ROOT / ".github" / "actions" / "build-rootfs" / "action.yml"
+DEVICE_PKGS_ACTION_PATH = REPO_ROOT / ".github" / "actions" / "build-device-pkgs" / "action.yml"
 DEBIAN_ROOTFS_ACTION_TEXT = DEBIAN_ROOTFS_ACTION_PATH.read_text(encoding="utf-8")
 ARCH_ROOTFS_ACTION_TEXT = ARCH_ROOTFS_ACTION_PATH.read_text(encoding="utf-8")
 DISPATCH_ROOTFS_ACTION_TEXT = DISPATCH_ROOTFS_ACTION_PATH.read_text(encoding="utf-8")
+DEVICE_PKGS_ACTION_TEXT = DEVICE_PKGS_ACTION_PATH.read_text(encoding="utf-8")
 DEBIAN_ROOTFS_ACTION = yaml.safe_load(DEBIAN_ROOTFS_ACTION_TEXT)
 ARCH_ROOTFS_ACTION = yaml.safe_load(ARCH_ROOTFS_ACTION_TEXT)
 DISPATCH_ROOTFS_ACTION = yaml.safe_load(DISPATCH_ROOTFS_ACTION_TEXT)
+DEVICE_PKGS_ACTION = yaml.safe_load(DEVICE_PKGS_ACTION_TEXT)
 VERIFIED = ["raven", "oriole", "pdx223", "rango", "flame"]
 PR_REP = ["raven", "pdx223", "flame"]
 
@@ -371,6 +374,7 @@ class TestCiPlanScoping(unittest.TestCase):
             ("packages/_pkg_common.sh", [], VERIFIED, arch_verified),
             (".github/actions/build-rootfs-arch/action.yml", [], [], arch_verified),
             (".github/actions/build-rootfs/action.yml", [], VERIFIED, arch_verified),
+            (".github/actions/build-device-pkgs/action.yml", [], VERIFIED, arch_verified),
             ("rootfs/debian/build.sh", [], VERIFIED, []),
             ("rootfs/arch/build.sh", [], [], arch_verified),
             ("rootfs/distros.json", [], VERIFIED, arch_verified),
@@ -427,9 +431,10 @@ class TestCiPlanScoping(unittest.TestCase):
                 ci_yml_text=CI_TEXT,
             )
 
-        # Release-only / publish-only edits skip kernels and rootfs on PRs & master.
+        # Release-only / publish-only / sign-only edits skip kernels and rootfs on PRs & master.
         for needle in (
             "Verify artifact checksums and stage release assets",
+            "Sign Arch device-pkgs bundles and verify with gpgv",
             "Deduplicate, sign, and publish release .debs",
             "name: Publish Release Arch Packages to Cloudflare R2",
             "name: Shell syntax and device profile checks",
@@ -440,12 +445,29 @@ class TestCiPlanScoping(unittest.TestCase):
                 self.assertEqual(p["rootfs_devices"], [])
                 self.assertEqual(p["arch_devices"], [])
 
-        # Unified N-distro rootfs job edits scope to all verified rootfs distros (0 kernels).
+        # Debian base rootfs job edits scope strictly to Debian (0 kernels, 0 Arch).
+        for needle in ("name: Base Rootfs (Debian, arm64)",):
+            with self.subTest(debian_only=needle):
+                p = _plan_ci_hunk(_line_for(needle))
+                self.assertEqual(p["kernel_devices"], [])
+                self.assertEqual(p["rootfs_devices"], VERIFIED)
+                self.assertEqual(p["arch_devices"], [])
+
+        # Arch base rootfs job edits scope strictly to Arch (0 kernels, 0 Debian).
+        for needle in ("name: Base Rootfs (Arch, arm64)",):
+            with self.subTest(arch_only=needle):
+                p = _plan_ci_hunk(_line_for(needle))
+                self.assertEqual(p["kernel_devices"], [])
+                self.assertEqual(p["rootfs_devices"], [])
+                self.assertEqual(p["arch_devices"], arch_verified)
+
+        # Device-pkgs & composed-install verification job edits scope to Debian + Arch (0 kernels).
         for needle in (
-            "name: Rootfs (${{ matrix.distro }}, ${{ matrix.device }}, arm64)",
-            "name: Rootfs Verify (${{ matrix.distro }}, ${{ matrix.device }}, arm64)",
+            "name: Device Pkgs (${{ matrix.device }}, arm64)",
+            "name: Device Pkgs Verify (${{ matrix.device }}, arm64)",
+            "name: Verify Composed Offline Install (arm64)",
         ):
-            with self.subTest(unified_rootfs=needle):
+            with self.subTest(device_pkgs_only=needle):
                 p = _plan_ci_hunk(_line_for(needle))
                 self.assertEqual(p["kernel_devices"], [])
                 self.assertEqual(p["rootfs_devices"], VERIFIED)
@@ -600,23 +622,38 @@ class TestCiWorkflowWiring(unittest.TestCase):
         kernel_upload = next(
             s for s in WORKFLOW["jobs"]["kernel"]["steps"] if s.get("name") == "Upload boot bundle artifact"
         )
-        rootfs_upload = next(
-            s for s in WORKFLOW["jobs"]["rootfs"]["steps"] if s.get("name") == "Upload rootfs artifact"
+        base_deb_upload = next(
+            s
+            for s in WORKFLOW["jobs"]["base-rootfs-debian"]["steps"]
+            if s.get("name") == "Upload Debian base rootfs artifact"
+        )
+        base_arch_upload = next(
+            s
+            for s in WORKFLOW["jobs"]["base-rootfs-arch"]["steps"]
+            if s.get("name") == "Upload Arch base rootfs artifact"
+        )
+        dpkgs_upload = next(
+            s
+            for s in WORKFLOW["jobs"]["device-pkgs"]["steps"]
+            if s.get("name") == "Upload device package bundle artifact"
         )
         self.assertEqual(kernel_upload["if"], "needs.checks.outputs.package_sources == 'true'")
-        self.assertEqual(rootfs_upload["if"], "needs.checks.outputs.package_sources == 'true'")
+        self.assertEqual(base_deb_upload["if"], "needs.checks.outputs.package_sources == 'true'")
+        self.assertEqual(base_arch_upload["if"], "needs.checks.outputs.package_sources == 'true'")
+        self.assertEqual(dpkgs_upload["if"], "needs.checks.outputs.package_sources == 'true'")
         self.assertNotIn("actions/cache", CI_TEXT)
         self.assertNotIn("actions/cache", DEBIAN_ROOTFS_ACTION_TEXT)
         self.assertNotIn("actions/cache", ARCH_ROOTFS_ACTION_TEXT)
         self.assertNotIn("actions/cache", DISPATCH_ROOTFS_ACTION_TEXT)
+        self.assertNotIn("actions/cache", DEVICE_PKGS_ACTION_TEXT)
 
-        # Verification-only rootfs job and shared composite actions must never upload
-        # downloadable binary artifacts (matrix/needs/if wiring is checked in test_ci_arch_workflow.py).
+        # Verification-only jobs and composite actions must never upload downloadable binary artifacts.
         for label, steps in (
-            ("rootfs-verify", WORKFLOW["jobs"]["rootfs-verify"]["steps"]),
+            ("device-pkgs-verify", WORKFLOW["jobs"]["device-pkgs-verify"]["steps"]),
             ("build-rootfs action", DISPATCH_ROOTFS_ACTION["runs"]["steps"]),
             ("build-rootfs-debian action", DEBIAN_ROOTFS_ACTION["runs"]["steps"]),
             ("build-rootfs-arch action", ARCH_ROOTFS_ACTION["runs"]["steps"]),
+            ("build-device-pkgs action", DEVICE_PKGS_ACTION["runs"]["steps"]),
         ):
             self.assertFalse(
                 any("upload-artifact" in str(step.get("uses", "")) for step in steps),
@@ -639,18 +676,9 @@ class TestCiWorkflowWiring(unittest.TestCase):
         out = dict(line.split("=", 1) for line in res.stdout.decode().splitlines())
         self.assertEqual(out["package_sources"], "true")
 
-    def test_rootfs_modules_step_gates_release_tags_and_builds_verify_stub(self) -> None:
-        for label, action in (
-            ("build-rootfs-debian", DEBIAN_ROOTFS_ACTION),
-            ("build-rootfs-arch", ARCH_ROOTFS_ACTION),
-        ):
-            mod_step = next(s for s in action["runs"]["steps"] if s.get("id") == "modules")
-            self.assertEqual(mod_step.get("uses"), "./.github/actions/prepare-boot-bundle", label)
-
-        prep_action = yaml.safe_load(
-            (REPO_ROOT / ".github" / "actions" / "prepare-boot-bundle" / "action.yml").read_text(encoding="utf-8")
-        )
-        mod_script = next(s["run"] for s in prep_action["runs"]["steps"] if s.get("id") == "modules")
+    def test_device_pkgs_boot_step_gates_release_tags_and_builds_verify_stub(self) -> None:
+        steps = DEVICE_PKGS_ACTION["runs"]["steps"]
+        mod_script = next(s["run"] for s in steps if s.get("id") == "boot")
 
         with tempfile.TemporaryDirectory() as td:
             tmp = pathlib.Path(td)
@@ -699,16 +727,17 @@ class TestCiWorkflowWiring(unittest.TestCase):
         dl_idx = next(i for i, s in enumerate(rel_steps) if "download-artifact" in str(s.get("uses", "")))
         self.assertLess(reclaim_idx, dl_idx)
 
-        # BUG008 & BUG320: publish-release-apt-r2 downloads only debs-* (never rootfs-* / rootfs-arch-*),
+        # BUG008 & BUG320: publish-release-apt-r2 and publish-release-pacman-r2 download only lightweight
+        # package artifacts (base-debs-debian / base-arch-pkgs + device-pkgs-*, never base-rootfs-*),
         # and both release R2 jobs delegate to the shared publish-r2-repo action.
         apt_pub_steps = WORKFLOW["jobs"]["publish-release-apt-r2"]["steps"]
-        apt_dl = next(s for s in apt_pub_steps if "download-artifact" in str(s.get("uses", "")))
-        self.assertEqual(apt_dl["with"]["pattern"], "debs-*")
+        apt_dls = [s for s in apt_pub_steps if "download-artifact" in str(s.get("uses", ""))]
+        self.assertEqual([s["with"].get("name") or s["with"].get("pattern") for s in apt_dls], ["base-debs-debian", "device-pkgs-*"])
         self.assertTrue(any(s.get("uses") == "./.github/actions/publish-r2-repo" for s in apt_pub_steps))
 
         pac_pub_steps = WORKFLOW["jobs"]["publish-release-pacman-r2"]["steps"]
-        pac_dl = next(s for s in pac_pub_steps if "download-artifact" in str(s.get("uses", "")))
-        self.assertEqual(pac_dl["with"]["pattern"], "arch-pkgs-*")
+        pac_dls = [s for s in pac_pub_steps if "download-artifact" in str(s.get("uses", ""))]
+        self.assertEqual([s["with"].get("name") or s["with"].get("pattern") for s in pac_dls], ["base-arch-pkgs", "device-pkgs-*"])
         self.assertTrue(any(s.get("uses") == "./.github/actions/publish-r2-repo" for s in pac_pub_steps))
 
         # BUG320: shared publish-r2-repo runs isolated APT verification and verifies Pacman .sig files live.

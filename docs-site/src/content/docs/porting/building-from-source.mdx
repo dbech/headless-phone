@@ -95,6 +95,32 @@ Every official release artifact is built reproducibly from source using `kernel/
 
 *(Substitute `oriole` for Pixel 6, `rango` for Pixel 10 Pro Fold, `flame` for Pixel 4 Header v2 mainline, or any custom profile under `devices/<codename>/`.)*
 
+## Decoupled Generic Base Rootfs + Device Package Bundles
+
+GitHub Releases and CI use decoupled `O(devices + distros)` builds so each OS rootfs is built once and paired at flash time with a small per-device package bundle:
+
+```bash
+# 1. Build a shared generic base rootfs once per OS (no kernel/boot dir required)
+HEADLESS_PKG_VERSION=0.9.0 rootfs/build.sh --base                  # -> out/base/rootfs-debian/base-rootfs-debian.{ext4,simg}
+HEADLESS_PKG_VERSION=0.9.0 rootfs/build.sh --distro arch --base    # -> out/base/rootfs-arch/base-rootfs-arch.{ext4,simg}
+
+# 2. Build a per-device package bundle from out/<device>/boot/ with the matching version
+packages/build-device-bundle.sh \
+  --device raven \
+  --distro debian \
+  --boot-dir out/raven/boot \
+  --version 0.9.0
+# -> out/device-bundles/raven/headless-phone-device-pkgs-raven-debian.tar
+
+# 3. Flash via tools/flash.py --device-pkgs (or the WebUSB installer)
+python3 tools/flash.py \
+  --boot-dir out/raven/boot \
+  --slot b \
+  --userdata out/base/rootfs-debian/base-rootfs-debian.simg \
+  --device-pkgs out/device-bundles/raven/headless-phone-device-pkgs-raven-debian.tar \
+  --reboot
+```
+
 ## Arch Linux ARM Rootfs
 
 Devices with `arch` in `SUPPORTED_DISTROS` (currently `raven` and `flame` **verified live**, plus experimental `xun`) can also be built with Arch Linux ARM. Kernel and boot images are the same as for Debian; only the last step differs:

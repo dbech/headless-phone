@@ -1,0 +1,227 @@
+name: Build and verify per-device package bundle(s)
+description: Build and verify headless-phone-device-pkgs-<device>-<distro>.tar (Debian and/or Arch) for decoupled base rootfs flashing.
+inputs:
+  build_debian:
+    description: 'Whether to build Debian device-pkgs bundle for this device (true/false)'
+    required: true
+  build_arch:
+    description: 'Whether to build Arch device-pkgs bundle for this device (true/false)'
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Install native ARM64 device package build dependencies
+      shell: bash
+      run: |
+        set -euo pipefail
+        test "$(uname -m)" = "aarch64"
+        sudo apt-get -o Acquire::Retries=3 update -qq
+        sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
+          gcc \
+          g++-14 \
+          make \
+          alsa-utils \
+          m4 \
+          dpkg-dev \
+          binutils \
+          file \
+          zstd \
+          tar \
+          python3
+
+    - name: Verify boot bundle or prepare verification boot stub
+      id: boot
+      shell: bash
+      run: |
+        set -euo pipefail
+        mkdir -p "out/${DEVICE}/boot"
+        if [[ "${PACKAGE_SOURCES:-false}" == "true" ]]; then
+          BUNDLE_DIR="out/ci/boot-bundle-${DEVICE}"
+          BUNDLE_TAR="${BUNDLE_DIR}/headless-phone-boot-${DEVICE}.tar.zst"
+          (cd "${BUNDLE_DIR}" && sha256sum -c SHA256SUMS.txt)
+          tar --zstd -xf "${BUNDLE_TAR}" -C "out/${DEVICE}/boot"
+          (cd "out/${DEVICE}/boot" && sha256sum -c SHA256SUMS.txt)
+          BOOT_SOURCE="fresh-kernel-build"
+        elif [[ "${GITHUB_REF:-}" == refs/tags/v* ]]; then
+          echo "ERROR: release tag builds require PACKAGE_SOURCES=true and a real boot-bundle artifact." >&2
+          exit 1
+        else
+          echo "Preparing minimal verification-only boot & modules stub for device-pkgs (no binary artifact will be uploaded)."
+          TMP_MOD="$(mktemp -d /tmp/ci-verify-dpkgs-mod-XXXXXX)"
+          trap 'rm -rf "${TMP_MOD}"' EXIT
+          mkdir -p "${TMP_MOD}/lib/modules/0.0.0-ci-verify"
+          : > "${TMP_MOD}/lib/modules/0.0.0-ci-verify/modules.dep"
+          : > "${TMP_MOD}/lib/modules/0.0.0-ci-verify/modules.order"
+          : > "${TMP_MOD}/lib/modules/0.0.0-ci-verify/modules.builtin"
+          tar --zstd -cf "out/${DEVICE}/boot/modules-0.0.0-ci-verify.tar.zst" -C "${TMP_MOD}" lib
+          truncate -s 4096 "out/${DEVICE}/boot/boot.img"
+          python3 - "out/${DEVICE}/boot/boot-manifest.json" "${DEVICE}" <<'PY'
+        import json, pathlib, sys
+        pathlib.Path(sys.argv[1]).write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "device": sys.argv[2],
+                    "kernel_release": "0.0.0-ci-verify",
+                    "images": [{"partition": "boot", "file": "boot.img", "size": 4096}],
+                },
+                indent=2,
+            ) + "\n",
+            encoding="utf-8",
+        )
+        PY
+          (
+            cd "out/${DEVICE}/boot"
+            LC_ALL=C sha256sum boot.img boot-manifest.json modules-0.0.0-ci-verify.tar.zst > SHA256SUMS.txt
+          )
+          BOOT_SOURCE="ci-verify-stub"
+        fi
+        echo "source=${BOOT_SOURCE}" | tee -a "${GITHUB_OUTPUT}"
+
+    - name: Build and verify per-device Debian & Arch package bundles
+      shell: bash
+      env:
+        BUILD_DEBIAN: ${{ inputs.build_debian }}
+        BUILD_ARCH: ${{ inputs.build_arch }}
+      run: |
+        set -euo pipefail
+
+        # shellcheck source=/dev/null
+        source "packages/VERSIONS.env"
+        unset AUDIOREACH_TPLG_BUILD
+        # shellcheck source=/dev/null
+        source "devices/${DEVICE}/device.env"
+
+        if [[ "${GITHUB_REF:-}" == refs/tags/v* ]]; then
+          PKG_VERSION="${GITHUB_REF_NAME#v}"
+        else
+          COMMIT_STAMP="$(TZ=UTC git show -s --format=%cd --date=format:%Y%m%d%H%M HEAD 2>/dev/null || date -u +%Y%m%d%H%M)"
+          SHORT_SHA="$(git rev-parse --short=7 HEAD 2>/dev/null || echo 'local')"
+          PKG_VERSION="${HEADLESS_NEXT_RELEASE:-0.8.0}~git${COMMIT_STAMP}.${SHORT_SHA}"
+        fi
+        read -r ARCH_PKGVER ARCH_PKGREL < <(python3 packages/_arch_pkg.py sanitize-version "${PKG_VERSION}")
+        ARCH_REQ_SYS_VER="${ARCH_PKGVER}-${ARCH_PKGREL}"
+
+        STAGE="${PWD}/out/ci/device-pkgs-${DEVICE}"
+        rm -rf "${STAGE}"
+        mkdir -p "${STAGE}"
+
+        TPLG_SRC_ARGS=()
+        if [[ -n "${AUDIOREACH_TPLG_BUILD:-}" && "${PACKAGE_SOURCES:-false}" == "true" ]]; then
+          TPLG_SRC_ARGS=(--topology-source-out "${STAGE}/audioreach-topology-source-${DEVICE}.tar.zst")
+        fi
+
+        if [[ "${BUILD_DEBIAN}" == "true" ]]; then
+          echo "=== Building Debian device-pkgs bundle for ${DEVICE} (${PKG_VERSION}) ==="
+          bash packages/build-device-bundle.sh \
+            --device "${DEVICE}" \
+            --distro debian \
+            --boot-dir "${PWD}/out/${DEVICE}/boot" \
+            --version "${PKG_VERSION}" \
+            --pkgs-out "${STAGE}/debs" \
+            "${TPLG_SRC_ARGS[@]}" \
+            "${STAGE}"
+
+          DEB_TAR="${STAGE}/headless-phone-device-pkgs-${DEVICE}-debian.tar"
+          test -s "${DEB_TAR}"
+          (cd "${STAGE}/debs" && sha256sum -c SHA256SUMS.txt)
+
+          # Verify bundle structure and manifest invariants via tools/flash.py validator.
+          python3 - "${DEB_TAR}" "${DEVICE}" "${PKG_VERSION}" "${PWD}/out/${DEVICE}/boot/boot-manifest.json" <<'PY'
+        import json, pathlib, sys, tempfile
+        sys.path.insert(0, "tools")
+        import flash
+
+        tar_path = pathlib.Path(sys.argv[1])
+        device = sys.argv[2]
+        version = sys.argv[3]
+        boot_manifest = json.loads(pathlib.Path(sys.argv[4]).read_text(encoding="utf-8"))
+        krel = str(boot_manifest.get("kernel_release") or "")
+        with tempfile.TemporaryDirectory(prefix="ci-verify-deb-bundle-") as td:
+            manifest, files = flash.validate_device_pkgs_bundle(
+                tar_path,
+                pathlib.Path(td),
+                expected_device=device,
+                expected_distro="debian",
+                expected_system_version=version,
+                expected_kernel_release=krel,
+            )
+            print(f"Verified Debian device-pkgs bundle for {device}: {len(files)} entries, krel={manifest['kernel_release']}")
+        PY
+        fi
+
+        if [[ "${BUILD_ARCH}" == "true" ]]; then
+          echo "=== Building Arch device-pkgs bundle for ${DEVICE} (${ARCH_REQ_SYS_VER}) ==="
+          ARCH_TPLG_ARGS=()
+          if [[ -n "${AUDIOREACH_TPLG_BUILD:-}" && "${PACKAGE_SOURCES:-false}" == "true" && ! -s "${STAGE}/audioreach-topology-source-${DEVICE}.tar.zst" ]]; then
+            ARCH_TPLG_ARGS=(--topology-source-out "${STAGE}/audioreach-topology-source-${DEVICE}.tar.zst")
+          fi
+          bash packages/build-device-bundle.sh \
+            --device "${DEVICE}" \
+            --distro arch \
+            --boot-dir "${PWD}/out/${DEVICE}/boot" \
+            --version "${PKG_VERSION}" \
+            --pkgs-out "${STAGE}/pkgs" \
+            "${ARCH_TPLG_ARGS[@]}" \
+            "${STAGE}"
+
+          ARCH_TAR="${STAGE}/headless-phone-device-pkgs-${DEVICE}-arch.tar"
+          test -s "${ARCH_TAR}"
+          (cd "${STAGE}/pkgs" && sha256sum -c SHA256SUMS.txt)
+
+          shopt -s nullglob
+          arch_pkgs=("${STAGE}/pkgs/"*.pkg.tar.zst)
+          shopt -u nullglob
+          test "${#arch_pkgs[@]}" -ge 3
+          for pkg in "${arch_pkgs[@]}"; do
+            if tar --zstd -tf "${pkg}" | grep -Eq '^(./)?(usr/sbin|usr/local)(/|$)'; then
+              echo "ERROR: ${pkg} violates Arch FHS (/usr/sbin or /usr/local)" >&2
+              exit 1
+            fi
+          done
+
+          python3 - "${ARCH_TAR}" "${DEVICE}" "${ARCH_REQ_SYS_VER}" "${PWD}/out/${DEVICE}/boot/boot-manifest.json" <<'PY'
+        import json, pathlib, sys, tempfile
+        sys.path.insert(0, "tools")
+        import flash
+
+        tar_path = pathlib.Path(sys.argv[1])
+        device = sys.argv[2]
+        version = sys.argv[3]
+        boot_manifest = json.loads(pathlib.Path(sys.argv[4]).read_text(encoding="utf-8"))
+        krel = str(boot_manifest.get("kernel_release") or "")
+        with tempfile.TemporaryDirectory(prefix="ci-verify-arch-bundle-") as td:
+            manifest, files = flash.validate_device_pkgs_bundle(
+                tar_path,
+                pathlib.Path(td),
+                expected_device=device,
+                expected_distro="arch",
+                expected_system_version=version,
+                expected_kernel_release=krel,
+            )
+            print(f"Verified Arch device-pkgs bundle for {device}: {len(files)} entries, krel={manifest['kernel_release']}")
+        PY
+        fi
+
+        if [[ -n "${AUDIOREACH_TPLG_BUILD:-}" && "${PACKAGE_SOURCES:-false}" == "true" ]]; then
+          test -s "${STAGE}/audioreach-topology-source-${DEVICE}.tar.zst"
+        fi
+
+        (
+          cd "${STAGE}"
+          mapfile -t top_files < <(find . -maxdepth 1 -type f ! -name 'SHA256SUMS.txt' -printf '%f\n' | LC_ALL=C sort)
+          test "${#top_files[@]}" -gt 0
+          LC_ALL=C sha256sum "${top_files[@]}" > SHA256SUMS.txt
+        )
+
+        ls -lh "${STAGE}"
+        cat "${STAGE}/SHA256SUMS.txt"
+
+        if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
+          {
+            echo "### Device Package Bundles (\`${DEVICE}\`)"
+            echo "Debian=${BUILD_DEBIAN}, Arch=${BUILD_ARCH}, package_sources=${PACKAGE_SOURCES:-false}."
+            echo
+            sed 's/^/    /' "${STAGE}/SHA256SUMS.txt"
+          } >> "${GITHUB_STEP_SUMMARY}"
+        fi

@@ -2444,13 +2444,17 @@ def pack_source_archives(
     if not groups:
         groups.append([])
 
+    is_base = device == "base"
     multi = len(groups) > 1
     manifest_entries: list[dict[str, Any]] = []
     archive_names: list[str] = []
     for idx, grp in enumerate(groups, 1):
-        arch_name = (
-            f"rootfs-arch-source-{device}-part{idx:02d}.tar" if multi else f"rootfs-arch-source-{device}.tar"
-        )
+        if is_base:
+            arch_name = f"rootfs-arch-source-part{idx:02d}.tar" if multi else "rootfs-arch-source.tar"
+        else:
+            arch_name = (
+                f"rootfs-arch-source-{device}-part{idx:02d}.tar" if multi else f"rootfs-arch-source-{device}.tar"
+            )
         archive_names.append(arch_name)
         for res in grp:
             res.archive_name = arch_name
@@ -2485,14 +2489,23 @@ def pack_source_archives(
         + "\n"
     ).encode("utf-8")
 
-    # Remove only stale source archive(s) belonging to THIS exact device codename.
-    single_old = output_dir / f"rootfs-arch-source-{device}.tar"
-    if single_old.exists():
-        single_old.unlink()
-    part_pat = re.compile(rf"^rootfs-arch-source-{re.escape(device)}-part\d+\.tar$")
-    for old in output_dir.glob(f"rootfs-arch-source-{device}-part*.tar"):
-        if part_pat.fullmatch(old.name):
-            old.unlink()
+    # Remove only stale source archive(s) belonging to THIS exact target.
+    if is_base:
+        single_old = output_dir / "rootfs-arch-source.tar"
+        if single_old.is_file():
+            single_old.unlink()
+        part_pat = re.compile(r"^rootfs-arch-source-part\d+\.tar$")
+        for old in output_dir.glob("rootfs-arch-source-part*.tar"):
+            if part_pat.fullmatch(old.name) and old.is_file():
+                old.unlink()
+    else:
+        single_old = output_dir / f"rootfs-arch-source-{device}.tar"
+        if single_old.exists():
+            single_old.unlink()
+        part_pat = re.compile(rf"^rootfs-arch-source-{re.escape(device)}-part\d+\.tar$")
+        for old in output_dir.glob(f"rootfs-arch-source-{device}-part*.tar"):
+            if part_pat.fullmatch(old.name):
+                old.unlink()
 
     emitted: list[tuple[Path, str, int]] = []
     for idx, (grp, arch_name) in enumerate(zip(groups, archive_names), 1):
@@ -2555,11 +2568,31 @@ def _write_full_notice(
     )
     docker_pkgs = [r for r in packages if r.name in ("docker", "docker-buildx", "docker-compose", "containerd", "runc")]
 
+    is_base = device == "base"
+    target_label = "generic-base (shared across supported arm64 devices)" if is_base else device
+    kernel_ref_line = (
+        "                       companion per-device kernel-source-<device>.tar.zst (GPL-2.0-only)."
+        if is_base
+        else f"                       companion kernel-source-{device}.tar.zst (GPL-2.0-only)."
+    )
+    boot_ref_line = (
+        "- Linux kernel modules (/usr/lib/modules/*, GPL-2.0-only) are installed from the\n"
+        "  companion per-device headless-phone-device-pkgs-<device>-arch.tar; complete\n"
+        "  patched kernel and module source is provided in kernel-source-<device>.tar.zst\n"
+        "  (see SOURCES-AND-LICENSES-boot-<device>.txt)."
+        if is_base
+        else (
+            "- Linux kernel modules (/usr/lib/modules/*, GPL-2.0-only) match the companion\n"
+            f"  boot-bundle-{device} artifact; complete patched kernel and module source is\n"
+            f"  provided in kernel-source-{device}.tar.zst (see SOURCES-AND-LICENSES-boot-{device}.txt)."
+        )
+    )
+
     lines = [
         "headless-phone Arch Linux ARM Rootfs — Corresponding Source & License Notice",
         "============================================================================",
         "",
-        f"Device                : {device}",
+        f"Device                : {target_label}",
         "Architecture          : aarch64 (arm64)",
         "Distribution          : Arch Linux ARM (rolling)",
         f"Docker Engine baked   : {'1' if docker_enabled else '0'}",
@@ -2583,8 +2616,8 @@ def _write_full_notice(
         "  its libalpm %LICENSE% metadata (missing or unparseable licenses fail closed):",
         "  * local            : Locally built PKGBUILDs (makepkg --allsource) — ALWAYS archived.",
         "  * first-party      : First-party headless-phone-{system,device-*,kernel-*} and headless-btop",
-        f"                       packages built from this repository (AGPL-3.0-only / Apache-2.0) and",
-        f"                       companion kernel-source-{device}.tar.zst (GPL-2.0-only).",
+        "                       packages built from this repository (AGPL-3.0-only / Apache-2.0) and",
+        kernel_ref_line,
         "  * copyleft         : Any package whose license expression includes GPL, LGPL,",
         "                       AGPL, GFDL, MPL, Sleepycat, CDDL, EPL, CPL, EUPL, OSL,",
         "                       Artistic, OFL, CC-BY-SA, SISSL, etc. (including dual-",
@@ -2603,9 +2636,7 @@ def _write_full_notice(
         "                       (" + (", ".join(firmware_bins) if firmware_bins else "none") + ") —",
         "                       redistributable binary firmware (not copyleft); license",
         "                       notices are present in /usr/share/licenses/ inside the image.",
-        "- Linux kernel modules (/usr/lib/modules/*, GPL-2.0-only) match the companion",
-        f"  boot-bundle-{device} artifact; complete patched kernel and module source is",
-        f"  provided in kernel-source-{device}.tar.zst (see SOURCES-AND-LICENSES-boot-{device}.txt).",
+        boot_ref_line,
         "- Original headless-phone overlay scripts, systemd units, configs, and runtime",
         "  shims/workers are licensed under AGPL-3.0-only (see LICENSE in repository).",
         "- Zero proprietary Android /vendor, super, modem, or bluetooth binaries are",
@@ -2690,7 +2721,8 @@ def _write_full_notice(
             )
         )
 
-    report = output_dir / f"SOURCES-AND-LICENSES-rootfs-{device}-arch.txt"
+    report_name = "SOURCES-AND-LICENSES-rootfs-arch.txt" if is_base else f"SOURCES-AND-LICENSES-rootfs-{device}-arch.txt"
+    report = output_dir / report_name
     report.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return report
 
@@ -2739,9 +2771,11 @@ def _collect_local_only(
         lines.append(
             "\t".join((rec.name, rec.version, rec.licenses_raw, rec.url, rec.pkgbase, rec.builddate, rec.repo, rec.arch, recipe))
         )
+    is_base = device == "base"
     archive_paths: list[str] = []
     if sources:
-        archive = output_dir / f"rootfs-arch-local-source-{device}.tar.zst"
+        archive_name = "rootfs-arch-local-source.tar.zst" if is_base else f"rootfs-arch-local-source-{device}.tar.zst"
+        archive = output_dir / archive_name
         lines += ["", "Local source archives (SHA-256)"]
         for src in sources:
             if src.is_symlink() or not src.is_file():
@@ -2766,7 +2800,8 @@ def _collect_local_only(
         )
         lines.append(f"{sha256_file(archive)}  {archive.name}")
         archive_paths.append(str(archive))
-    report = output_dir / f"SOURCES-AND-LICENSES-rootfs-{device}-arch.txt"
+    report_name = "SOURCES-AND-LICENSES-rootfs-arch.txt" if is_base else f"SOURCES-AND-LICENSES-rootfs-{device}-arch.txt"
+    report = output_dir / report_name
     report.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return {"mode": "local-only", "report": str(report), "archives": archive_paths}
 
@@ -2948,7 +2983,12 @@ def collect(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--device", required=True)
+    target_group = parser.add_mutually_exclusive_group(required=True)
+    target_group.add_argument("--device", help="Device codename (legacy per-device rootfs mode)")
+    target_group.add_argument(
+        "--target",
+        help="Target name ('base' for generic shared Arch rootfs, or a device codename)",
+    )
     parser.add_argument("--manifest", type=Path, required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--sources-dir", type=Path)
@@ -2972,8 +3012,9 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--json", action="store_true", help="Print collection summary as JSON")
     args = parser.parse_args(argv)
+    target_name = args.target if args.target is not None else args.device
     summary = collect(
-        args.device,
+        target_name,
         args.manifest,
         args.output_dir,
         args.sources_dir,
@@ -2993,7 +3034,7 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(summary, indent=2, sort_keys=True))
     else:
         print(
-            f"Arch source collection ({summary['mode']}) complete for {args.device}: "
+            f"Arch source collection ({summary['mode']}) complete for {target_name}: "
             f"archived={summary.get('archived', 'local-only')}, report={summary['report']}"
         )
     return 0

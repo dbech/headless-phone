@@ -155,6 +155,8 @@ case "$1" in
       # Apply default service enablement only on initial install (preserve operator overrides on upgrades).
       if [ -z "$2" ]; then
         systemctl enable \
+          firstboot-provision.service \
+          firstboot-activate-services.service \
           firstboot-setup.service \
           mount-vendor.service \
           mark-boot-ok.service \

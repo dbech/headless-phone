@@ -9,11 +9,22 @@ const TAR_BLOCK_SIZE = 512;
 const DEFAULT_MAX_ENTRIES = 256;
 const DEFAULT_TEXT_CAP = 2 * 1024 * 1024; // 2 MiB
 
+export interface TarStreamSink {
+  /** Return true to stream this regular file entry via onEntryChunk/onEntryEnd instead of buffering in RAM. */
+  onEntryStart(name: string, size: number): boolean;
+  onEntryChunk(name: string, chunk: Uint8Array): void;
+  onEntryEnd(name: string): void;
+}
+
 export interface TarExtractOptions {
-  /** Map of normalized tar entry path -> max permitted byte size. Entries not in map are skipped. */
-  wantedFiles: Map<string, number>;
+  /** Map of normalized tar entry path -> max permitted byte size. Entries not in map are skipped (unless matched by streamSink). */
+  wantedFiles?: Map<string, number>;
+  /** Optional zero-copy streaming sink for large entries (e.g. .deb / .pkg.tar.zst payloads). */
+  streamSink?: TarStreamSink;
   /** Maximum total entries allowed in the archive (defense against tar bombs). */
   maxEntries?: number;
+  /** Reject absolute paths, subdirectories, path traversal, and non-regular entries (other than root `.`/`./` dir). */
+  strictFlatFiles?: boolean;
 }
 
 function readAsciiZ(buf: Uint8Array, start: number, len: number): string {
@@ -100,7 +111,9 @@ type ParserState = "header" | "data" | "padding" | "done";
 
 export class StreamingTarExtractor {
   private readonly wantedFiles: Map<string, number>;
+  private readonly streamSink: TarStreamSink | null;
   private readonly maxEntries: number;
+  private readonly strictFlatFiles: boolean;
   private readonly extracted = new Map<string, Uint8Array>();
 
   private state: ParserState = "header";
@@ -117,16 +130,21 @@ export class StreamingTarExtractor {
   private currentChunks: Uint8Array[] | null = null;
   private currentBuffer: Uint8Array | null = null;
   private currentBufferOffset = 0;
+  private currentStreaming = false;
 
   private pendingLongName: string | null = null;
   private pendingPaxSize: number | null = null;
 
   constructor(options: TarExtractOptions) {
     this.wantedFiles = new Map();
-    for (const [k, v] of options.wantedFiles.entries()) {
-      this.wantedFiles.set(normalizeTarPath(k), v);
+    if (options.wantedFiles) {
+      for (const [k, v] of options.wantedFiles.entries()) {
+        this.wantedFiles.set(normalizeTarPath(k), v);
+      }
     }
+    this.streamSink = options.streamSink ?? null;
     this.maxEntries = options.maxEntries ?? DEFAULT_MAX_ENTRIES;
+    this.strictFlatFiles = options.strictFlatFiles ?? false;
   }
 
   push(chunk: Uint8Array): void {
@@ -145,7 +163,9 @@ export class StreamingTarExtractor {
       } else if (this.state === "data") {
         const take = Math.min(this.currentRemaining, chunk.byteLength - offset);
         const slice = chunk.subarray(offset, offset + take);
-        if (this.currentBuffer !== null) {
+        if (this.currentStreaming && this.streamSink) {
+          this.streamSink.onEntryChunk(this.currentName, slice);
+        } else if (this.currentBuffer !== null) {
           this.currentBuffer.set(slice, this.currentBufferOffset);
           this.currentBufferOffset += take;
         } else if (this.currentChunks !== null) {
@@ -213,6 +233,24 @@ export class StreamingTarExtractor {
       this.pendingPaxSize = null;
     }
 
+    if (!isMetaRecord && this.strictFlatFiles) {
+      const isRootDir = (effectiveName === "." || effectiveName === "./") && typeFlag === 0x35 /* '5' dir */;
+      if (!isRootDir) {
+        if (typeFlag !== 0 && typeFlag !== 0x30 /* '0' regular file */) {
+          throw new Error(
+            `Tar archive contains unsupported non-regular entry '${effectiveName}' (typeflag=0x${typeFlag.toString(16)})`
+          );
+        }
+        if (effectiveName.startsWith("/")) {
+          throw new Error(`Tar archive contains unsafe absolute path '${effectiveName}'`);
+        }
+        const stripped = effectiveName.startsWith("./") ? effectiveName.slice(2) : effectiveName;
+        if (!stripped || stripped.includes("/") || stripped.includes("\\") || stripped === "." || stripped === "..") {
+          throw new Error(`Tar archive contains unsafe or nested path '${effectiveName}'`);
+        }
+      }
+    }
+
     this.currentName = normalizeTarPath(effectiveName);
     this.currentType = typeFlag;
     this.currentSize = effectiveSize;
@@ -222,6 +260,7 @@ export class StreamingTarExtractor {
     this.currentBuffer = null;
     this.currentBufferOffset = 0;
     this.currentChunks = null;
+    this.currentStreaming = false;
 
     if (isMetaRecord) {
       if (effectiveSize > DEFAULT_TEXT_CAP) {
@@ -237,6 +276,8 @@ export class StreamingTarExtractor {
           );
         }
         this.currentBuffer = new Uint8Array(effectiveSize);
+      } else if (this.streamSink && this.streamSink.onEntryStart(this.currentName, effectiveSize)) {
+        this.currentStreaming = true;
       }
     }
 
@@ -264,12 +305,15 @@ export class StreamingTarExtractor {
           this.pendingPaxSize = parsed;
         }
       }
+    } else if (this.currentStreaming && this.streamSink) {
+      this.streamSink.onEntryEnd(this.currentName);
     } else if (this.currentBuffer !== null) {
       this.extracted.set(this.currentName, this.currentBuffer);
     }
 
     this.currentBuffer = null;
     this.currentChunks = null;
+    this.currentStreaming = false;
   }
 }
 

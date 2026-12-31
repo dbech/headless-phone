@@ -12,7 +12,8 @@
 #
 # Usage:
 #   packages/device/build-arch-pkg.sh --device <codename> --version <ver> \
-#     [--pkgrel <rel>] [--runtime-root <dir>] [--skip-runtimes] [out_dir]
+#     [--pkgrel <rel>] [--runtime-root <dir>] [--skip-runtimes] \
+#     [--topology-bin <path>] [--topology-source-out <path>] [--skip-topology] [out_dir]
 
 set -euo pipefail
 
@@ -25,11 +26,14 @@ VERSION=""
 PKGREL=""
 RUNTIME_ROOT=""
 SKIP_RUNTIMES="0"
+TOPOLOGY_BIN=""
+TOPOLOGY_SOURCE_OUT=""
+SKIP_TOPOLOGY="0"
 OUT_DIR=""
 
 usage() {
   cat <<'EOF'
-Usage: packages/device/build-arch-pkg.sh --device <codename> --version <ver> [--pkgrel <rel>] [--runtime-root <dir>] [--skip-runtimes] [out_dir]
+Usage: packages/device/build-arch-pkg.sh --device <codename> --version <ver> [--pkgrel <rel>] [--runtime-root <dir>] [--skip-runtimes] [--topology-bin <path>] [--topology-source-out <path>] [--skip-topology] [out_dir]
 EOF
 }
 
@@ -40,6 +44,9 @@ while [[ $# -gt 0 ]]; do
     --pkgrel) PKGREL="${2:-}"; shift 2 ;;
     --runtime-root) RUNTIME_ROOT="${2:-}"; shift 2 ;;
     --skip-runtimes) SKIP_RUNTIMES="1"; shift ;;
+    --topology-bin) TOPOLOGY_BIN="${2:-}"; shift 2 ;;
+    --topology-source-out) TOPOLOGY_SOURCE_OUT="${2:-}"; shift 2 ;;
+    --skip-topology) SKIP_TOPOLOGY="1"; shift ;;
     -h|--help) usage; exit 0 ;;
     -*) echo "ERROR: unknown flag '$1'" >&2; exit 2 ;;
     *)
@@ -86,12 +93,19 @@ pkg_stage_device_metadata arch "${REPO_ROOT}" "${DEVICE}" "${PKG_ROOT}"
 pkg_stage_device_modprobe "${DEVICE}" "${PKG_ROOT}"
 pkg_stage_device_overlays arch "${DEVICE_DIR}" "${PKG_ROOT}"
 pkg_read_list_file "${DEVICE_DIR}/arch/services.txt" DEVICE_SERVICES
+if [[ -n "${ARCH_ENABLE_SERVICES:-}" ]]; then
+  for svc in ${ARCH_ENABLE_SERVICES}; do
+    DEVICE_SERVICES+=("${svc}")
+  done
+fi
 
 DEDUP_SERVICES=()
 if (( ${#DEVICE_SERVICES[@]} )); then
   mapfile -t DEDUP_SERVICES < <(printf '%s\n' "${DEVICE_SERVICES[@]}" | LC_ALL=C sort -u)
 fi
 
+pkg_stage_device_topology "${REPO_ROOT}" "${DEVICE}" "${PKG_ROOT}" "${WORK_DIR}" \
+  "${TOPOLOGY_BIN}" "${TOPOLOGY_SOURCE_OUT}" "${SKIP_TOPOLOGY}"
 pkg_select_device_runtimes
 pkg_stage_device_runtimes "${REPO_ROOT}" "${PKG_ROOT}" "${WORK_DIR}" "${RUNTIME_ROOT}"
 
@@ -157,10 +171,14 @@ post_install() {
   # Apply default enable/disable state only on initial install (preserve operator choices on upgrades).
   if command -v systemctl >/dev/null 2>&1; then
     for svc in ${ENABLE_LIST}; do
-      systemctl enable "\$svc" >/dev/null 2>&1 || true
+      if ! systemctl enable "\$svc" >/dev/null 2>&1; then
+        echo "WARN: systemctl enable \$svc failed" >&2
+      fi
     done
     for svc in ${DISABLE_LIST}; do
-      systemctl disable "\$svc" >/dev/null 2>&1 || true
+      if ! systemctl disable "\$svc" >/dev/null 2>&1; then
+        echo "WARN: systemctl disable \$svc failed" >&2
+      fi
     done
   fi
   _configure_device

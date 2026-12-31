@@ -401,6 +401,7 @@ describe("UI multi-partition & non-GS101 device rendering", () => {
         vendorKernelBootImgFile: mkFile("vendor_kernel_boot.img"),
         dtboImgFile: mkFile("dtbo.img"),
         userdataFile: null,
+        devicePkgsFile: null,
       },
     };
 

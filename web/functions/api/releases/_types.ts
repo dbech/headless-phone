@@ -27,6 +27,7 @@ export interface DeviceReleaseBundle {
   rootfs?: ReleaseAssetInfo | null;
   /** @deprecated Rolling-deploy compatibility alias for rootfsByDistro.arch. */
   archRootfs?: ReleaseAssetInfo | null;
+  devicePkgs?: Partial<Record<DistroId, ReleaseAssetInfo>>;
   licenseDocs: ReleaseAssetInfo[];
   sourceArchives: Array<{ name: string; size: number; githubUrl: string }>;
 }
@@ -39,5 +40,8 @@ export interface ReleaseSummary {
   htmlUrl: string;
   targetCommitish: string;
   checksums: ReleaseAssetInfo | null;
+  baseRootfs?: Partial<Record<DistroId, ReleaseAssetInfo>>;
+  sharedLicenseDocs?: ReleaseAssetInfo[];
+  sharedSourceArchives?: Array<{ name: string; size: number; githubUrl: string }>;
   devices: Record<string, DeviceReleaseBundle>;
 }

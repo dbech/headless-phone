@@ -28,22 +28,29 @@ The codebase is split into a **device-agnostic rootfs + provisioning layer** (De
 
 > **Boot-partition difference handled declaratively in `device.env`:** Pixel 4 (`flame`) uses a **2-partition Android Header v2 layout** (`boot.img` carrying `Image.gz` with `text_offset=0x80000` + gzip ramdisk + base DTB, plus a 2-entry no-op `dtbo.img`, both signed with AVB v1.0 SHA-256 hash footers; no `vendor_boot` or `init_boot`). Pixel 6 (`raven`/`oriole`/`bluejay`) and Xperia 1 IV (`pdx223`) use a **3-partition Header v4 layout** (`boot` + `vendor_boot` + `dtbo`, no `init_boot`). Pixel 10 Pro Fold (`rango`) uses a **5-partition Android Header v4 layout**: `boot.img` (kernel only, `Image.lz4`), `init_boot.img` (generic BusyBox + `/init` ramdisk), `vendor_boot.img` (vendor cmdline + bootconfig), `vendor_kernel_boot.img` (DTBs `lga-a0.dtb` + `lga-b0.dtb` + 130 Stage-1 early-boot modules), and `dtbo.img` (`lga-rango-*.dtbo`). Keeping this declarative in `devices/<codename>/device.env` lets `initramfs/build.sh`, `tools/flash.py`, `os-upgrade`, and the WebUSB installer support all device families without special-casing scripts.
 
-### Shared Boot Images, Pluggable Rootfs
+### Shared Boot Images, Decoupled Base Rootfs (`O(devices + distros)`)
 
-The OS is a separate choice from the device. Kernel, modules and initramfs are built once per device; the initramfs mounts whichever rootfs carries the label `headless-root` and hands over to its `/sbin/init`.
+The OS is a separate choice from the device, and release builds decouple generic per-distro base rootfs images from per-device hardware & kernel packages (see [`design-decoupled-base-rootfs.md`](design-decoupled-base-rootfs.md) for the full design):
 
 ```
-kernel/build.sh + initramfs/build.sh  ->  boot images + modules (one set per device)
-                                              |
-            +---------------------------------+---------------------------------+
-            |                                                                   |
-rootfs/build.sh <device>                              rootfs/build.sh --distro arch <device>
-Debian 13 (default)                                   Arch Linux ARM (rootfs/arch/)
-            |                                                                   |
-            +--- rootfs/overlay/ + devices/<codename>/overlay/ (both) ----------+
-                                                      + rootfs/arch/overlay/
-                                                      + devices/<codename>/arch/
+Per-distro (built ONCE per release):
+  rootfs/build.sh --base                  ->  base-rootfs-debian.simg.zst  (+ rootfs-debian-source.tar)
+  rootfs/build.sh --distro arch --base    ->  base-rootfs-arch.simg.zst    (+ rootfs-arch-source*.tar)
+
+Per-device (built ONCE per device):
+  kernel/build.sh + initramfs/build.sh    ->  headless-phone-boot-<device>.tar.zst
+  packages/build-device-bundle.sh         ->  headless-phone-device-pkgs-<device>-<distro>.tar
+
+Flash time (WebUSB ext4-seed.wasm or tools/flash.py --device-pkgs):
+  Streams device-pkgs into /var/lib/headless-phone/firstboot-pkgs/ (read-back SHA-256 verified)
+
+First boot (100% offline, strictly Before=systemd-udevd.service):
+  firstboot-provision.service installs headless-phone-device-<dev> BEFORE headless-phone-kernel-<dev>-<kver>
+  (enforcing modprobe blacklists before /usr/lib/modules/<kver> exists), removes staged pkgs, and
+  firstboot-activate-services.service starts newly enabled device daemons in multi-user.target.
 ```
+
+*(Monolithic per-device local builds — `rootfs/build.sh <device>` and `rootfs/build.sh --distro arch <device>` — and legacy `<= v0.8.x` `userdata-<device>[-arch].simg.zst` releases remain fully supported.)*
 
 | | Debian 13 | Arch Linux ARM |
 |---|---|---|
@@ -55,12 +62,13 @@ Debian 13 (default)                                   Arch Linux ARM (rootfs/arc
 | Docker | Docker CE packages | Arch packages |
 | Swap | None by default | zram (`zram-generator`) |
 | Flash-time network settings | Netplan `network-config` | `.nmconnection` files in `/etc/NetworkManager/system-connections/`, written by `user-data` |
-| Images | `out/<device>/rootfs/` (+ `debs/*.deb`) | `out/<device>/rootfs-arch/` (+ `pkgs/*.pkg.tar.zst`) |
+| Decoupled release images | `base-rootfs-debian.simg.zst` + `headless-phone-device-pkgs-<dev>-debian.tar` | `base-rootfs-arch.simg.zst` + `headless-phone-device-pkgs-<dev>-arch.tar` (GPG-signed on `v*` tags) |
+| Monolithic local builds | `out/<device>/rootfs/` (+ `debs/*.deb`) | `out/<device>/rootfs-arch/` (+ `pkgs/*.pkg.tar.zst`) |
 | Native packages | `headless-phone-{system,device-<dev>,kernel-<dev>}` + `btop` (`.deb`) | `headless-phone-{system,device-<dev>,kernel-<dev>}` + `headless-btop` (`.pkg.tar.zst`) |
 
-The hardware commands (installed under `/usr/bin/` with `/usr/local/bin/` compatibility symlinks), the core daemons, `boot-ctl`, the `admin` user, and `cloud-init` are shared across both OSes.
+The hardware commands (installed under `/usr/bin/` with `/usr/local/bin/` compatibility symlinks), the core daemons, `firstboot-provision`, `boot-ctl`, the `admin` user, and `cloud-init` are shared across both OSes.
 
-**The marker `/etc/headless-phone/distro`** (`debian` or `arch`) ties this together. `tools/flash.py` and the WebUSB installer read it from the image to choose the seed format, and refuse an image that is not the OS you asked for. Package updates never change the marker, so switching OS means flashing `userdata` again. Images without the marker are older Debian images.
+**Identity markers under `/etc/headless-phone/`** tie this together: `distro` (`debian` or `arch`), `factory-user` (`admin`), and — on decoupled generic base images — `image-kind` (`generic-base`) and `system-version` (with `/etc/headless-phone/device` written only once `firstboot-provision` installs `headless-phone-device-<dev>` on first boot). `tools/flash.py` and the WebUSB installer validate these markers fail-closed before flashing. Package updates never change `distro`, so switching OS means flashing `userdata` again. Images without `distro` are older Debian images.
 
 **Verification is per OS.** `ARCH_VERIFICATION_STATUS` and `distros.arch` in `hardware-verification.json` are separate from the Debian record, and a result on one OS does not count for the other.
 

@@ -1,5 +1,5 @@
-name: Build and verify Debian arm64 rootfs
-description: Install native arm64 rootfs deps, prepare modules, build Debian ext4/sparse image, verify e2fsck/debugfs, and stage artifacts.
+name: Build and verify generic Debian arm64 base rootfs
+description: Install native arm64 rootfs deps, build generic Debian base ext4/sparse image (--base), verify e2fsck/debugfs, and stage artifacts.
 inputs:
   apt_repo_url:
     description: 'Optional APT_REPO_URL override'
@@ -20,7 +20,6 @@ runs:
         sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
           mmdebstrap \
           e2fsprogs \
-          m4 \
           android-sdk-libsparse-utils \
           gcc \
           g++-14 \
@@ -35,11 +34,7 @@ runs:
           ca-certificates \
           debian-archive-keyring
 
-    - name: Verify boot bundle or prepare verification modules archive
-      id: modules
-      uses: ./.github/actions/prepare-boot-bundle
-
-    - name: Build Debian arm64 rootfs natively
+    - name: Build generic Debian arm64 base rootfs natively
       shell: bash
       env:
         APT_REPO_URL_VAR: ${{ inputs.apt_repo_url }}
@@ -69,21 +64,21 @@ runs:
         fi
         BTOP_DEB_PATH="$(bash "${ACTIONS_DIR}/scripts/fetch-live-btop.sh" "${FETCH_ARGS[@]}")"
 
+        mkdir -p "${PWD}/out/base" "${PWD}/out/ci"
         sudo env \
-          OUT_DIR="${PWD}/out/${DEVICE}" \
+          OUT_DIR="${PWD}/out/base" \
           BOOTSTRAP_MODE=root \
           INSTALL_DOCKER="${INSTALL_DOCKER}" \
           BTOP_DEB_PATH="${BTOP_DEB_PATH}" \
           APT_REPO_URL="${APT_REPO_URL}" \
           GITHUB_SHA="${GITHUB_SHA:-}" \
           HEADLESS_VERSION="${HEADLESS_VERSION}" \
-          bash rootfs/build.sh "${DEVICE}"
-        sudo chown -R "$(id -u):$(id -g)" "out/${DEVICE}/rootfs"
+          bash rootfs/build.sh --base
+        sudo chown -R "$(id -u):$(id -g)" "out/base/rootfs-debian"
 
     - name: Verify ext4 image with e2fsck and debugfs spot-checks
       shell: bash
       env:
-        MODULES_SOURCE: ${{ steps.modules.outputs.source }}
         APT_REPO_URL_VAR: ${{ inputs.apt_repo_url }}
       run: |
         set -euo pipefail
@@ -93,32 +88,16 @@ runs:
         # shellcheck source=/dev/null
         source "packages/VERSIONS.env"
         # shellcheck source=/dev/null
-        source "devices/${DEVICE}/device.env"
+        source "packages/btop/VERSIONS.env"
 
         REPO_ROOT="${GITHUB_WORKSPACE:-${PWD}}"
         ACTIONS_DIR="${GITHUB_ACTION_PATH:+${GITHUB_ACTION_PATH}/..}"
         ACTIONS_DIR="${ACTIONS_DIR:-${REPO_ROOT}/.github/actions}"
         APT_REPO_URL="${APT_REPO_URL_VAR:-${APT_REPO_URL_DEFAULT}}"
         APT_REPO_URL="${APT_REPO_URL%/}"
-        DEFAULT_PIXEL_ACCEL_RUNTIME="0"
-        DEFAULT_LGA_RUNTIME="0"
-        if [[ "${DEVICE_SOC:-}" == "gs101" ]]; then
-          DEFAULT_PIXEL_ACCEL_RUNTIME="1"
-        elif [[ "${DEVICE_SOC:-}" == "lga" ]]; then
-          DEFAULT_PIXEL_ACCEL_RUNTIME="1"
-          DEFAULT_LGA_RUNTIME="1"
-        fi
-        BUILD_TPU_RUNTIME="${BUILD_TPU_RUNTIME:-${DEFAULT_PIXEL_ACCEL_RUNTIME}}"
-        BUILD_LM_RUNTIME="${BUILD_LM_RUNTIME:-${DEFAULT_LGA_RUNTIME}}"
-        BUILD_VPU_RUNTIME="${BUILD_VPU_RUNTIME:-${DEFAULT_LGA_RUNTIME}}"
-        BUILD_GXP_RUNTIME="${BUILD_GXP_RUNTIME:-${DEFAULT_LGA_RUNTIME}}"
-        BUILD_CAMERA_RUNTIME="${BUILD_CAMERA_RUNTIME:-${DEFAULT_PIXEL_ACCEL_RUNTIME}}"
-        BUILD_GPU_RUNTIME="${BUILD_GPU_RUNTIME:-${DEFAULT_PIXEL_ACCEL_RUNTIME}}"
-        BUILD_SENSORS_RUNTIME="${BUILD_SENSORS_RUNTIME:-${DEFAULT_PIXEL_ACCEL_RUNTIME}}"
-        BUILD_GNSS_RUNTIME="${BUILD_GNSS_RUNTIME:-${DEFAULT_PIXEL_ACCEL_RUNTIME}}"
-        RAW_IMG="out/${DEVICE}/rootfs/rootfs-${DEVICE}.ext4"
-        SPARSE_IMG="out/${DEVICE}/rootfs/userdata-${DEVICE}.simg"
-        DEBS_DIR="out/${DEVICE}/rootfs/debs"
+        RAW_IMG="out/base/rootfs-debian/base-rootfs-debian.ext4"
+        SPARSE_IMG="out/base/rootfs-debian/base-rootfs-debian.simg"
+        DEBS_DIR="out/base/rootfs-debian/debs"
         INSTALL_DOCKER="${INPUT_INSTALL_DOCKER:-1}"
 
         test -f "${RAW_IMG}"
@@ -126,11 +105,20 @@ runs:
         test -s "${DEBS_DIR}/SHA256SUMS.txt"
         (cd "${DEBS_DIR}" && sha256sum -c SHA256SUMS.txt)
 
+        # Generic base debs/ must contain headless-phone-system + btop and ZERO device/kernel packages.
+        shopt -s nullglob
+        sys_debs=("${DEBS_DIR}"/headless-phone-system_*.deb)
+        dev_debs=("${DEBS_DIR}"/headless-phone-device-*.deb)
+        kern_debs=("${DEBS_DIR}"/headless-phone-kernel-*.deb)
+        shopt -u nullglob
+        test "${#sys_debs[@]}" -eq 1
+        test "${#dev_debs[@]}" -eq 0
+        test "${#kern_debs[@]}" -eq 0
+
         bash "${ACTIONS_DIR}/scripts/verify-rootfs-image.sh" \
           --distro debian \
           --raw-img "${RAW_IMG}" \
-          --device "${DEVICE}" \
-          --modules-source "${MODULES_SOURCE:-fresh-kernel-build}" \
+          --base \
           --repo-root "${REPO_ROOT}"
 
         image_stat() {
@@ -141,71 +129,10 @@ runs:
           image_stat "$1" | grep -Eq "Type:[[:space:]]+regular[[:space:]]+Mode:[[:space:]]+$2([[:space:]]|$)"
         }
 
-        echo "--- Checking native hardware runtime workers/shims ---"
-        runtime_paths=()
-        if [[ "${BUILD_CAMERA_RUNTIME}" == "1" ]]; then
-          runtime_paths+=(
-            /usr/lib/headless-phone/camera/headless-camera-worker
-            /usr/lib/headless-phone/camera/shim/usf_spectral_api.so
-            /usr/lib/headless-phone/camera/shim/libheadless_catpipe_shim.so
-          )
-        fi
-        if [[ "${BUILD_TPU_RUNTIME}" == "1" ]]; then
-          runtime_paths+=(
-            /usr/lib/headless-phone/tpu/headless-tpu-worker
-            /usr/lib/headless-phone/tpu/shim/libedgetpu_client.google.so
-            /usr/lib/headless-phone/tpu/shim/libmetrics_logger.so
-            /usr/lib/headless-phone/tpu/shim/liblog.so
-          )
-        fi
-        if [[ "${BUILD_LM_RUNTIME}" == "1" ]]; then
-          runtime_paths+=(
-            /usr/lib/headless-phone/lm/headless-lm-worker
-            /usr/lib/headless-phone/lm/shim/libedgetpu_client.google.so
-            /usr/lib/headless-phone/lm/shim/libbinder_ndk.so
-            /usr/lib/headless-phone/lm/shim/libandroid.so
-            /usr/lib/headless-phone/lm/shim/libnativewindow.so
-            /usr/lib/headless-phone/lm/shim/libEGL.so
-            /usr/lib/headless-phone/lm/shim/libGLESv2.so
-            /usr/lib/headless-phone/lm/shim/libGLESv3.so
-            /usr/lib/headless-phone/lm/shim/liblog.so
-            /usr/lib/headless-phone/lm/shim/libmetrics_logger.so
-          )
-        fi
-        if [[ "${BUILD_VPU_RUNTIME}" == "1" ]]; then
-          runtime_paths+=(/usr/lib/headless-phone/vpu/headless-vpu-worker)
-        fi
-        if [[ "${BUILD_GXP_RUNTIME}" == "1" ]]; then
-          runtime_paths+=(
-            /usr/lib/headless-phone/gxp/headless-gxp-worker
-            /usr/lib/headless-phone/gxp/shim/libheadless_gxp_props.so
-            /usr/lib/headless-phone/gxp/shim/gxp_metrics_logger.so
-          )
-        fi
-        if [[ "${BUILD_GPU_RUNTIME}" == "1" ]]; then
-          runtime_paths+=(/usr/lib/headless-phone/gpu/headless-gpu-worker)
-        fi
-        if [[ "${BUILD_SENSORS_RUNTIME}" == "1" ]]; then
-          runtime_paths+=(
-            /usr/lib/headless-phone/sensors/headless-sensors-worker
-            /usr/lib/headless-phone/sensors/shim/libheadless_nobinder.so
-          )
-        fi
-        if [[ "${BUILD_GNSS_RUNTIME}" == "1" ]]; then
-          runtime_paths+=(
-            /usr/lib/headless-phone/gnss/shim/libheadless_gnss_stubs.so
-            /usr/lib/headless-phone/gnss/shim/libcom.android.tethering.connectivity_native.so
-            /usr/lib/headless-phone/gnss/shim/libcustomgnss.so
-            /usr/lib/headless-phone/gnss/shim/libsitril-gps.so
-          )
-        fi
-        for rt_path in "${runtime_paths[@]}"; do
-          check_file "${rt_path}" 0755
-        done
-
         CLOUD_INIT_LINK_STAT="$(image_stat /usr/bin/cloud-init)"
         grep -Eq 'Type:[[:space:]]+symlink' <<<"${CLOUD_INIT_LINK_STAT}"
         grep -Fq '/usr/sbin/cloud-init-lite' <<<"${CLOUD_INIT_LINK_STAT}"
+
         for cfg_path in \
           /usr/lib/systemd/system/cloud-init-main.service.d/10-headless-eisdir.conf \
           /usr/lib/systemd/system/cloud-init-hotplugd.service.d/10-headless-eisdir.conf \
@@ -213,6 +140,8 @@ runs:
           /usr/lib/systemd/system/bt-init.service \
           /usr/lib/systemd/system/charge-limit.service \
           /usr/lib/systemd/system/display-off@.service \
+          /usr/lib/systemd/system/firstboot-provision.service \
+          /usr/lib/systemd/system/firstboot-activate-services.service \
           /usr/lib/systemd/system/firstboot-setup.service \
           /usr/lib/systemd/system/mark-boot-ok.service \
           /usr/lib/systemd/system/mount-vendor.service \
@@ -224,6 +153,21 @@ runs:
           check_file "${cfg_path}" 0644
         done
 
+        # First-boot provisioning units must be enabled in base image.
+        for fb_link in \
+          /etc/systemd/system/sysinit.target.wants/firstboot-provision.service \
+          /etc/systemd/system/multi-user.target.wants/firstboot-activate-services.service; do
+          image_stat "${fb_link}" | grep -Eq 'Type:[[:space:]]+symlink'
+        done
+
+        # Qualcomm-specific daemons must remain disabled in the generic base image (enabled by device pkg postinst).
+        for qsvc in rmtfs.service tqftpserv.service pd-mapper.service; do
+          if image_stat "/etc/systemd/system/multi-user.target.wants/${qsvc}" | grep -Eq 'Type:[[:space:]]+(symlink|regular)'; then
+            echo "ERROR: ${qsvc} must remain disabled in generic base rootfs" >&2
+            exit 1
+          fi
+        done
+
         echo "--- Checking /usr/lib/sysctl.d/90-headless-phone.conf ---"
         SYSCTL_TXT="$(debugfs -R 'cat /usr/lib/sysctl.d/90-headless-phone.conf' "${RAW_IMG}")"
         grep -Fqx 'net.ipv4.ping_group_range = 0 2147483647' <<<"${SYSCTL_TXT}"
@@ -231,16 +175,6 @@ runs:
         grep -Fqx 'vm.max_map_count = 1048576' <<<"${SYSCTL_TXT}"
         image_stat /usr/bin/zstd | grep -Eq 'Type:[[:space:]]+regular'
         check_file /usr/bin/btop 0755
-
-        if [[ -n "${DISABLE_SERVICES:-}" ]]; then
-          echo "--- Checking profile-disabled services (${DISABLE_SERVICES}) ---"
-          for dsvc in ${DISABLE_SERVICES}; do
-            if image_stat "/etc/systemd/system/multi-user.target.wants/${dsvc}" | grep -Eq 'Type:[[:space:]]+(symlink|regular)'; then
-              echo "ERROR: disabled service ${dsvc} is still enabled in multi-user.target.wants" >&2
-              exit 1
-            fi
-          done
-        fi
 
         echo "--- Checking headless-phone APT repo config ---"
         HP_APT_SRC="$(debugfs -R 'cat /etc/apt/sources.list.d/headless-phone.sources' "${RAW_IMG}")"
@@ -297,41 +231,22 @@ runs:
           grep -Fq 'Signed-By: /etc/apt/keyrings/docker.asc' <<<"${DOCKER_SRC}"
         fi
 
-        if [[ -n "${VENDOR_BLACKLIST_MODULES:-}" || -n "${VENDOR_MODPROBE_OPTIONS:-}" ]]; then
-          echo "--- Checking /usr/lib/modprobe.d/90-headless-vendor-fw.conf ---"
-          MODPROBE_CFG="$(debugfs -R 'cat /usr/lib/modprobe.d/90-headless-vendor-fw.conf' "${RAW_IMG}")"
-          echo "${MODPROBE_CFG}"
-          for mod in ${VENDOR_BLACKLIST_MODULES:-}; do
-            grep -Fqx "blacklist ${mod}" <<<"${MODPROBE_CFG}"
-          done
-          if [[ -n "${VENDOR_MODPROBE_OPTIONS:-}" ]]; then
-            grep -Fq "${VENDOR_MODPROBE_OPTIONS}" <<<"${MODPROBE_CFG}"
-          fi
-        fi
-        if [[ -n "${QCOM_FIRMWARE_SUBDIR:-}" ]]; then
-          echo "--- Checking /etc/headless-phone/vendor.conf (QCOM_FIRMWARE_SUBDIR) ---"
-          VENDOR_CFG="$(debugfs -R 'cat /etc/headless-phone/vendor.conf' "${RAW_IMG}")"
-          echo "${VENDOR_CFG}"
-          grep -Fqx "QCOM_FIRMWARE_SUBDIR=${QCOM_FIRMWARE_SUBDIR}" <<<"${VENDOR_CFG}"
-        fi
-
-        echo "All rootfs verification checks passed."
+        echo "All generic Debian base rootfs verification checks passed."
 
     - name: Compress sparse rootfs, package Debian corresponding sources, and write summary
       shell: bash
       env:
-        MODULES_SOURCE: ${{ steps.modules.outputs.source }}
         APT_REPO_URL_VAR: ${{ inputs.apt_repo_url }}
       run: |
         set -euo pipefail
 
         INSTALL_DOCKER="${INPUT_INSTALL_DOCKER:-1}"
-        RAW_IMG="${PWD}/out/${DEVICE}/rootfs/rootfs-${DEVICE}.ext4"
-        SPARSE_IMG="${PWD}/out/${DEVICE}/rootfs/userdata-${DEVICE}.simg"
-        DEBS_DIR="${PWD}/out/${DEVICE}/rootfs/debs"
-        STAGE="${PWD}/out/ci/rootfs-${DEVICE}"
-        ROOTFS_NOTICE_NAME="SOURCES-AND-LICENSES-rootfs-${DEVICE}.txt"
-        ROOTFS_SRC_ARCHIVE="rootfs-debian-source-${DEVICE}.tar"
+        RAW_IMG="${PWD}/out/base/rootfs-debian/base-rootfs-debian.ext4"
+        SPARSE_IMG="${PWD}/out/base/rootfs-debian/base-rootfs-debian.simg"
+        DEBS_DIR="${PWD}/out/base/rootfs-debian/debs"
+        STAGE="${PWD}/out/ci/base-rootfs-debian"
+        ROOTFS_NOTICE_NAME="SOURCES-AND-LICENSES-rootfs-debian.txt"
+        ROOTFS_SRC_ARCHIVE="rootfs-debian-source.tar"
 
         # shellcheck source=/dev/null
         source "kernel/VERSIONS.env"
@@ -339,8 +254,6 @@ runs:
         source "packages/VERSIONS.env"
         # shellcheck source=/dev/null
         source "packages/btop/VERSIONS.env"
-        # shellcheck source=/dev/null
-        source "devices/${DEVICE}/device.env"
         REPO_ROOT="${GITHUB_WORKSPACE:-${PWD}}"
         ACTIONS_DIR="${GITHUB_ACTION_PATH:+${GITHUB_ACTION_PATH}/..}"
         ACTIONS_DIR="${ACTIONS_DIR:-${REPO_ROOT}/.github/actions}"
@@ -358,10 +271,9 @@ runs:
         PKG_COUNT="$(wc -l < "${TMP_DPKG}/manifest.tsv")"
         test "${PKG_COUNT}" -gt 0
 
-        # Collect every unique Debian main source package (+ Built-Using GPL/LGPL static deps).
-        # Docker CE and custom btop packages are Apache-2.0; headless-phone-* packages come from this
-        # repository (AGPL-3.0-only) and kernel-source-<device>.tar.zst (GPL-2.0-only); non-free-firmware is blobs.
-        python3 - "${TMP_DPKG}/manifest.tsv" "${TMP_DPKG}/debian-source-specs.tsv" "${BTOP_DEB_VERSION}" "${DEVICE}" <<'PY'
+        # Collect every unique Debian main source package (+ Built-Using GPL/LGPL static deps) once
+        # for the shared generic Debian base rootfs.
+        python3 - "${TMP_DPKG}/manifest.tsv" "${TMP_DPKG}/debian-source-specs.tsv" "${BTOP_DEB_VERSION}" <<'PY'
         import pathlib, re, sys
 
         DOCKER_PKGS = {
@@ -374,12 +286,8 @@ runs:
         BUILT_USING_RE = re.compile(r"([a-z0-9][a-z0-9+.-]*)\s*\(\s*=\s*([^)\s]+)\s*\)")
 
         btop_deb_version = sys.argv[3]
-        device = sys.argv[4]
         saw_custom_btop = False
         saw_hp_system = False
-        saw_hp_device = False
-        saw_hp_kernel_meta = False
-        saw_hp_kernel_ver = False
         specs: set[tuple[str, str]] = set()
         for raw in pathlib.Path(sys.argv[1]).read_text(encoding="utf-8").splitlines():
             parts = raw.split("\t")
@@ -395,15 +303,8 @@ runs:
             if pkg == "headless-phone-system":
                 saw_hp_system = True
                 continue
-            if pkg == f"headless-phone-device-{device}":
-                saw_hp_device = True
-                continue
-            if pkg == f"headless-phone-kernel-{device}":
-                saw_hp_kernel_meta = True
-                continue
-            if pkg.startswith(f"headless-phone-kernel-{device}-"):
-                saw_hp_kernel_ver = True
-                continue
+            if pkg.startswith(("headless-phone-device-", "headless-phone-kernel-")):
+                raise SystemExit(f"ERROR: device/kernel package {pkg!r} must not be baked into generic-base image")
             if pkg in DOCKER_PKGS or "non-free" in section:
                 continue
             if not src_pkg or not src_ver:
@@ -411,12 +312,9 @@ runs:
             specs.add((src_pkg, src_ver))
 
         if not saw_custom_btop:
-            raise SystemExit(f"ERROR: expected custom btop={btop_deb_version} in rootfs manifest")
-        if not (saw_hp_system and saw_hp_device and saw_hp_kernel_meta and saw_hp_kernel_ver):
-            raise SystemExit(
-                f"ERROR: missing headless-phone native packages in rootfs manifest "
-                f"(system={saw_hp_system}, device={saw_hp_device}, kernel_meta={saw_hp_kernel_meta}, kernel_ver={saw_hp_kernel_ver})"
-            )
+            raise SystemExit(f"ERROR: expected custom btop={btop_deb_version} in generic-base rootfs manifest")
+        if not saw_hp_system:
+            raise SystemExit("ERROR: missing headless-phone-system package in generic-base rootfs manifest")
         if not specs:
             raise SystemExit("ERROR: zero Debian main source packages resolved from manifest")
 
@@ -430,7 +328,6 @@ runs:
         mkdir -p "${STAGE}"
 
         if [[ "${PACKAGE_SOURCES:-false}" == "true" ]]; then
-          # Fetch exact Debian deb-src packages using a fully isolated temporary APT configuration.
           SRC_APT="${TMP_DPKG}/apt"
           SRC_DL="${TMP_DPKG}/debian-sources"
           mkdir -p "${SRC_DL}"
@@ -463,7 +360,6 @@ runs:
             done
           )
 
-          # Verify every single expected .dsc AND every file listed in its Checksums-Sha256 exists with matching SHA-256.
           python3 - "${TMP_DPKG}/debian-source-specs.tsv" "${SRC_DL}" <<'PY'
         import hashlib, pathlib, re, sys
 
@@ -538,52 +434,7 @@ runs:
         fi
 
         NONFREE_FW_PKGS="$(awk -F'\t' '$4 ~ /non-free/ {out = (out ? out ", " : "") $1} END {print out}' "${TMP_DPKG}/manifest.tsv")"
-        DEFAULT_PIXEL_ACCEL_RUNTIME="0"
-        DEFAULT_LGA_RUNTIME="0"
-        if [[ "${DEVICE_SOC:-}" == "gs101" ]]; then
-          DEFAULT_PIXEL_ACCEL_RUNTIME="1"
-        elif [[ "${DEVICE_SOC:-}" == "lga" ]]; then
-          DEFAULT_PIXEL_ACCEL_RUNTIME="1"
-          DEFAULT_LGA_RUNTIME="1"
-        fi
-        BUILT_RUNTIMES=()
-        for rt_pair in \
-          "camera:${BUILD_CAMERA_RUNTIME:-${DEFAULT_PIXEL_ACCEL_RUNTIME}}" \
-          "tpu:${BUILD_TPU_RUNTIME:-${DEFAULT_PIXEL_ACCEL_RUNTIME}}" \
-          "lm:${BUILD_LM_RUNTIME:-${DEFAULT_LGA_RUNTIME}}" \
-          "vpu:${BUILD_VPU_RUNTIME:-${DEFAULT_LGA_RUNTIME}}" \
-          "gxp:${BUILD_GXP_RUNTIME:-${DEFAULT_LGA_RUNTIME}}" \
-          "gpu:${BUILD_GPU_RUNTIME:-${DEFAULT_PIXEL_ACCEL_RUNTIME}}" \
-          "sensors:${BUILD_SENSORS_RUNTIME:-${DEFAULT_PIXEL_ACCEL_RUNTIME}}" \
-          "gnss:${BUILD_GNSS_RUNTIME:-${DEFAULT_PIXEL_ACCEL_RUNTIME}}"; do
-          if [[ "${rt_pair#*:}" == "1" ]]; then
-            BUILT_RUNTIMES+=("${rt_pair%%:*}")
-          fi
-        done
-        if [[ "${#BUILT_RUNTIMES[@]}" -gt 0 ]]; then
-          RT_CSV="$(IFS=,; echo "${BUILT_RUNTIMES[*]}")"
-          ROOTFS_OVERLAY_DESC="Original headless-phone overlay scripts, systemd units, configs, and pure-C
-          hardware runtime shims/workers under /usr/lib/headless-phone/{${RT_CSV}}/
-          (compiled from tools/{${RT_CSV}}/ and tools/_bionic_common.{h,sh} in this
-          repository) are licensed under the GNU Affero General Public License, version 3
-          only (AGPL-3.0-only; see LICENSE in the headless-phone repository)."
-        else
-          ROOTFS_OVERLAY_DESC="Original headless-phone overlay scripts, systemd units, and configs are licensed
-          under the GNU Affero General Public License, version 3 only (AGPL-3.0-only; see
-          LICENSE in the headless-phone repository)."
-        fi
-        if [[ "${KERNEL_BACKEND:-grapheneos-6.1}" == "mainline" ]]; then
-          ROOTFS_KMOD_DESC="Linux kernel modules (/lib/modules/*, GPL-2.0-only)"
-          ROOTFS_PROPRIETARY_DESC="No proprietary Android, Qualcomm, or Sony partition blobs are redistributed in
-          this image; stock /vendor, modem, and bluetooth firmware files are read at runtime
-          from the device's own read-only partitions."
-        else
-          ROOTFS_KMOD_DESC="Signed Linux kernel modules (/lib/modules/*, GPL-2.0-only)"
-          ROOTFS_PROPRIETARY_DESC="No proprietary Android /vendor or super binaries are redistributed in this image;
-          stock /vendor and bionic runtime files are read at runtime from the device's own
-          read-only super partition."
-        fi
-
+        NONFREE_FW_PKGS="${NONFREE_FW_PKGS:-firmware-realtek}"
         if [[ "${PACKAGE_SOURCES:-false}" == "true" ]]; then
           DEBIAN_SRC_HEADER_NOTE="${DEBIAN_SRC_COUNT} Debian main + Built-Using source packages archived"
         else
@@ -592,10 +443,10 @@ runs:
 
         {
           cat <<EOF
-        headless-phone Debian Rootfs — Corresponding Source & License Notice
-        ====================================================================
+        headless-phone Generic Debian Base Rootfs — Corresponding Source & License Notice
+        =================================================================================
 
-        Device                : ${DEVICE}
+        Image kind            : generic-base (shared across all supported devices)
         Architecture          : arm64 (aarch64)
         Debian suite          : ${DEBIAN_SUITE}
         Docker Engine baked   : ${INSTALL_DOCKER}
@@ -605,7 +456,7 @@ runs:
 
         License & Corresponding Source Summary
         --------------------------------------
-        - Debian ${DEBIAN_SUITE} main packages inside userdata-${DEVICE}.simg.zst are distributed
+        - Debian ${DEBIAN_SUITE} main packages inside base-rootfs-debian.simg.zst are distributed
           under their respective open-source licenses (GPL, LGPL, Apache-2.0, MIT, BSD,
           etc.); per-package copyright and license texts are present inside the image
           under /usr/share/doc/*/copyright. Complete corresponding source (.dsc,
@@ -615,15 +466,19 @@ runs:
         - Debian non-free-firmware (${NONFREE_FW_PKGS}) consists of redistributable device
           firmware binaries (not copyleft); per-package license notices are present inside
           the image under /usr/share/doc/*/copyright.
-        - ${ROOTFS_KMOD_DESC} match the companion
-          boot-bundle-${DEVICE} artifact; complete patched kernel and module source is
-          provided in kernel-source-${DEVICE}.tar.zst (see SOURCES-AND-LICENSES-boot-${DEVICE}.txt).
-        - ${ROOTFS_OVERLAY_DESC}
-        - ${ROOTFS_PROPRIETARY_DESC}
+        - Per-device hardware packages (headless-phone-device-<device>) and kernel modules
+          (headless-phone-kernel-<device>) are shipped separately in
+          headless-phone-device-pkgs-<device>-debian.tar and installed offline on first boot
+          (complete patched kernel source is in kernel-source-<device>.tar.zst).
+        - Original headless-phone overlay scripts, systemd units, and configs are licensed
+          under the GNU Affero General Public License, version 3 only (AGPL-3.0-only; see
+          LICENSE in the headless-phone repository).
+        - No proprietary Android /vendor, super, modem, or bluetooth blobs are redistributed
+          in this image; stock partitions are read strictly read-only at runtime.
 
         1. Debian ${DEBIAN_SUITE} Corresponding Source Archive (GPLv2 §3(a) / GPLv3 §6(d))
         ----------------------------------------------------------------------------------
-        Source archive   : ${ROOTFS_SRC_ARCHIVE} (uploaded alongside userdata-${DEVICE}.simg.zst in CI artifacts and attached to GitHub Releases)
+        Source archive   : ${ROOTFS_SRC_ARCHIVE} (uploaded alongside base-rootfs-debian.simg.zst in CI artifacts and attached to GitHub Releases)
         Archive SHA-256  : ${ROOTFS_SRC_ARCHIVE_SHA256}
         Source packages  : ${DEBIAN_SRC_COUNT} unique Debian main (+ Built-Using) source packages (all .dsc and Checksums-Sha256 entries verified)
 
@@ -638,7 +493,7 @@ runs:
 
         headless-phone Signed APT Repository (AGPL-3.0-only / GPL-2.0-only / Apache-2.0):
           APT binary repo         : ${APT_REPO_URL} (${DEBIAN_SUITE} main, arm64)
-          headless-phone packages : headless-phone-system, headless-phone-device-${DEVICE}, headless-phone-kernel-${DEVICE} (${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/tree/${GITHUB_SHA}/packages)
+          headless-phone packages : headless-phone-system (${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/tree/${GITHUB_SHA}/packages)
           btop                    : ${BTOP_DEB_VERSION} -> https://github.com/aristocratos/btop (tag ${BTOP_UPSTREAM_TAG}, commit ${BTOP_UPSTREAM_COMMIT}, tarball SHA-256 ${BTOP_UPSTREAM_TARBALL_SHA256})
           Pixel telemetry patches : ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/tree/${GITHUB_SHA}/packages/btop
 
@@ -651,19 +506,18 @@ runs:
 
         STAGE_SUM_FILES=()
         if [[ "${PACKAGE_SOURCES:-false}" == "true" ]]; then
-          zstd -T0 -c "${SPARSE_IMG}" > "${STAGE}/userdata-${DEVICE}.simg.zst"
-          ZST_SZ="$(stat -c%s "${STAGE}/userdata-${DEVICE}.simg.zst")"
+          zstd -T0 -c "${SPARSE_IMG}" > "${STAGE}/base-rootfs-debian.simg.zst"
+          ZST_SZ="$(stat -c%s "${STAGE}/base-rootfs-debian.simg.zst")"
           ZST_DESC="${ZST_SZ} bytes"
           mkdir -p "${STAGE}/debs"
           cp -a "${DEBS_DIR}/"*.deb "${DEBS_DIR}/SHA256SUMS.txt" "${STAGE}/debs/"
-          cp -a "${TMP_DPKG}/debian-source-specs.tsv" "${STAGE}/debian-source-specs-${DEVICE}.tsv"
-          STAGE_SUM_FILES+=("userdata-${DEVICE}.simg.zst" "${ROOTFS_SRC_ARCHIVE}" "debian-source-specs-${DEVICE}.tsv")
+          STAGE_SUM_FILES+=("base-rootfs-debian.simg.zst" "${ROOTFS_SRC_ARCHIVE}")
         else
           ZST_DESC="skipped (verification-only CI run; downloadable artifacts uploaded with GPL sources on v* tags & workflow_dispatch)"
         fi
         STAGE_SUM_FILES+=("${ROOTFS_NOTICE_NAME}")
-        test -s "${PWD}/out/${DEVICE}/rootfs/btop-deb.sha256"
-        cp -a "${PWD}/out/${DEVICE}/rootfs/btop-deb.sha256" "${STAGE}/btop-deb.sha256"
+        test -s "${PWD}/out/base/rootfs-debian/btop-deb.sha256"
+        cp -a "${PWD}/out/base/rootfs-debian/btop-deb.sha256" "${STAGE}/btop-deb.sha256"
         STAGE_SUM_FILES+=("btop-deb.sha256")
         (
           cd "${STAGE}"
@@ -691,18 +545,17 @@ runs:
         fi
 
         cat >> "${GITHUB_STEP_SUMMARY}" <<EOF
-        ### Rootfs Image (\`${DEVICE}\`)
+        ### Generic Debian Base Rootfs (\`base-rootfs-debian\`)
 
         | Field | Value |
         |---|---|
         | Runner architecture | \`$(uname -m)\` (native) |
         | Debian suite | \`${DEBIAN_SUITE}\` (arm64, ${PKG_COUNT} packages in manifest) |
-        | Kernel modules source | \`${MODULES_SOURCE:-fresh-kernel-build}\` |
         | Docker Engine | ${DOCKER_DESC} |
         | Raw ext4 | ${RAW_SZ} bytes |
         | Android sparse (\`.simg\`) | ${SPARSE_SZ} bytes |
         | Compressed artifact (\`.simg.zst\`) | ${ZST_DESC} |
-        | Built Debian packages | ${DEB_COUNT} \`.deb\` packages (system, device, kernel, btop) |
+        | Built Debian packages | ${DEB_COUNT} \`.deb\` packages (system, btop) |
         | Debian source archive | ${ROOTFS_SRC_DESC} |
         | Source & license notice | \`${ROOTFS_NOTICE_NAME}\` |
         | Verification | ${VERIFY_DESC} |

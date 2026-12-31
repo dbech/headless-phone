@@ -13,13 +13,22 @@ while [[ $# -gt 0 ]]; do
 done
 [[ -d "${DIR}" && -n "${DEVICE}" ]]
 
-if [[ "${COMPRESSED}" == "true" ]]; then
-  test -s "${DIR}/userdata-${DEVICE}-arch.simg.zst"
+if [[ "${DEVICE}" == "base" ]]; then
+  if [[ "${COMPRESSED}" == "true" ]]; then
+    test -s "${DIR}/base-rootfs-arch.simg.zst"
+  else
+    test -s "${DIR}/base-rootfs-arch.simg"
+  fi
+  NOTICE="${DIR}/SOURCES-AND-LICENSES-rootfs-arch.txt"
 else
-  test -s "${DIR}/userdata-${DEVICE}-arch.simg"
+  if [[ "${COMPRESSED}" == "true" ]]; then
+    test -s "${DIR}/userdata-${DEVICE}-arch.simg.zst"
+  else
+    test -s "${DIR}/userdata-${DEVICE}-arch.simg"
+  fi
+  test ! -e "${DIR}/headless-phone-system-${DEVICE}-arch.tar.zst"
+  NOTICE="${DIR}/SOURCES-AND-LICENSES-rootfs-${DEVICE}-arch.txt"
 fi
-test ! -e "${DIR}/headless-phone-system-${DEVICE}-arch.tar.zst"
-NOTICE="${DIR}/SOURCES-AND-LICENSES-rootfs-${DEVICE}-arch.txt"
 test -s "${NOTICE}"
 if grep -Fq 'LOCAL DEVELOPMENT ONLY' "${NOTICE}"; then
   echo "ERROR: ${NOTICE} is a local-only build without upstream corresponding sources" >&2
@@ -27,7 +36,19 @@ if grep -Fq 'LOCAL DEVELOPMENT ONLY' "${NOTICE}"; then
 fi
 
 shopt -s nullglob
-arch_src_tars=("${DIR}"/rootfs-arch-source-"${DEVICE}"*.tar)
+if [[ "${DEVICE}" == "base" ]]; then
+  if [[ -f "${DIR}/rootfs-arch-source.tar" ]]; then
+    arch_src_tars=("${DIR}/rootfs-arch-source.tar")
+  else
+    arch_src_tars=("${DIR}"/rootfs-arch-source-part*.tar)
+  fi
+else
+  if [[ -f "${DIR}/rootfs-arch-source-${DEVICE}.tar" ]]; then
+    arch_src_tars=("${DIR}/rootfs-arch-source-${DEVICE}.tar")
+  else
+    arch_src_tars=("${DIR}"/rootfs-arch-source-"${DEVICE}"-part*.tar)
+  fi
+fi
 shopt -u nullglob
 test "${#arch_src_tars[@]}" -gt 0
 for idx in "${!arch_src_tars[@]}"; do

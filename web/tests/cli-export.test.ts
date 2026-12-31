@@ -90,3 +90,24 @@ it("refuses unverified leftover Arch rootfs in release CLI scripts when SHA256SU
       : spawnSync("bash", ["-s"], { input: harness, encoding: "utf8" });
   expect(run.status, `stderr:\n${run.stderr}`).toBe(0);
 });
+
+it("emits --device-pkgs and verifies both base-rootfs and device-pkgs for decoupled releases", () => {
+  const script = buildFlashPyCliCommands({
+    device: "raven",
+    distro: "debian",
+    slot: "b",
+    sourceMode: "release",
+    customize: true,
+    includeUserdata: true,
+    decoupledRelease: {
+      baseRootfsName: "base-rootfs-debian.simg.zst",
+      devicePkgsName: "headless-phone-device-pkgs-raven-debian.tar",
+    },
+  });
+  expect(script).toContain("base-rootfs-debian.simg.zst");
+  expect(script).toContain("headless-phone-device-pkgs-raven-debian.tar");
+  expect(script).toContain("--userdata base-rootfs-debian.simg.zst");
+  expect(script).toContain("--device-pkgs headless-phone-device-pkgs-raven-debian.tar");
+  expect(script).toContain("--config node.yaml");
+  expect(script).not.toContain("userdata-raven.simg.zst");
+});

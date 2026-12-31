@@ -7,6 +7,7 @@ wpa_supplicant
 dnsmasq
 wireless-regdb
 iw
+libnl
 bluez
 bluez-utils
 avahi

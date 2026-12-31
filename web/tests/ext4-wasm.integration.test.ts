@@ -1,4 +1,5 @@
 import { execFileSync, spawnSync } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -457,6 +458,103 @@ describe("WASM zstd-stream.wasm & ext4-seed.wasm real-world integration", () => 
 
       tinyStore.close();
       fullStore.close();
+      store.close();
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("streams multi-MiB firstboot packages into generic-base ext4, verifies SHA-256 read-back, and passes e2fsck -fn", async () => {
+    const ext4 = await Ext4SeedWasm.create(fs.readFileSync(EXT4_WASM_PATH));
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "headless-stage-wasm-"));
+    try {
+      const tree = path.join(tmpDir, "tree");
+      fs.mkdirSync(path.join(tree, "etc", "headless-phone"), { recursive: true });
+      fs.mkdirSync(path.join(tree, "var", "lib", "headless-phone", "firstboot-pkgs"), { recursive: true });
+      fs.writeFileSync(path.join(tree, "etc", "headless-phone", "distro"), "debian\n");
+      fs.writeFileSync(path.join(tree, "etc", "headless-phone", "factory-user"), "admin\n");
+      fs.writeFileSync(path.join(tree, "etc", "headless-phone", "image-kind"), "generic-base\n");
+      fs.writeFileSync(path.join(tree, "etc", "headless-phone", "system-version"), "0.9.0\n");
+      // Plant a stale file that must be reclaimed on stage_begin
+      fs.writeFileSync(path.join(tree, "var", "lib", "headless-phone", "firstboot-pkgs", "stale.deb"), "old-stale-data");
+
+      const rawImg = path.join(tmpDir, "base.ext4");
+      fs.writeFileSync(rawImg, "");
+      fs.truncateSync(rawImg, 16 * 1024 * 1024);
+      const mkfs = runLinuxTool("mkfs.ext4", [
+        "-q",
+        "-F",
+        "-b",
+        String(BLOCK_SIZE),
+        "-L",
+        "headless-root",
+        "-d",
+        toToolPath(tree),
+        toToolPath(rawImg),
+      ]);
+      expect(mkfs.status).toBe(0);
+
+      const rawBytes = fs.readFileSync(rawImg);
+      const store = ingestRawExt4Chunks(rawBytes.byteLength, new MemoryBackingStore(), [rawBytes]);
+      const caps = ext4.probeCapabilities(store);
+      expect(caps.imageKind).toBe("generic-base");
+      expect(caps.systemVersion).toBe("0.9.0");
+      expect(caps.deviceCodename).toBeNull();
+
+      // Build a 3.5 MiB synthetic kernel package streamed in 128 KiB chunks (far above the old 1 MiB seed cap)
+      const bigPkg = new Uint8Array(3.5 * 1024 * 1024);
+      for (let i = 0; i < bigPkg.length; i++) bigPkg[i] = (i * 31 + 7) & 0xff;
+      const bigSha = crypto.createHash("sha256").update(bigPkg).digest("hex");
+      const manifestBytes = Buffer.from(JSON.stringify({ schema_version: 1, device: "rango" }) + "\n");
+      const manifestSha = crypto.createHash("sha256").update(manifestBytes).digest("hex");
+
+      const session = ext4.openFirstbootStageSession(store);
+      session.openFile("manifest.json", 0o644);
+      session.writeChunk(new Uint8Array(manifestBytes));
+      session.closeFile();
+
+      session.openFile("headless-phone-kernel-rango-6.18.12_0.9.0_arm64.deb", 0o644);
+      for (let off = 0; off < bigPkg.length; off += 128 * 1024) {
+        session.writeChunk(bigPkg.subarray(off, Math.min(off + 128 * 1024, bigPkg.length)));
+      }
+      session.closeFile();
+
+      session.commitAndVerify([
+        { name: "manifest.json", size: manifestBytes.length, sha256: manifestSha, mode: 0o644 },
+        {
+          name: "headless-phone-kernel-rango-6.18.12_0.9.0_arm64.deb",
+          size: bigPkg.length,
+          sha256: bigSha,
+          mode: 0o644,
+        },
+      ]);
+
+      // Export modified ext4 and verify with real e2fsck -fn and debugfs
+      const outImg = path.join(tmpDir, "staged.ext4");
+      const outBuf = Buffer.alloc(store.logicalByteSize);
+      store.readBytes(0n, outBuf);
+      fs.writeFileSync(outImg, outBuf);
+
+      const fsck = runLinuxTool("e2fsck", ["-fn", toToolPath(outImg)]);
+      expect(fsck.status).toBe(0);
+
+      // Stale file must be gone
+      const staleCheck = runLinuxTool("debugfs", [
+        "-R",
+        "stat /var/lib/headless-phone/firstboot-pkgs/stale.deb",
+        toToolPath(outImg),
+      ]);
+      expect(staleCheck.stderr + staleCheck.stdout).toMatch(/File not found/i);
+
+      // Verify manifest.json is intact
+      const catMan = runLinuxTool("debugfs", [
+        "-R",
+        "cat /var/lib/headless-phone/firstboot-pkgs/manifest.json",
+        toToolPath(outImg),
+      ]);
+      expect(catMan.status).toBe(0);
+      expect(catMan.stdout).toBe(manifestBytes.toString("utf-8"));
+
       store.close();
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });

@@ -194,12 +194,12 @@ class ArchRootfsTests(unittest.TestCase):
             return set(names)
 
         base = packages(ARCH / "packages/base.txt")
-        self.assertTrue({"networkmanager", "cloud-init", "dnsmasq", "zram-generator", "openssh"} <= base)
+        self.assertTrue({"networkmanager", "cloud-init", "dnsmasq", "zram-generator", "openssh", "libnl"} <= base)
         self.assertNotIn("docker", base)
         for device, wanted in (
             ("xun", {"linux-firmware-qcom", "linux-firmware-atheros", "i2c-tools"}),
             ("flame", {"linux-firmware-qcom", "linux-firmware-atheros", "linux-firmware-mediatek", "libqmi", "i2c-tools"}),
-            ("raven", {"libnl"}),
+            ("raven", set()),
         ):
             with self.subTest(device=device):
                 listed = packages(ROOT / "devices" / device / "arch/packages.txt")
@@ -210,7 +210,7 @@ class ArchRootfsTests(unittest.TestCase):
 
     def test_pkgbuild_sources_are_pinned(self):
         recipes = [*ARCH.glob("packages/*/PKGBUILD"), *ROOT.glob("devices/*/arch/packages/*/PKGBUILD")]
-        self.assertGreaterEqual(len(recipes), 4)
+        self.assertGreaterEqual(len(recipes), 3)
         for path in recipes:
             with self.subTest(recipe=path.relative_to(ROOT).as_posix()):
                 recipe = read_pkgbuild(path)
@@ -248,17 +248,12 @@ class ArchRootfsTests(unittest.TestCase):
         files = sorted(path.name for path in BTOP.glob("*/*") if path.parent.name in ("src", "patches"))
         self.assertEqual(sorted(recipe["source"][1:]), files)
 
-    def test_qcom_recipes_share_upstream_revisions(self):
-        def shared_sources(recipe):
-            return {
-                source for source in read_pkgbuild(recipe)["source"]
-                if source.startswith("git+https://github.com/linux-msm/") and "/pd-mapper.git#" not in source
-            }
-
-        xun = shared_sources(XUN / "packages/qcom-userspace/PKGBUILD")
-        flame = shared_sources(ROOT / "devices/flame/arch/packages/qcom-userspace/PKGBUILD")
-        self.assertEqual(len(xun), 3)
-        self.assertEqual(xun, flame)
+    def test_unified_qcom_userspace_recipe(self):
+        recipe = read_pkgbuild(ARCH / "packages/qcom-userspace/PKGBUILD")
+        self.assertEqual(recipe["pkgname"], ["headless-qcom-userspace"])
+        self.assertTrue({"qrtr", "rmtfs", "tqftpserv", "pd-mapper", "hexagonrpcd"} <= set(recipe["provides"]))
+        self.assertFalse(list(ROOT.glob("devices/*/arch/packages/qcom-userspace/PKGBUILD")))
+        self.assertFalse(list(ROOT.glob("devices/*/arch/packages/wpan-tools/PKGBUILD")))
 
     def stage_build(self, device, tmp, **env):
         """Run the real Arch rootfs builder with a fake compiler up to its first download;
@@ -345,7 +340,7 @@ class ArchRootfsTests(unittest.TestCase):
             self.assertTrue(any(n.startswith("headless-phone-device-raven-") for n in staged_pkgs))
             self.assertTrue(any(n.startswith("headless-phone-kernel-raven-6.1.0-test-") for n in staged_pkgs))
             packages = captured / "stage/packages"
-            self.assertEqual(sorted(path.name for path in packages.iterdir()), ["btop", "wpan-tools"])
+            self.assertEqual(sorted(path.name for path in packages.iterdir()), ["btop", "qcom-userspace", "wpan-tools"])
             recipe = read_pkgbuild(packages / "btop/PKGBUILD")
             for name, digest in list(zip(recipe["source"], recipe["sha256sums"]))[1:]:
                 self.assertEqual(hashlib.sha256((packages / "btop" / name).read_bytes()).hexdigest(), digest)
@@ -363,7 +358,7 @@ class ArchRootfsTests(unittest.TestCase):
             self.assertEqual(workers, {})
             self.assertFalse((captured / "compiled").exists())
             self.assertEqual(sorted(path.name for path in (captured / "stage/packages").iterdir()),
-                             ["btop", "qcom-userspace"])
+                             ["btop", "qcom-userspace", "wpan-tools"])
 
     def test_runtime_defaults_match_debian(self):
         # All three builders share pkg_select_device_runtimes via packages/_pkg_common.sh.

@@ -295,6 +295,7 @@ export interface LocalCliImageSelection {
   looseBootFiles?: Array<{ partition: string; fileName: string }>;
   userdataFileName?: string | null;
   userdataFormat?: "simg.zst" | "simg" | "ext4" | null;
+  devicePkgsFileName?: string | null;
   vbmetaFileName?: string | null;
 }
 
@@ -310,6 +311,7 @@ export function buildFlashPyCliCommands(params: {
   keepStockPartitions?: string[];
   experimentalDistro?: boolean;
   sourceMode?: "release" | "local";
+  decoupledRelease?: { baseRootfsName: string; devicePkgsName: string } | null;
   local?: LocalCliImageSelection;
   kismetPostBootCommand?: string | null;
 }): string {
@@ -343,10 +345,15 @@ export function buildFlashPyCliCommands(params: {
 
   const imageName = distroImageBasename(device, effectiveDistro);
   const rootfsSubdir = distroMeta.rootfsSubdir;
+  const decoupled = params.decoupledRelease ?? null;
   if (!isLocal) {
     const requiredFiles = [
       `headless-phone-boot-${device}.tar.zst`,
-      ...(includeUserdata ? [`userdata-${imageName}.simg.zst`] : []),
+      ...(includeUserdata
+        ? decoupled
+          ? [decoupled.baseRootfsName, decoupled.devicePkgsName]
+          : [`userdata-${imageName}.simg.zst`]
+        : []),
     ];
     cmds.push(
       `# ${stepNum}. Verify exact SHA-256 digests for required release assets and extract matched boot bundle`,
@@ -424,11 +431,25 @@ export function buildFlashPyCliCommands(params: {
     };
 
     if (!isLocal) {
-      appendSparseRootfsSteps(`userdata-${imageName}.simg.zst`, `userdata-${imageName}.simg`, "Decompress rootfs image");
+      if (decoupled) {
+        userdataArg =
+          ` \\\n  --userdata ${shellQuote(decoupled.baseRootfsName)}` +
+          ` \\\n  --device-pkgs ${shellQuote(decoupled.devicePkgsName)}` +
+          (customize ? ` \\\n  --config node.yaml` : "");
+      } else {
+        appendSparseRootfsSteps(`userdata-${imageName}.simg.zst`, `userdata-${imageName}.simg`, "Decompress rootfs image");
+      }
     } else {
       const udFile = local?.userdataFileName?.trim() || "";
       const udFmt = local?.userdataFormat ?? null;
-      if (udFile && udFmt === "simg.zst") {
+      const devPkgsArg = local?.devicePkgsFileName?.trim()
+        ? ` \\\n  --device-pkgs ${shellQuote(local.devicePkgsFileName.trim())}`
+        : "";
+      if (udFile && (udFmt === "ext4" || devPkgsArg)) {
+        userdataArg =
+          ` \\\n  --userdata ${shellQuote(udFile)}${devPkgsArg}` +
+          (customize ? ` \\\n  --config node.yaml` : "");
+      } else if (udFile && udFmt === "simg.zst") {
         appendSparseRootfsSteps(udFile, udFile.replace(/\.zst$/i, ""), "Decompress local rootfs image");
       } else if (udFile && udFmt === "simg") {
         appendSparseRootfsSteps(null, udFile, "Convert local sparse rootfs to raw .ext4 (required for --config node.yaml)");

@@ -10,6 +10,7 @@ export interface BootBundleResult {
   vendorKernelBootImg?: Uint8Array;
   dtboImg?: Uint8Array;
   buildInfoText?: string;
+  kernelRelease?: string;
   outerSha256?: string;
   outerVerified?: boolean;
   innerVerified: boolean;
@@ -28,8 +29,13 @@ export interface UserdataPrepareResult {
   outerSha256: string;
   outerVerified: boolean;
   seedInjected: boolean;
+  devicePkgsInjected: boolean;
   pieces: ResparsePieceMeta[];
 }
+
+export type DevicePkgsSource =
+  | { kind: "url"; url: string; expectedSize?: number; expectedSha256?: string }
+  | { kind: "file"; file: File; expectedSha256?: string };
 
 export type WorkerRequest =
   | { id: number; type: "sweep_stale" }
@@ -57,6 +63,8 @@ export type WorkerRequest =
       maxDownloadSize: number;
       expectedDevice?: string;
       expectedDistro: Distro;
+      expectedKernelRelease?: string;
+      devicePkgsSource?: DevicePkgsSource;
       seedFiles?: NoCloudSeedFiles;
       seedAccountCheck?: { username: string; hasCredentials: boolean };
       requireFrigateCaps?: { internalCamera: boolean; pinnedRef?: string; deviceSoc?: string };

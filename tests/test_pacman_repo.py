@@ -663,7 +663,6 @@ class TestArchNativePackageBuilders(unittest.TestCase):
             r_names, r_info, _r_mtree, r_inst = self._inspect_pkg(raven_pkg)
             self.assertIn("arch = aarch64", r_info)
             self.assertIn("depend = headless-phone-system=0.7.0ut1-1", r_info)
-            self.assertIn("depend = libnl", r_info)
             self.assertIn("usr/lib/headless-phone/tpu/headless-tpu-worker", r_names)
             self.assertIn("usr/lib/modprobe.d/10-zram-gs.conf", r_names)
             self.assertIn("usr/lib/modprobe.d/90-headless-vendor-fw.conf", r_names)
@@ -721,6 +720,30 @@ class TestArchNativePackageBuilders(unittest.TestCase):
             self.assertIn("rmtfs.service", f_inst)
             self.assertIn("tqftpserv.service", f_inst)
             self.assertIn("pd-mapper.service", f_inst)
+
+            # Verify xun Arch device package bundles AudioReach topology via --topology-bin
+            tplg_fixture = base / "SM6225-Xun-tplg.bin"
+            tplg_fixture.write_bytes(b"synthetic-audioreach-tplg")
+            subprocess.run(
+                [
+                    "bash",
+                    str(REPO_ROOT / "packages/device/build-arch-pkg.sh"),
+                    "--device",
+                    "xun",
+                    "--version",
+                    "0.7.0~ut1",
+                    "--skip-runtimes",
+                    "--topology-bin",
+                    str(tplg_fixture),
+                    str(out),
+                ],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            xun_pkg = out / "headless-phone-device-xun-0.7.0ut1-1-aarch64.pkg.tar.zst"
+            x_names, _x_info, _x_mtree, _x_inst = self._inspect_pkg(xun_pkg)
+            self.assertIn("usr/lib/firmware/qcom/sm4250/SM6225-Xun-tplg.bin", x_names)
 
             # 3. Kernel versioned + metapackage
             boot_dir = _make_synthetic_boot_dir(base / "boot", device="raven", kver="6.1.145-headless")

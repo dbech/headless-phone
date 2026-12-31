@@ -62,21 +62,22 @@ Want to contribute a new `experimental` device profile or promote a device / Arc
   - Android Platform Tools (`fastboot` ≥ 35.0.1)
   - Python 3.10+
   - `zstd` (and `tar` with `--zstd` support) to unpack prebuilt CI / Release archives
-  - `e2fsprogs` (`debugfs`) and `android-sdk-libsparse-utils` (`simg2img`, `img2simg`) on Linux — or WSL with those packages on Windows — when converting `userdata-<device>.simg` to raw `.ext4` and injecting flash-time `cloud-init` config
+  - `e2fsprogs` (`debugfs`) and `android-sdk-libsparse-utils` (`simg2img`, `img2simg`) on Linux — or WSL with those packages on Windows — when staging `--device-pkgs` into a generic base rootfs image or injecting flash-time `cloud-init` config
   - Optional: `pip install pyyaml` if provisioning from a YAML file (`--config node.yaml`)
 
 ### 2. Download CI / Release Artifacts (or Build Locally)
 
 #### Option 1: Download prebuilt CI / Release artifacts
 
-Each GitHub Release (`v*` tags) and manual `workflow_dispatch` Debian CI build (`package_sources=true`, the default) publishes:
+Each GitHub Release (`v*` tags) and manual `workflow_dispatch` CI build (`package_sources=true`, the default) publishes a decoupled `O(devices + distros)` artifact set:
 
 - `headless-phone-boot-<device>.tar.zst` — matched Android boot images (`boot.img`, `vendor_boot.img`, `dtbo.img` on GS101 `raven`/`oriole` and `pdx223`; `boot.img` + `dtbo.img` Header v2 with AVB hash footers on Pixel 4 `flame`; plus `init_boot.img` and `vendor_kernel_boot.img` on Tensor G5 `rango`), `modules-*.tar.zst`, `kernel.config`, and `SOURCES-AND-LICENSES.txt`
-- `userdata-<device>.simg.zst` (and `userdata-<device>-arch.simg.zst` on Arch-verified devices `raven` and `flame`) — compressed Android sparse ext4 rootfs + Docker (with native `headless-phone-{system,device-<device>,kernel-<device>}` packages preinstalled; subsequent OS & kernel updates are delivered through `apt` / `pacman` from `https://repo.headless-phone.funnyhat.club/`)
-- Corresponding source archives and license notices (`kernel-source-raven.tar.zst`, `busybox-source-raven.tar.zst`, `e2fsprogs-source-raven.tar.zst`, shared deduplicated `rootfs-debian-source.tar` on GitHub Releases or per-device `rootfs-debian-source-raven.tar` on manual CI artifacts, `rootfs-arch-source-raven.tar`, and `SOURCES-AND-LICENSES-*.txt`)
-- Checksums: **GitHub Releases** publish one combined `SHA256SUMS.txt` covering all assets; **manual `workflow_dispatch` CI runs** publish a separate `SHA256SUMS.txt` inside each artifact (`boot-bundle-raven/SHA256SUMS.txt` and `rootfs-raven/SHA256SUMS.txt`). *(Automatic PR and non-tag `master` CI runs are verification-only and upload build logs only.)*
+- `base-rootfs-debian.simg.zst` (and `base-rootfs-arch.simg.zst` for Arch-verified devices `raven` and `flame`) — shared generic arm64 rootfs + Docker + `headless-phone-system` + Pixel/Qualcomm-aware `btop`, built once per OS
+- `headless-phone-device-pkgs-<device>-<distro>.tar` — small per-device package bundle (`headless-phone-device-<device>` + `headless-phone-kernel-<device>` + `manifest.json` + `SHA256SUMS.txt`, plus detached GPG `.sig` signatures on Arch `v*` releases) staged into `/var/lib/headless-phone/firstboot-pkgs/` at flash time by the WebUSB installer or `tools/flash.py --device-pkgs` and installed offline before `systemd-udevd` on first boot *(older `<= v0.8.x` releases instead shipped monolithic `userdata-<device>[-arch].simg.zst` images; both formats remain supported by the WebUSB installer and `tools/flash.py`)*
+- Corresponding source archives and license notices (`kernel-source-<device>.tar.zst`, `busybox-source-<device>.tar.zst`, `e2fsprogs-source-<device>.tar.zst`, `rootfs-debian-source.tar`, `rootfs-arch-source*.tar`, and `SOURCES-AND-LICENSES-*.txt`)
+- Checksums: **GitHub Releases** publish one combined `SHA256SUMS.txt` covering all assets; **manual `workflow_dispatch` CI runs** publish a separate `SHA256SUMS.txt` inside each artifact (`boot-bundle-<device>/`, `base-rootfs-<distro>/`, and `device-pkgs-<device>/`). *(Automatic PR and non-tag `master` CI runs are verification-only and upload build logs only.)*
 
-Unpack the release archives before flashing:
+Unpack the release boot bundle before flashing (`tools/flash.py --device-pkgs` decompresses `base-rootfs-<distro>.simg.zst` and stages `headless-phone-device-pkgs-<device>-<distro>.tar` automatically):
 
 ```bash
 # Optional: verify checksums of downloaded files
@@ -87,14 +88,9 @@ sha256sum -c --ignore-missing SHA256SUMS.txt
 # Extract matched boot set (boot.img, vendor_boot.img, dtbo.img, ...)
 mkdir -p boot-raven
 tar --zstd -xf headless-phone-boot-raven.tar.zst -C boot-raven/
-
-# Decompress sparse rootfs (can be flashed directly for Option A wired DHCP)
-zstd -d userdata-raven.simg.zst
-
-# Only needed for Option B/C (flash-time NoCloud Wi-Fi/SSH seed with tools/flash.py):
-# Convert sparse -> raw ext4 (requires android-sdk-libsparse-utils on Linux or WSL)
-simg2img userdata-raven.simg rootfs-raven.ext4
 ```
+
+*(For legacy `<= v0.8.x` monolithic releases: decompress `zstd -d userdata-raven.simg.zst` and convert `simg2img userdata-raven.simg rootfs-raven.ext4` if injecting flash-time `cloud-init` config.)*
 
 #### Option 2: Build locally on Linux
 
@@ -118,19 +114,18 @@ rootfs/build.sh raven
 
 ### 3. Flash
 
-Boot the phone into fastboot mode (hold **Volume Down** during reboot) and preview with `--dry-run` before writing. The examples below use the unpacked CI / Release paths (`boot-raven/`, `userdata-raven.simg`, `rootfs-raven.ext4`); if you built locally, substitute `out/raven/boot` and `out/raven/rootfs/...`.
+Boot the phone into fastboot mode (hold **Volume Down** during reboot) and preview with `--dry-run` before writing. The examples below use the decoupled CI / Release assets (`boot-raven/`, `base-rootfs-debian.simg.zst`, `headless-phone-device-pkgs-raven-debian.tar`); if you built a monolithic local rootfs (`rootfs/build.sh raven`), omit `--device-pkgs` and pass `--userdata out/raven/rootfs/userdata-raven.simg` (or `rootfs-raven.ext4` when seeding).
 
 > **First-time AVB note:** If AVB verification is still enabled on the target slot, pass `--vbmeta path/to/stock-vbmeta.img` on your first flash to disable verity/verification on that slot (`vbmeta_<slot>`).
 
 #### Option A: Zero-config wired DHCP *(plug into a USB-C Ethernet adapter or PD dock)*
 
-You can flash the decompressed sparse `userdata-raven.simg` directly without converting to raw `.ext4`:
-
 ```bash
 python tools/flash.py \
   --boot-dir boot-raven \
   --slot b \
-  --userdata userdata-raven.simg \
+  --userdata base-rootfs-debian.simg.zst \
+  --device-pkgs headless-phone-device-pkgs-raven-debian.tar \
   --reboot
 ```
 
@@ -138,13 +133,12 @@ Ships with `openssh-server`, DHCPv4/IPv6 SLAAC, mDNS, NTP (`systemd-timesyncd`),
 
 #### Option B: Wi-Fi + SSH key via flash-time NoCloud seed *(keeps password fallback)*
 
-Use the raw `.ext4` image whenever injecting pre-first-boot `cloud-init` config (`simg2img userdata-raven.simg rootfs-raven.ext4` from a release download, or `out/raven/rootfs/rootfs-raven.ext4` from a local build):
-
 ```bash
 python tools/flash.py \
   --boot-dir boot-raven \
   --slot b \
-  --userdata rootfs-raven.ext4 \
+  --userdata base-rootfs-debian.simg.zst \
+  --device-pkgs headless-phone-device-pkgs-raven-debian.tar \
   --hostname pixel-node1 \
   --wifi-ssid "YourNetwork" \
   --wifi-psk "YourPassphrase" \
@@ -158,7 +152,8 @@ python tools/flash.py \
 python tools/flash.py \
   --boot-dir boot-raven \
   --slot b \
-  --userdata rootfs-raven.ext4 \
+  --userdata base-rootfs-debian.simg.zst \
+  --device-pkgs headless-phone-device-pkgs-raven-debian.tar \
   --hostname pixel-node1 \
   --wifi-ssid "YourNetwork" \
   --wifi-psk "YourPassphrase" \
@@ -396,10 +391,10 @@ Your device, your space: this is one example of what to do with an Arch install 
 - **Original `headless-phone` repository:** Build scripts, initramfs `init`, host tools, rootfs overlay units/configs, and documentation authored in this repository are licensed under the [GNU Affero General Public License v3.0 only (`AGPL-3.0-only`)](LICENSE).
 - **Kernel patches (`kernel/patches/`, `devices/<codename>/patches/`):** Patches targeting the Linux kernel are licensed under **GPL-2.0-only**, matching the Linux kernel.
 - **Unofficial `t3os` arm64 recipe (`examples/t3os/`):** Scripts, arm64/multi-distro patches (`examples/t3os/patches/`), upstream sync helper, and docs under `examples/t3os/` are licensed under the **[MIT License](examples/t3os/LICENSE)** (not `AGPL-3.0-only`) so upstream [`pingdotgg/t3os`](https://github.com/pingdotgg/t3os) can adopt any fixes or improvements freely without copyleft obligations.
-- **Published binary artifacts (CI & GitHub Releases):** Prebuilt boot bundles (`headless-phone-boot-<device>.tar.zst`) and Debian rootfs images (`userdata-<device>.simg.zst`) redistribute third-party open-source software under their respective licenses, accompanied by complete corresponding source archives from the same download location:
+- **Published binary artifacts (CI & GitHub Releases):** Prebuilt boot bundles (`headless-phone-boot-<device>.tar.zst`), generic base rootfs images (`base-rootfs-{debian,arch}.simg.zst`), and per-device package bundles (`headless-phone-device-pkgs-<device>-<distro>.tar`) redistribute third-party open-source software under their respective licenses, accompanied by complete corresponding source archives from the same download location:
   - **Linux kernel, DTBs, and kernel modules (`GPL-2.0-only`):** Built from pinned GrapheneOS `kernel_pixel_6.1` + `kernel_common-6.1` (GS101), `kernel_pixel` `17-qpr2-muzel` + `kernel_common-6.18` (Tensor G5 `rango`, Linux `6.18.66 LTS`), or upstream stable mainline Linux `v7.3.8` (`flame` / `pdx223`) commits plus `kernel/patches/` (`kernel/patches/grapheneos-6.18/` for 6.18; `devices/<codename>/patches/` for mainline) and `kernel/headless.fragment` (+ optional `devices/<codename>/kernel.fragment`). Every published CI boot artifact (`workflow_dispatch` with `package_sources=true`) and GitHub Release uploads the complete patched kernel + out-of-tree module + build source archive (`kernel-source-<device>.tar.zst`, including resolved `kernel.config`, `build-info.txt`, `VERSIONS.env`, `headless.fragment`, and `patches/`), alongside `SOURCES-AND-LICENSES-boot-<device>.txt` (also embedded inside the boot bundle). Automatic PR and non-tag `master` CI runs are verification-only and do not upload binary artifacts.
   - **BusyBox (`GPL-2.0-only` / `GPL-2.0`) & `e2fsck` (`e2fsprogs`, `GPL-2` / `LGPL-2` / `LGPL-2.1` / `BSD-3-Clause`):** Initramfs embeds Ubuntu Ports `busybox-static:arm64` and pinned `e2fsck-static:arm64` (version & SHA-256 pinned in `kernel/VERSIONS.env` for boot-time ext4 check/repair); complete Debian/Ubuntu copyright files and full license texts (`GPL-2`, `LGPL-2`, `LGPL-2.1`) ship inside every boot bundle under `licenses/`, and their exact matching source packages (`busybox-source-<device>.tar.zst` and `e2fsprogs-source-<device>.tar.zst` covering `e2fsprogs` plus statically linked `util-linux` `libblkid`/`libuuid` and `glibc`) are uploaded alongside every published boot bundle artifact and attached to every GitHub Release.
-  - **Debian 13 (`trixie`) & Docker Engine (`GPL`/`LGPL`/`Apache-2.0`/`MIT`/`BSD`, plus Debian `non-free-firmware` for `firmware-realtek`):** Every GitHub Release deduplicates the Debian `main` + `Built-Using` source packages (`.dsc`, `.orig.tar.*`, `.debian.tar.*`) across all verified Debian devices into a shared `rootfs-debian-source.tar` (automatically split into `-partNN.tar` if needed below GitHub's 2 GiB cap; standalone `workflow_dispatch` CI artifacts keep per-device `rootfs-debian-source-<device>.tar`), alongside per-device `SOURCES-AND-LICENSES-rootfs-<device>.txt` containing the exact archive SHA-256(s), complete installed `dpkg` binary-to-source package manifest, Debian `deb-src` URLs, and Apache-2.0 Docker CE upstream source repositories.
-  - **Arch Linux ARM (`raven`, `flame`, rolling):** Every published verified Arch rootfs artifact (`workflow_dispatch` with `package_sources=true`) and GitHub Release includes `rootfs-arch-source-<device>.tar` (automatically split into `-partNN.tar` if an archive would approach GitHub's 2 GiB limit) containing the exact-version corresponding source for every locally built PKGBUILD (`makepkg --allsource`), every copyleft-licensed package (GPL, LGPL, AGPL, GFDL, MPL, Sleepycat, etc., including any `linux-firmware-*` split package carrying a copyleft license), and every non-firmware package with a `custom` or unrecognized license — resolved at its exact matching commit in `archlinuxarm/PKGBUILDs` or exact version tag in upstream Arch Linux packaging with all upstream tarballs/VCS archives cryptographically verified against PKGBUILD checksums — alongside `SOURCES-AND-LICENSES-rootfs-<device>-arch.txt` listing the full installed `pacman` manifest and license classification policy.
+  - **Debian 13 (`trixie`) & Docker Engine (`GPL`/`LGPL`/`Apache-2.0`/`MIT`/`BSD`, plus Debian `non-free-firmware` for `firmware-{realtek,qcom-soc,atheros,mediatek}`):** Every published base rootfs artifact and GitHub Release includes `rootfs-debian-source.tar` containing the exact matching Debian `main` + `Built-Using` source packages (`.dsc`, `.orig.tar.*`, `.debian.tar.*`) for every installed Debian `main` package, plus `SOURCES-AND-LICENSES-rootfs-debian.txt` containing the complete installed `dpkg` binary-to-source package manifest, Debian `deb-src` URLs, and Apache-2.0 Docker CE upstream source repositories.
+  - **Arch Linux ARM (`raven`, `flame`, rolling):** Every published verified Arch base rootfs artifact (`workflow_dispatch` with `package_sources=true`) and GitHub Release includes `rootfs-arch-source.tar` (automatically split into `rootfs-arch-source-partNN.tar` if an archive would approach GitHub's 2 GiB limit) containing the exact-version corresponding source for every locally built PKGBUILD (`makepkg --allsource`), every copyleft-licensed package (GPL, LGPL, AGPL, GFDL, MPL, Sleepycat, etc., including any `linux-firmware-*` split package carrying a copyleft license), and every non-firmware package with a `custom` or unrecognized license — resolved at its exact matching commit in `archlinuxarm/PKGBUILDs` or exact version tag in upstream Arch Linux packaging with all upstream tarballs/VCS archives cryptographically verified against PKGBUILD checksums — alongside `SOURCES-AND-LICENSES-rootfs-arch.txt` listing the full installed `pacman` manifest and license classification policy.
   - **Pixel-aware `btop` (`Apache-2.0`) & native `headless-phone` Debian/Arch packages (`AGPL-3.0-only` / `GPL-2.0-only`):** Preinstalled in fresh rootfs images and published via the GPG-signed Cloudflare R2 APT (`https://repo.headless-phone.funnyhat.club/apt`) and Pacman (`https://repo.headless-phone.funnyhat.club/pacman`) repositories. `btop` / `headless-btop` is built from pinned upstream `aristocratos/btop` (version/SHA-256 in `packages/btop/VERSIONS.env`) plus `packages/btop/src/btop_pixel.hpp` and `packages/btop/patches/` (all `Apache-2.0`).
   - **Proprietary Android `/vendor` and `super` binaries are never redistributed:** stock `/vendor` firmware and bionic runtime files remain on the device's own `super` partition and are read strictly read-only at runtime.

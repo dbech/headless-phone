@@ -355,6 +355,15 @@ compile_parallel "e2fsprogs" "${E2FS_BUILD}" E2FS_OBJS \
   -Wl,--export=headless_probe_rootfs_capabilities \
   -Wl,--export=headless_read_regular_file \
   -Wl,--export=headless_inject_nocloud_seed \
+  -Wl,--export=headless_stage_begin \
+  -Wl,--export=headless_stage_abort \
+  -Wl,--export=headless_stage_file_open \
+  -Wl,--export=headless_stage_file_write \
+  -Wl,--export=headless_stage_file_close \
+  -Wl,--export=headless_stage_finish \
+  -Wl,--export=headless_stage_verify_open \
+  -Wl,--export=headless_stage_verify_read \
+  -Wl,--export=headless_stage_verify_close \
   -Wl,--export=headless_last_error_ptr \
   -Wl,--export=headless_last_error_len \
   -Wl,--initial-memory=4194304 \

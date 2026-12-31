@@ -14,10 +14,9 @@ source "$REPO_ROOT/packages/_pkg_common.sh"
 die() { echo "ERROR: $*" >&2; exit 1; }
 usage() {
   cat <<'EOF'
-Usage: rootfs/arch/build.sh <device>
-Requires OUT_DIR/boot/{boot-manifest.json,SHA256SUMS.txt,modules-*.tar.zst} and a
-native arm64 host or qemu-aarch64 binfmt_misc. OUT_DIR defaults to out/<device>.
-Outputs go to OUT_DIR/rootfs-arch (including staged pkgs/*.pkg.tar.zst).
+Usage: rootfs/arch/build.sh (--base | <device>)
+Device mode requires OUT_DIR/boot/{boot-manifest.json,SHA256SUMS.txt,modules-*.tar.zst}.
+Base mode (--base) builds a generic shared Arch rootfs (out/base/rootfs-arch/base-rootfs-arch.{ext4,simg}).
 BOOTSTRAP_MODE=auto|root|unshare  ROOTFS_SIZE=3584M  INSTALL_DOCKER=1  INSTALL_BTOP=1
 COLLECT_ARCH_SOURCES=1|0 (default: 1 = full GPL/copyleft corresponding source archive)
 BUILD_{TPU,LM,VPU,GXP,CAMERA,GPU,SENSORS,GNSS}_RUNTIME=0|1 (default: by SoC, as on Debian)
@@ -31,13 +30,28 @@ EOF
 
 case "${1:-}" in -h|--help) usage; exit 0 ;; esac
 [[ $# == 1 ]] || { usage >&2; exit 1; }
-DEVICE="$1"
 DISTRO=arch
+BASE_MODE=0
+DEVICE=""
 arch_size="${ROOTFS_SIZE:-3584M}"
-load_device_profile
+if [[ "$1" == "--base" ]]; then
+  BASE_MODE=1
+  # shellcheck source=/dev/null
+  source "${REPO_ROOT}/kernel/VERSIONS.env"
+  # shellcheck source=/dev/null
+  source "${REPO_ROOT}/packages/VERSIONS.env"
+  # shellcheck source=/dev/null
+  source "${REPO_ROOT}/packages/btop/VERSIONS.env"
+  ROOTFS_LABEL="${ROOTFS_LABEL:-headless-root}"
+  DEVICE_DIR=""
+  OUT_DIR="${OUT_DIR:-$REPO_ROOT/out/base}"
+else
+  DEVICE="$1"
+  load_device_profile
+  DEVICE_DIR="$REPO_ROOT/devices/$DEVICE"
+  OUT_DIR="${OUT_DIR:-$REPO_ROOT/out/$DEVICE}"
+fi
 ROOTFS_SIZE="$arch_size"
-DEVICE_DIR="$REPO_ROOT/devices/$DEVICE"
-OUT_DIR="${OUT_DIR:-$REPO_ROOT/out/$DEVICE}"
 ROOTFS_OUT="$OUT_DIR/rootfs-arch"
 DEFAULT_USER="${DEFAULT_USER:-admin}"
 DEFAULT_PASS="${DEFAULT_PASS:-headless}"
@@ -63,17 +77,20 @@ BOOTSTRAP_MODE="${BOOTSTRAP_MODE:-auto}"
 pkg_select_device_runtimes 1
 
 shopt -s nullglob
-archives=("$OUT_DIR"/boot/modules-*.tar.zst)
-shopt -u nullglob
-(( ${#archives[@]} == 1 )) || die "expected exactly one modules archive under $OUT_DIR/boot"
-MODULES_TAR="${archives[0]}"
-KVER="${MODULES_TAR##*/modules-}"
-KVER="${KVER%.tar.zst}"
-[[ "$KVER" =~ ^[a-zA-Z0-9][a-zA-Z0-9_.+-]*$ ]] || die "invalid kernel release"
-if [[ -z "${KERNEL_PKG_DIR}" ]]; then
-  [[ -f "$OUT_DIR/boot/boot-manifest.json" && -f "$OUT_DIR/boot/SHA256SUMS.txt" ]] ||
-    die "expected boot-manifest.json and SHA256SUMS.txt under $OUT_DIR/boot (run initramfs/build.sh first)"
+KVER=""
+if [[ "$BASE_MODE" == 0 ]]; then
+  archives=("$OUT_DIR"/boot/modules-*.tar.zst)
+  (( ${#archives[@]} == 1 )) || die "expected exactly one modules archive under $OUT_DIR/boot"
+  MODULES_TAR="${archives[0]}"
+  KVER="${MODULES_TAR##*/modules-}"
+  KVER="${KVER%.tar.zst}"
+  [[ "$KVER" =~ ^[a-zA-Z0-9][a-zA-Z0-9_.+-]*$ ]] || die "invalid kernel release"
+  if [[ -z "${KERNEL_PKG_DIR}" ]]; then
+    [[ -f "$OUT_DIR/boot/boot-manifest.json" && -f "$OUT_DIR/boot/SHA256SUMS.txt" ]] ||
+      die "expected boot-manifest.json and SHA256SUMS.txt under $OUT_DIR/boot (run initramfs/build.sh first)"
+  fi
 fi
+shopt -u nullglob
 
 for tool in unshare gpg gpgv curl zstd tar python3 mkfs.ext4 img2simg chroot sha256sum; do
   command -v "$tool" >/dev/null || die "missing host tool: $tool"
@@ -81,7 +98,7 @@ done
 if [[ "$COLLECT_ARCH_SOURCES" == 1 || -n "${AUDIOREACH_TPLG_BUILD:-}" ]]; then
   command -v git >/dev/null || die "missing host tool: git (required when COLLECT_ARCH_SOURCES=1 or AUDIOREACH_TPLG_BUILD is set)"
 fi
-if [[ -z "${DEVICE_PKG_PATH}" ]] && (( ${#RUNTIMES[@]} )) && [[ -z "${CC:-}" ]]; then
+if [[ "$BASE_MODE" == 0 && -z "${DEVICE_PKG_PATH}" ]] && (( ${#RUNTIMES[@]} )) && [[ -z "${CC:-}" ]]; then
   cc=aarch64-linux-gnu-gcc
   if [[ "$(uname -m)" == aarch64 ]]; then cc=gcc; fi
   command -v "$cc" >/dev/null || die "missing host tool: $cc (needed for the ${RUNTIMES[*]} runtimes)"
@@ -110,10 +127,17 @@ export PYTHONDONTWRITEBYTECODE=1
 # 1. Stage image-identity files (not owned by any package so upgrades never overwrite them).
 printf '%s\n' "arch" > "$stage/identity/distro"
 printf '%s\n' "$DEFAULT_USER" > "$stage/identity/factory-user"
-chmod 0644 "$stage/identity/distro" "$stage/identity/factory-user"
+if [[ "$BASE_MODE" == 1 ]]; then
+  printf '%s\n' "generic-base" > "$stage/identity/image-kind"
+  printf '%s\n' "${ARCH_PKGVER}-${ARCH_PKGREL}" > "$stage/identity/system-version"
+  if [[ "${REQUIRE_SIGNED_FIRSTBOOT_PKGS:-0}" == "1" ]]; then
+    printf '1\n' > "$stage/identity/require-signed-firstboot-pkgs"
+  fi
+fi
+chmod 0644 "$stage/identity/"*
 
 # 2. Build (or reuse prebuilt) native Arch .pkg.tar.zst packages.
-echo "=== Building headless-phone Arch packages (version=${ARCH_PKGVER}-${ARCH_PKGREL}, device=${DEVICE}) ==="
+echo "=== Building headless-phone Arch packages (version=${ARCH_PKGVER}-${ARCH_PKGREL}, target=${DEVICE:-base}) ==="
 if [[ -n "${SYSTEM_PKG_PATH}" ]]; then
   [[ -f "${SYSTEM_PKG_PATH}" ]] || die "SYSTEM_PKG_PATH does not exist: ${SYSTEM_PKG_PATH}"
   install -m 0644 "${SYSTEM_PKG_PATH}" "$stage/headless-pkgs/$(basename "${SYSTEM_PKG_PATH}")"
@@ -125,46 +149,70 @@ else
     "$stage/headless-pkgs"
 fi
 
-if [[ -n "${DEVICE_PKG_PATH}" ]]; then
-  [[ -f "${DEVICE_PKG_PATH}" ]] || die "DEVICE_PKG_PATH does not exist: ${DEVICE_PKG_PATH}"
-  install -m 0644 "${DEVICE_PKG_PATH}" "$stage/headless-pkgs/$(basename "${DEVICE_PKG_PATH}")"
-else
-  bash "${REPO_ROOT}/packages/device/build-arch-pkg.sh" \
-    --device "${DEVICE}" \
-    --version "${ARCH_PKGVER}" \
-    --pkgrel "${ARCH_PKGREL}" \
-    "$stage/headless-pkgs"
-fi
+if [[ "$BASE_MODE" == 0 ]]; then
+  if [[ -n "${DEVICE_PKG_PATH}" ]]; then
+    [[ -f "${DEVICE_PKG_PATH}" ]] || die "DEVICE_PKG_PATH does not exist: ${DEVICE_PKG_PATH}"
+    install -m 0644 "${DEVICE_PKG_PATH}" "$stage/headless-pkgs/$(basename "${DEVICE_PKG_PATH}")"
+  else
+    dev_pkg_args=(
+      --device "${DEVICE}"
+      --version "${ARCH_PKGVER}"
+      --pkgrel "${ARCH_PKGREL}"
+    )
+    if [[ -n "${AUDIOREACH_TPLG_BUILD:-}" ]]; then
+      mkdir -p "$work/sources"
+      dev_pkg_args+=(--topology-source-out "$work/sources/audioreach-topology.tar.zst")
+    fi
+    bash "${REPO_ROOT}/packages/device/build-arch-pkg.sh" \
+      "${dev_pkg_args[@]}" \
+      "$stage/headless-pkgs"
+  fi
 
-if [[ -n "${KERNEL_PKG_DIR}" ]]; then
-  [[ -d "${KERNEL_PKG_DIR}" ]] || die "KERNEL_PKG_DIR does not exist: ${KERNEL_PKG_DIR}"
-  shopt -s nullglob
-  kpkgs=("${KERNEL_PKG_DIR}/headless-phone-kernel-${DEVICE}"*.pkg.tar.*)
-  shopt -u nullglob
-  (( ${#kpkgs[@]} >= 2 )) || die "expected versioned + metapackage kernel .pkg.tar.* under ${KERNEL_PKG_DIR}"
-  cp -a "${kpkgs[@]}" "$stage/headless-pkgs/"
-else
-  bash "${REPO_ROOT}/packages/kernel/build-arch-pkg.sh" \
-    --device "${DEVICE}" \
-    --boot-dir "$OUT_DIR/boot" \
-    --version "${ARCH_PKGVER}" \
-    --pkgrel "${ARCH_PKGREL}" \
-    "$stage/headless-pkgs"
+  if [[ -n "${KERNEL_PKG_DIR}" ]]; then
+    [[ -d "${KERNEL_PKG_DIR}" ]] || die "KERNEL_PKG_DIR does not exist: ${KERNEL_PKG_DIR}"
+    shopt -s nullglob
+    kpkgs=("${KERNEL_PKG_DIR}/headless-phone-kernel-${DEVICE}"*.pkg.tar.*)
+    shopt -u nullglob
+    (( ${#kpkgs[@]} >= 2 )) || die "expected versioned + metapackage kernel .pkg.tar.* under ${KERNEL_PKG_DIR}"
+    cp -a "${kpkgs[@]}" "$stage/headless-pkgs/"
+  else
+    bash "${REPO_ROOT}/packages/kernel/build-arch-pkg.sh" \
+      --device "${DEVICE}" \
+      --boot-dir "$OUT_DIR/boot" \
+      --version "${ARCH_PKGVER}" \
+      --pkgrel "${ARCH_PKGREL}" \
+      "$stage/headless-pkgs"
+  fi
 fi
 
 chmod 0644 "$stage/headless-pkgs/"*.pkg.tar.*
 cp -a "$stage/headless-pkgs/"*.pkg.tar.* "$work/output/pkgs/"
 
-# 3. Stage chroot setup script, upstream ALARM package list, and local device/btop PKGBUILDs.
+# 3. Stage chroot setup script, upstream ALARM package list, and shared/device/btop PKGBUILDs.
 install -m755 "$HERE/setup-rootfs.sh" "$stage/"
 cp "$HERE/packages/base.txt" "$stage/packages.txt"
-if [[ -f "$DEVICE_DIR/arch/packages.txt" ]]; then
+if [[ "$BASE_MODE" == 1 ]]; then
+  cat >> "$stage/packages.txt" <<'EOF'
+# Shared Qualcomm firmware and userspace tools (services disabled by default in base)
+linux-firmware-qcom
+linux-firmware-atheros
+linux-firmware-mediatek
+libqmi
+i2c-tools
+EOF
+elif [[ -f "$DEVICE_DIR/arch/packages.txt" ]]; then
   cat "$DEVICE_DIR/arch/packages.txt" >> "$stage/packages.txt"
 fi
 shopt -s nullglob
-for recipe in "$DEVICE_DIR"/arch/packages/*/PKGBUILD; do
+for recipe in "$HERE"/packages/*/PKGBUILD; do
+  [[ "${recipe%/*}" == "$HERE/packages/btop" ]] && continue
   cp -R "${recipe%/*}" "$stage/packages/"
 done
+if [[ "$BASE_MODE" == 0 ]]; then
+  for recipe in "$DEVICE_DIR"/arch/packages/*/PKGBUILD; do
+    cp -R "${recipe%/*}" "$stage/packages/"
+  done
+fi
 shopt -u nullglob
 if [[ "$INSTALL_BTOP" == 1 ]]; then
   if [[ -n "${BTOP_PKG_PATH}" ]]; then
@@ -180,17 +228,6 @@ if [[ "$INSTALL_BTOP" == 1 ]]; then
       sed 's/\r$//' "$file" > "$stage/packages/btop/${file##*/}"
     done
   fi
-fi
-tplg=""
-if [[ -n "${AUDIOREACH_TPLG_BUILD:-}" ]]; then
-  tplg="${AUDIOREACH_TPLG_BUILD%%=*}"
-  [[ "$tplg" != /* && "$tplg" != *..* && "$AUDIOREACH_TPLG_COMMIT" =~ ^[a-f0-9]{40}$ ]] ||
-    die "invalid AudioReach path or commit"
-  git -C "$stage" init -q audioreach-topology
-  git -C "$stage/audioreach-topology" fetch -q --depth=1 "$AUDIOREACH_TPLG_REPO" "$AUDIOREACH_TPLG_COMMIT"
-  git -C "$stage/audioreach-topology" checkout -q --detach "$AUDIOREACH_TPLG_COMMIT"
-  install -m644 "$REPO_ROOT/${AUDIOREACH_TPLG_BUILD#*=}" "$stage/topology.m4"
-  sed -i 's/\r$//' "$stage/topology.m4"
 fi
 
 # 4. Never trust a downloaded or cached archive until its detached signature verifies.
@@ -215,11 +252,16 @@ build_image() {
   rm -f "$root/etc/resolv.conf"
   cp -L /etc/resolv.conf "$root/etc/resolv.conf"
   pkg_run_alarm_chroot "$root" /build/setup-rootfs.sh \
-    "$DEFAULT_USER" "$KVER" "$INSTALL_DOCKER" "$CI_JOBS" "$tplg" \
-    "$DEVICE" "${DISABLE_SERVICES:-}" "$ROOTFS_LABEL"
-  cp "$root/build/pacman-manifest.tsv" "$work/output/pacman-manifest-$DEVICE-arch.tsv"
+    "$DEFAULT_USER" "$KVER" "$INSTALL_DOCKER" "$CI_JOBS" \
+    "${DEVICE:-__base__}" "${DISABLE_SERVICES:-}" "$ROOTFS_LABEL"
+  if [[ "$BASE_MODE" == 1 ]]; then
+    cp "$root/build/pacman-manifest.tsv" "$work/output/pacman-manifest-arch.tsv"
+  else
+    cp "$root/build/pacman-manifest.tsv" "$work/output/pacman-manifest-$DEVICE-arch.tsv"
+  fi
   if [[ -d "$root/build/sources" ]]; then
-    mv "$root/build/sources" "$work/sources"
+    mkdir -p "$work/sources"
+    cp -a "$root/build/sources/." "$work/sources/"
   fi
   if [[ -d "$root/build/built-pkgs" ]]; then
     shopt -s nullglob
@@ -231,8 +273,15 @@ build_image() {
   fi
   rm -rf "$root/build"
 
-  test -f "$root/usr/lib/modules/$KVER/modules.dep"
+  if [[ "$BASE_MODE" == 1 ]]; then
+    test ! -e "$root/etc/headless-phone/device"
+    test "$(cat "$root/etc/headless-phone/image-kind")" = "generic-base"
+    test -s "$root/etc/headless-phone/system-version"
+  else
+    test -f "$root/usr/lib/modules/$KVER/modules.dep"
+  fi
   test -x "$root/usr/bin/boot-ctl"
+  test -x "$root/usr/bin/firstboot-provision"
   test -x "$root/usr/bin/hw-status"
   test -f "$root/usr/lib/headless-phone/headless_bionic.py"
   test -f "$root/etc/pacman.d/headless-phone.conf"
@@ -245,12 +294,15 @@ build_image() {
   test "$(stat -c '%u:%g' "$root/home/$DEFAULT_USER")" = 1000:1000
 
   local raw="$work/output/rootfs-$DEVICE-arch.ext4"
+  if [[ "$BASE_MODE" == 1 ]]; then
+    raw="$work/output/base-rootfs-arch.ext4"
+  fi
   truncate -s "$ROOTFS_SIZE" "$raw"
   mkfs.ext4 -q -F -L "$ROOTFS_LABEL" -d "$root" "$raw"
 }
 export -f build_image
-export work stage ALARM_TAR KVER DEFAULT_USER INSTALL_DOCKER CI_JOBS tplg DISABLE_SERVICES
-export ROOTFS_LABEL ROOTFS_SIZE DEVICE
+export work stage ALARM_TAR KVER DEFAULT_USER INSTALL_DOCKER CI_JOBS DISABLE_SERVICES
+export ROOTFS_LABEL ROOTFS_SIZE DEVICE BASE_MODE
 # Pass the password only on stdin, never in the command line or chroot environment.
 export -n DEFAULT_PASS
 printf '%s\n' "$DEFAULT_PASS" | "${ALARM_NS[@]}" bash -euo pipefail -c build_image
@@ -284,20 +336,35 @@ if [[ "${SKIP_SOURCE_COLLECTION:-0}" != 1 ]]; then
   if [[ "$COLLECT_ARCH_SOURCES" == 0 ]]; then
     source_mode="local-only"
   fi
-  collect_args=(
-    --device "$DEVICE"
-    --output-dir "$work/output"
-    --manifest "$work/output/pacman-manifest-$DEVICE-arch.tsv"
-    --sources-dir "$work/sources"
-    --mode "$source_mode"
-    --docker-enabled "$INSTALL_DOCKER"
-  )
+  if [[ "$BASE_MODE" == 1 ]]; then
+    collect_args=(
+      --target base
+      --output-dir "$work/output"
+      --manifest "$work/output/pacman-manifest-arch.tsv"
+      --sources-dir "$work/sources"
+      --mode "$source_mode"
+      --docker-enabled "$INSTALL_DOCKER"
+    )
+  else
+    collect_args=(
+      --device "$DEVICE"
+      --output-dir "$work/output"
+      --manifest "$work/output/pacman-manifest-$DEVICE-arch.tsv"
+      --sources-dir "$work/sources"
+      --mode "$source_mode"
+      --docker-enabled "$INSTALL_DOCKER"
+    )
+  fi
   if [[ -n "${ARCH_SOURCE_CACHE_DIR:-}" ]]; then
     collect_args+=(--work-dir "$ARCH_SOURCE_CACHE_DIR")
   fi
   python3 "$HERE/collect_arch_sources.py" "${collect_args[@]}"
 fi
-img2simg "$work/output/rootfs-$DEVICE-arch.ext4" "$work/output/userdata-$DEVICE-arch.simg"
+if [[ "$BASE_MODE" == 1 ]]; then
+  img2simg "$work/output/base-rootfs-arch.ext4" "$work/output/base-rootfs-arch.simg"
+else
+  img2simg "$work/output/rootfs-$DEVICE-arch.ext4" "$work/output/userdata-$DEVICE-arch.simg"
+fi
 rm -rf "$ROOTFS_OUT/pkgs"
 mv -f "$work/output/"* "$ROOTFS_OUT/"
 echo "=== Arch rootfs build complete: $ROOTFS_OUT ==="

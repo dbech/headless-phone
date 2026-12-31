@@ -676,14 +676,15 @@ class XunFirmwareTest(unittest.TestCase):
         self.assertIn("failed to remove temporary mount dir", err_buf.getvalue())
 
     def test_qcom_userspace_pkgbuilds_have_distinct_names(self) -> None:
-        """BUG319: xun and flame qcom-userspace PKGBUILDs do not collide on pkgname."""
-        xun_pb = (XUN / "arch/packages/qcom-userspace/PKGBUILD").read_text(encoding="utf-8")
-        flame_pb = (REPO / "devices/flame/arch/packages/qcom-userspace/PKGBUILD").read_text(encoding="utf-8")
-        xun_name = re.search(r"(?m)^pkgname=(\S+)$", xun_pb)
-        flame_name = re.search(r"(?m)^pkgname=(\S+)$", flame_pb)
-        self.assertIsNotNone(xun_name)
-        self.assertIsNotNone(flame_name)
-        self.assertNotEqual(xun_name.group(1), flame_name.group(1))
+        """BUG319 + decoupled base rootfs: unified shared qcom-userspace PKGBUILD replaces per-device copies."""
+        self.assertFalse((XUN / "arch/packages/qcom-userspace/PKGBUILD").exists())
+        self.assertFalse((REPO / "devices/flame/arch/packages/qcom-userspace/PKGBUILD").exists())
+        shared_pb = (REPO / "rootfs/arch/packages/qcom-userspace/PKGBUILD").read_text(encoding="utf-8")
+        shared_name = re.search(r"(?m)^pkgname=(\S+)$", shared_pb)
+        self.assertIsNotNone(shared_name)
+        self.assertEqual(shared_name.group(1), "headless-qcom-userspace")
+        self.assertIn("headless-qcom-userspace-flame", shared_pb)
+        self.assertIn("headless-qcom-userspace-xun", shared_pb)
 
 
 if __name__ == "__main__":

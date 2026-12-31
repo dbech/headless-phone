@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import { fetchReleaseSha256Map, formatBytes, rootfsForDistro, type ReleaseSummary } from "../api/releases";
+import { fetchReleaseSha256Map, formatBytes, resolveReleaseRootfsPlan, type ReleaseSummary } from "../api/releases";
 import {
   buildConfigOptionsForDevice,
   DEFAULT_WIFI_AP_IP_CIDR,
@@ -376,18 +376,35 @@ export function InstallStep(props: Props) {
               }
             : undefined;
 
-        const rootfs = rootfsForDistro(devBundle, distro);
+        const rootfsPlan = resolveReleaseRootfsPlan(selectedRelease, device.codename, distro);
         let userdataSource: Parameters<ImagePipelineClient["prepareUserdata"]>[0]["source"];
-        if (imageSelection.mode === "release" && rootfs) {
-          const expectedSha = releaseSums?.get(rootfs.name);
-          if (!expectedSha) throw new Error(`SHA256SUMS.txt missing digest for ${rootfs.name}`);
-          log("info", `Streaming ${rootfs.name} (${formatBytes(rootfs.size)}) into OPFS...`);
+        let devicePkgsSource: Parameters<ImagePipelineClient["prepareUserdata"]>[0]["devicePkgsSource"];
+        if (imageSelection.mode === "release" && rootfsPlan) {
+          const rootfsAsset = rootfsPlan.mode === "decoupled" ? rootfsPlan.baseRootfs : rootfsPlan.rootfs;
+          const expectedSha = releaseSums?.get(rootfsAsset.name);
+          if (!expectedSha) throw new Error(`SHA256SUMS.txt missing digest for ${rootfsAsset.name}`);
+          if (rootfsPlan.mode === "decoupled") {
+            const devPkgsSha = releaseSums?.get(rootfsPlan.devicePkgs.name);
+            if (!devPkgsSha) throw new Error(`SHA256SUMS.txt missing digest for ${rootfsPlan.devicePkgs.name}`);
+            devicePkgsSource = {
+              kind: "url",
+              url: rootfsPlan.devicePkgs.proxyUrl,
+              expectedSize: rootfsPlan.devicePkgs.size,
+              expectedSha256: devPkgsSha,
+            };
+          }
+          log(
+            "info",
+            rootfsPlan.mode === "decoupled"
+              ? `Streaming ${rootfsAsset.name} (${formatBytes(rootfsAsset.size)}) + ${rootfsPlan.devicePkgs.name} (${formatBytes(rootfsPlan.devicePkgs.size)}) into OPFS...`
+              : `Streaming ${rootfsAsset.name} (${formatBytes(rootfsAsset.size)}) into OPFS...`
+          );
           report("rootfs:start", "Downloading rootfs…");
           userdataSource = {
             kind: "url",
-            url: rootfs.proxyUrl,
+            url: rootfsAsset.proxyUrl,
             format: "simg.zst",
-            expectedSize: rootfs.size,
+            expectedSize: rootfsAsset.size,
             expectedSha256: expectedSha,
           };
         } else if (imageSelection.mode === "local" && imageSelection.local.userdataFile) {
@@ -396,6 +413,9 @@ export function InstallStep(props: Props) {
           log("info", `Staging local ${imageSelection.local.userdataFile.name} (${fmt}) into OPFS...`);
           report("rootfs:start", "Reading rootfs…");
           userdataSource = { kind: "file", file: imageSelection.local.userdataFile, format: fmt };
+          devicePkgsSource = imageSelection.local.devicePkgsFile
+            ? { kind: "file", file: imageSelection.local.devicePkgsFile }
+            : undefined;
         } else {
           throw new Error("No userdata rootfs image selected.");
         }
@@ -407,6 +427,8 @@ export function InstallStep(props: Props) {
             maxDownloadSize: pf.maxDownloadSize,
             expectedDevice: device.codename,
             expectedDistro: distro,
+            expectedKernelRelease: bootResult.kernelRelease,
+            devicePkgsSource,
             seedFiles,
             seedAccountCheck,
             requireFrigateCaps,
@@ -418,8 +440,8 @@ export function InstallStep(props: Props) {
         log(
           "ok",
           `Userdata staged (${userdataResult.stats.allocatedBlocks} active 4 KiB blocks, ${userdataResult.pieces.length} resparse chunk(s)${
-            userdataResult.seedInjected ? ", NoCloud seed verified" : ""
-          })`
+            userdataResult.devicePkgsInjected ? ", device packages verified" : ""
+          }${userdataResult.seedInjected ? ", NoCloud seed verified" : ""})`
         );
       }
       mark("download", "done");

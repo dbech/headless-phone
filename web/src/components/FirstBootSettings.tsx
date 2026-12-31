@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type ReactNode, type SetStateAction } from "react";
-import { fetchArchiveSha256, rootfsForDistro, type ReleaseSummary } from "../api/releases";
+import { fetchArchiveSha256, resolveReleaseRootfsPlan, type ReleaseSummary } from "../api/releases";
 import { parseSshKeysBlock } from "../config/ssh-key";
 import {
   CHARGE_PRESET_VALUES,
@@ -102,8 +102,11 @@ export function FirstBootSettings({
     onChangeRef.current((cur) => ({ ...cur, t3os: { ...cur.t3os, ...patch } }));
   const [kdeResolving, setKdeResolving] = useState(false);
   const [t3osResolving, setT3osResolving] = useState(false);
-  const defaultKdeRef = selectedReleaseTag ??
-    releases.find((r) => rootfsForDistro(r.devices[device.codename] ?? null, distro) && PINNED_REF_RE.test(r.tag))?.tag ?? "";
+  const defaultKdeRef =
+    selectedReleaseTag ??
+    releases.find((r) => Boolean(resolveReleaseRootfsPlan(r, device.codename, distro)) && PINNED_REF_RE.test(r.tag))
+      ?.tag ??
+    "";
   const defaultT3osRef =
     selectedReleaseTag && PINNED_REF_RE.test(selectedReleaseTag) && !isKnownT3osIncompatibleRef(selectedReleaseTag)
       ? selectedReleaseTag

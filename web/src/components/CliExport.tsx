@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { rootfsForDistro, type ReleaseSummary } from "../api/releases";
+import { resolveReleaseRootfsPlan, type ReleaseSummary } from "../api/releases";
 import {
   buildFlashPyCliCommands,
   buildFlashPyNodeYaml,
@@ -139,6 +139,7 @@ export function CliExportDialog({
       looseBootFiles,
       userdataFileName: loc.userdataFile?.name ?? null,
       userdataFormat: loc.userdataFile ? detectLocalUserdataFormat(loc.userdataFile) : null,
+      devicePkgsFileName: loc.devicePkgsFile?.name ?? null,
       vbmetaFileName: imageSelection.vbmeta.mode === "custom" ? (imageSelection.vbmeta.file?.name ?? null) : null,
     };
   }, [imageSelection, device]);
@@ -151,28 +152,42 @@ export function CliExportDialog({
     isNonDefaultDistro && getEffectiveVerificationStatus(device, distro) === "experimental";
   const requireExplicitTestSlot =
     (device.preferInactiveSlot || (!device.preferDefaultSlot && isNonDefaultDistro)) && !slotConfirmed;
+  const selectedRel = useMemo(
+    () => findSelectedRelease(releases, device, imageSelection.selectedReleaseTag),
+    [releases, device, imageSelection.selectedReleaseTag]
+  );
+  const selectedRootfsPlan = useMemo(
+    () => resolveReleaseRootfsPlan(selectedRel, device.codename, distro),
+    [selectedRel, device.codename, distro]
+  );
   const releaseUnavailableMsg = useMemo(() => {
     if (imageSelection.mode !== "release" || bootOnly) return null;
-    const rel = findSelectedRelease(releases, device, imageSelection.selectedReleaseTag);
-    const bundle = rel?.devices[device.codename] ?? null;
+    const bundle = selectedRel?.devices[device.codename] ?? null;
     const distroLabel = DISTRO_LABELS[distro];
     const article = /^[aeiou]/i.test(distroLabel) ? "an" : "a";
-    if (rel && bundle?.bootBundle && !rootfsForDistro(bundle, distro)) {
+    if (selectedRel && bundle?.bootBundle && !selectedRootfsPlan) {
       return isNonDefaultDistro
-        ? `Release ${rel.tag} does not include ${article} ${distroLabel} rootfs for ${device.codename}. Build one locally with "rootfs/build.sh --distro ${distro} ${device.codename}" and switch to "Use local image files" to generate flash commands.`
-        : `Release ${rel.tag} does not include ${article} ${distroLabel} rootfs for ${device.codename}. Choose boot images only or switch to "Use local image files".`;
+        ? `Release ${selectedRel.tag} does not include ${article} ${distroLabel} rootfs for ${device.codename}. Build one locally with "rootfs/build.sh --distro ${distro} ${device.codename}" and switch to "Use local image files" to generate flash commands.`
+        : `Release ${selectedRel.tag} does not include ${article} ${distroLabel} rootfs for ${device.codename}. Choose boot images only or switch to "Use local image files".`;
     }
-    if (isNonDefaultDistro && (!rel || !bundle?.bootBundle || !rootfsForDistro(bundle, distro))) {
+    if (isNonDefaultDistro && (!selectedRel || !bundle?.bootBundle || !selectedRootfsPlan)) {
       return releasesLoading && releases.length === 0
         ? "Loading release metadata…"
         : `No published GitHub Release includes ${article} ${distroLabel} rootfs for ${device.codename} yet. Build one locally with "rootfs/build.sh --distro ${distro} ${device.codename}" and switch to "Use local image files" to generate flash commands.`;
     }
     return null;
-  }, [imageSelection.mode, imageSelection.selectedReleaseTag, releases, releasesLoading, device, bootOnly, distro, isNonDefaultDistro]);
+  }, [imageSelection.mode, selectedRel, selectedRootfsPlan, releases.length, releasesLoading, device, bootOnly, distro, isNonDefaultDistro]);
   const keepStockPartitions = [
     ...(device.bootHeaderVersion >= 3 && !device.hasVendorBoot && !device.hasVendorKernelBoot ? ["vendor_boot"] : []),
     ...(!device.hasDtbo ? ["dtbo"] : []),
   ];
+  const decoupledRelease =
+    imageSelection.mode === "release" && selectedRootfsPlan?.mode === "decoupled"
+      ? {
+          baseRootfsName: selectedRootfsPlan.baseRootfs.name,
+          devicePkgsName: selectedRootfsPlan.devicePkgs.name,
+        }
+      : null;
   const commands =
     open && !releaseUnavailableMsg
       ? buildFlashPyCliCommands({
@@ -186,6 +201,7 @@ export function CliExportDialog({
           keepStockPartitions,
           experimentalDistro: experimentalDistroSelection,
           sourceMode: imageSelection.mode,
+          decoupledRelease,
           local: localCliInfo,
           kismetPostBootCommand,
         })

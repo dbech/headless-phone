@@ -2,8 +2,8 @@
 # Run only in the temporary ALARM chroot. The login password arrives on stdin.
 set -euo pipefail
 umask 022
-user="$1" kver="$2" docker="$3" jobs="$4" topology="$5" device="$6" label="$8"
-read -ra disabled <<< "$7"
+user="$1" kver="$2" docker="$3" jobs="$4" device="$5" label="$7"
+read -ra disabled <<< "$6"
 IFS= read -r password
 cd /build
 shopt -s nullglob
@@ -34,7 +34,6 @@ pac -Syu --needed "${packages[@]}"
 recipes=(packages/*/PKGBUILD)
 build_deps=()
 if (( ${#recipes[@]} )); then build_deps+=(base-devel git meson); fi
-if [[ -n "$topology" ]]; then build_deps+=(m4); fi
 if (( ${#build_deps[@]} )); then
   pacman -Qq > before-build.txt
   pac -S --needed --asdeps "${build_deps[@]}"
@@ -59,16 +58,6 @@ if (( ${#recipes[@]} )); then
   done
   userdel builder
 fi
-if [[ -n "$topology" ]]; then
-  m4 -I audioreach-topology topology.m4 > topology.conf
-  dest="/usr/lib/firmware/$topology"
-  install -d "${dest%/*}"
-  alsatplg -c topology.conf -o "$dest"
-  test -s "$dest"
-  chmod 644 "$dest"
-  mkdir -p sources
-  tar --exclude=.git -caf sources/audioreach-topology.tar.zst topology.m4 audioreach-topology
-fi
 if (( ${#build_deps[@]} )); then
   # -tt also lists base-devel, which is an optional dependency of pacman. Keep
   # what was there before the build.
@@ -86,24 +75,46 @@ fi
 install -d -m 0755 /etc/headless-phone
 install -m 0644 /build/identity/distro /etc/headless-phone/distro
 install -m 0644 /build/identity/factory-user /etc/headless-phone/factory-user
+if [[ "$device" == "__base__" ]]; then
+  install -m 0644 /build/identity/image-kind /etc/headless-phone/image-kind
+  install -m 0644 /build/identity/system-version /etc/headless-phone/system-version
+  if [[ -f /build/identity/require-signed-firstboot-pkgs ]]; then
+    install -m 0644 /build/identity/require-signed-firstboot-pkgs /etc/headless-phone/require-signed-firstboot-pkgs
+  fi
+  install -d -m 0700 -o 0 -g 0 /var/lib/headless-phone/firstboot-pkgs
+fi
 
-# Install native headless-phone system, device, and versioned+metapackage kernel packages.
+# Install native headless-phone packages.
 headless_pkgs=(headless-pkgs/*.pkg.tar.*)
-(( ${#headless_pkgs[@]} >= 4 )) || { echo "ERROR: expected native headless-phone packages in /build/headless-pkgs" >&2; exit 1; }
-HEADLESS_SKIP_BOOT_FLASH=1 HEADLESS_SKIP_KEYRING_POPULATE=1 pac -U "${headless_pkgs[@]}"
-
-# Verify native package installation and FHS layout.
-pac -Qq headless-phone-system "headless-phone-device-${device}" "headless-phone-kernel-${device}" >/dev/null
-test -f "/usr/lib/modules/${kver}/modules.order" || { echo "ERROR: missing /usr/lib/modules/${kver}/modules.order" >&2; exit 1; }
-test -f "/usr/lib/modules/${kver}/modules.dep" || { echo "ERROR: missing /usr/lib/modules/${kver}/modules.dep" >&2; exit 1; }
+if [[ "$device" == "__base__" ]]; then
+  (( ${#headless_pkgs[@]} >= 1 )) || { echo "ERROR: expected headless-phone-system package in /build/headless-pkgs" >&2; exit 1; }
+  HEADLESS_SKIP_BOOT_FLASH=1 HEADLESS_SKIP_KEYRING_POPULATE=1 pac -U "${headless_pkgs[@]}"
+  pac -Qq headless-phone-system >/dev/null
+  installed_sys_ver="$(pac -Q headless-phone-system | awk '{print $2}')"
+  want_sys_ver="$(tr -d '[:space:]' </etc/headless-phone/system-version)"
+  if [[ -z "${installed_sys_ver}" || "${installed_sys_ver}" != "${want_sys_ver}" ]]; then
+    echo "ERROR: installed headless-phone-system version '${installed_sys_ver}' does not match /etc/headless-phone/system-version '${want_sys_ver}'" >&2
+    exit 1
+  fi
+  test ! -e /etc/headless-phone/device || { echo "ERROR: generic base image must not contain /etc/headless-phone/device" >&2; exit 1; }
+else
+  (( ${#headless_pkgs[@]} >= 4 )) || { echo "ERROR: expected native headless-phone packages in /build/headless-pkgs" >&2; exit 1; }
+  HEADLESS_SKIP_BOOT_FLASH=1 HEADLESS_SKIP_KEYRING_POPULATE=1 pac -U "${headless_pkgs[@]}"
+  pac -Qq headless-phone-system "headless-phone-device-${device}" "headless-phone-kernel-${device}" >/dev/null
+  test -f "/usr/lib/modules/${kver}/modules.order" || { echo "ERROR: missing /usr/lib/modules/${kver}/modules.order" >&2; exit 1; }
+  test -f "/usr/lib/modules/${kver}/modules.dep" || { echo "ERROR: missing /usr/lib/modules/${kver}/modules.dep" >&2; exit 1; }
+fi
 test -x /usr/bin/boot-ctl || { echo "ERROR: missing /usr/bin/boot-ctl" >&2; exit 1; }
+test -x /usr/bin/firstboot-provision || { echo "ERROR: missing /usr/bin/firstboot-provision" >&2; exit 1; }
 test -f /etc/pacman.d/headless-phone.conf || { echo "ERROR: missing /etc/pacman.d/headless-phone.conf" >&2; exit 1; }
 grep -Fq 'Include = /etc/pacman.d/headless-phone.conf' /etc/pacman.conf || { echo "ERROR: /etc/pacman.conf missing headless-phone include" >&2; exit 1; }
 test ! -e /usr/bin/os-upgrade && test ! -e /usr/local/sbin/os-upgrade || { echo "ERROR: unexpected os-upgrade" >&2; exit 1; }
 test ! -e /usr/bin/pacman-repo-sync && test ! -e /usr/local/sbin/pacman-repo-sync || { echo "ERROR: unexpected pacman-repo-sync" >&2; exit 1; }
 
 install -d -m700 /etc/NetworkManager/system-connections /var/lib/cloud/seed/nocloud
-depmod "$kver"
+if [[ -n "$kver" ]]; then
+  depmod "$kver"
+fi
 systemd-sysusers
 printf 'LABEL=%s / ext4 rw,noatime 0 1\n' "$label" > /etc/fstab
 echo headless-phone > /etc/hostname
@@ -133,7 +144,8 @@ systemctl mask systemd-backlight@.service
 services=(
   NetworkManager.service systemd-resolved.service systemd-timesyncd.service sshd.service
   avahi-daemon.service bluetooth.service cloud-init-local.service cloud-config.service
-  cloud-final.service pacman-init.service firstboot-setup.service mount-vendor.service
+  cloud-final.service pacman-init.service firstboot-provision.service
+  firstboot-activate-services.service firstboot-setup.service mount-vendor.service
   mark-boot-ok.service usb-role.service charge-limit.service brownout-guard.service
   serial-getty@ttyGS0.service
 )
@@ -148,6 +160,11 @@ fi
 if [[ -f /usr/lib/systemd/system/cloud-init-network.service ]]; then services+=(cloud-init-network.service); fi
 if [[ "$docker" == 1 ]]; then services+=(containerd.service docker.service); fi
 systemctl enable "${services[@]}"
+if [[ "$device" == "__base__" ]]; then
+  for qsvc in rmtfs.service tqftpserv.service pd-mapper.service hexagonrpcd@.service; do
+    systemctl disable "$qsvc" >/dev/null 2>&1 || true
+  done
+fi
 for unit in "${disabled[@]}"; do
   if systemctl is-enabled --quiet "$unit"; then systemctl disable "$unit"; fi
 done
