@@ -64,6 +64,7 @@ runs:
         fi
         BTOP_DEB_PATH="$(bash "${ACTIONS_DIR}/scripts/fetch-live-btop.sh" "${FETCH_ARGS[@]}")"
 
+        mkdir -p "${PWD}/out/base" "${PWD}/out/ci"
         sudo env \
           OUT_DIR="${PWD}/out/base" \
           BOOTSTRAP_MODE=root \

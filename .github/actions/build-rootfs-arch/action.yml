@@ -69,6 +69,7 @@ runs:
           REQUIRE_SIGNED_FB="1"
         fi
 
+        mkdir -p "${PWD}/out/base" "${PWD}/out/ci"
         sudo env \
           OUT_DIR="${PWD}/out/base" \
           BOOTSTRAP_MODE=root \
