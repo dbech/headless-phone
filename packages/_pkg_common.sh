@@ -82,8 +82,58 @@ pkg_unset_device_env() {
     BOOTCTRL_ALLOW_XBL_SHA256 BOOTCTRL_ALLOW_SLOT_SWITCH \
     WIFI_MODULE VENDOR_MODULES VENDOR_BLACKLIST_MODULES \
     VENDOR_MODPROBE_OPTIONS QCOM_FIRMWARE_SUBDIR QCOM_AUDIOREACH_TPLG \
-    VENDOR_ALLOW_SLOT_FALLBACK DISABLE_SERVICES EXTRA_ROOTFS_PACKAGES \
-    AUDIOREACH_TPLG_BUILD AUDIOREACH_TPLG_REPO AUDIOREACH_TPLG_COMMIT
+    VENDOR_ALLOW_SLOT_FALLBACK DISABLE_SERVICES DEBIAN_ENABLE_SERVICES ARCH_ENABLE_SERVICES \
+    EXTRA_ROOTFS_PACKAGES AUDIOREACH_TPLG_BUILD AUDIOREACH_TPLG_REPO AUDIOREACH_TPLG_COMMIT
+}
+
+pkg_stage_device_topology() {
+  local repo_root="$1" device="$2" pkg_root="$3" work_dir="$4"
+  local topology_bin="${5:-}" topology_source_out="${6:-}" skip_topology="${7:-0}"
+  [[ -n "${AUDIOREACH_TPLG_BUILD:-}" && "${skip_topology}" != "1" ]] || return 0
+  local tplg_rel="${AUDIOREACH_TPLG_BUILD%%=*}"
+  local tplg_m4="${AUDIOREACH_TPLG_BUILD#*=}"
+  if [[ -z "${tplg_rel}" || "${tplg_rel}" == /* || "${tplg_rel}" == *..* ]]; then
+    echo "ERROR: invalid AUDIOREACH_TPLG_BUILD destination '${tplg_rel}'" >&2
+    exit 1
+  fi
+  local tplg_dst="${pkg_root}/usr/lib/firmware/${tplg_rel}"
+  install -d -m 0755 "$(dirname "${tplg_dst}")"
+  if [[ -n "${topology_bin}" ]]; then
+    if [[ ! -s "${topology_bin}" ]]; then
+      echo "ERROR: --topology-bin does not exist or is empty: ${topology_bin}" >&2
+      exit 1
+    fi
+    install -m 0644 "${topology_bin}" "${tplg_dst}"
+    return 0
+  fi
+  if ! [[ "${AUDIOREACH_TPLG_COMMIT:-}" =~ ^[a-f0-9]{40}$ ]] || [[ -z "${AUDIOREACH_TPLG_REPO:-}" ]]; then
+    echo "ERROR: AUDIOREACH_TPLG_REPO and 40-char AUDIOREACH_TPLG_COMMIT are required for AUDIOREACH_TPLG_BUILD" >&2
+    exit 1
+  fi
+  local ttool
+  for ttool in git m4 alsatplg; do
+    command -v "${ttool}" >/dev/null 2>&1 || {
+      echo "ERROR: ${ttool} is required to compile AudioReach topology for ${device} (install alsa-utils/m4/git, or pass --topology-bin)" >&2
+      exit 1
+    }
+  done
+  local tplg_work="${work_dir}/audioreach-topology"
+  git init -q "${tplg_work}"
+  git -C "${tplg_work}" fetch -q --depth=1 "${AUDIOREACH_TPLG_REPO}" "${AUDIOREACH_TPLG_COMMIT}"
+  git -C "${tplg_work}" checkout -q --detach "${AUDIOREACH_TPLG_COMMIT}"
+  sed 's/\r$//' "${repo_root}/${tplg_m4}" > "${work_dir}/topology.m4"
+  (
+    cd "${tplg_work}"
+    unset M4PATH
+    m4 -I "${tplg_work}" "${work_dir}/topology.m4"
+  ) > "${work_dir}/topology.conf"
+  alsatplg -c "${work_dir}/topology.conf" -o "${tplg_dst}"
+  test -s "${tplg_dst}"
+  chmod 0644 "${tplg_dst}"
+  if [[ -n "${topology_source_out}" ]]; then
+    install -d -m 0755 "$(dirname "${topology_source_out}")"
+    tar --exclude=.git -caf "${topology_source_out}" -C "${work_dir}" topology.m4 audioreach-topology
+  fi
 }
 
 pkg_pack_deb() {

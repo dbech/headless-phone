@@ -91,6 +91,7 @@ jobs:
       distro_devices: ${{ steps.plan.outputs.distro_devices }}
       rootfs_devices: ${{ steps.plan.outputs.rootfs_devices }}
       arch_devices: ${{ steps.plan.outputs.arch_devices }}
+      device_pkgs_devices: ${{ steps.plan.outputs.device_pkgs_devices }}
       package_sources: ${{ steps.plan.outputs.package_sources }}
     steps:
       - name: Checkout repository
@@ -121,6 +122,7 @@ jobs:
           ROOTFS_DEVICES_JSON="${DEVICES_JSON}"
           DISTRO_DEVICES_JSON="{}"
           ROOTFS_MATRIX_JSON="[]"
+          DEVICE_PKGS_DEVICES_JSON="${DEVICES_JSON}"
           PACKAGE_SOURCES="false"
           RUN_BUILD="false"
           RUN_DEBIAN_BUILD="false"
@@ -179,6 +181,7 @@ jobs:
               "ROOTFS_MATRIX_JSON": json.dumps(p["rootfs_matrix"], separators=(",", ":")),
               "ROOTFS_DEVICES_JSON": json.dumps(p["rootfs_devices"], separators=(",", ":")),
               "ARCH_DEVICES_JSON": json.dumps(p["arch_devices"], separators=(",", ":")),
+              "DEVICE_PKGS_DEVICES_JSON": json.dumps(p["device_pkgs_devices"], separators=(",", ":")),
               "PACKAGE_SOURCES": "true" if p["package_sources"] else "false",
               "PLAN_REASONS": "; ".join(p["reasons"]).replace("\n", " "),
           }
@@ -192,6 +195,9 @@ jobs:
             VERIFY_ARGS=(--check-ci-devices "${DEVICES_JSON}")
             if [[ "${KERNEL_DEVICES_JSON}" != "[]" ]]; then
               VERIFY_ARGS+=(--check-ci-devices "${KERNEL_DEVICES_JSON}")
+            fi
+            if [[ "${DEVICE_PKGS_DEVICES_JSON}" != "[]" ]]; then
+              VERIFY_ARGS+=(--check-ci-devices "${DEVICE_PKGS_DEVICES_JSON}")
             fi
             VERIFY_SPECS="$(python3 - "${VERIFIED_DISTRO_JSON}" "${DISTRO_DEVICES_JSON}" <<'PY'
           import json, sys
@@ -242,6 +248,7 @@ jobs:
           echo "distro_devices=${DISTRO_DEVICES_JSON}" | tee -a "${GITHUB_OUTPUT}"
           echo "rootfs_devices=${ROOTFS_DEVICES_JSON}" | tee -a "${GITHUB_OUTPUT}"
           echo "arch_devices=${ARCH_DEVICES_JSON}" | tee -a "${GITHUB_OUTPUT}"
+          echo "device_pkgs_devices=${DEVICE_PKGS_DEVICES_JSON}" | tee -a "${GITHUB_OUTPUT}"
           echo "package_sources=${PACKAGE_SOURCES}" | tee -a "${GITHUB_OUTPUT}"
 
           if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
@@ -251,7 +258,8 @@ jobs:
           | Field | Value |
           |---|---|
           | Kernel & Boot matrix | \`${KERNEL_DEVICES_JSON}\` (run=\`${RUN_BUILD}\`) |
-          | Rootfs per-distro matrix | \`${DISTRO_DEVICES_JSON}\` (run=\`${RUN_ROOTFS_BUILD}\`) |
+          | Generic Base Rootfs (Debian / Arch) | Debian=\`${RUN_DEBIAN_BUILD}\`, Arch=\`${RUN_ARCH_BUILD}\` |
+          | Device Package Bundles matrix | \`${DEVICE_PKGS_DEVICES_JSON}\` (Debian: \`${ROOTFS_DEVICES_JSON}\`, Arch: \`${ARCH_DEVICES_JSON}\`) |
           | Package GPL sources & upload binaries | \`${PACKAGE_SOURCES}\` |
           | Scope rationale | ${PLAN_REASONS} |
           EOF
@@ -302,7 +310,7 @@ jobs:
       - name: Install device tree and YAML test dependencies
         run: |
           sudo apt-get -o Acquire::Retries=3 update -qq
-          sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends device-tree-compiler python3-yaml
+          sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends device-tree-compiler python3-yaml android-sdk-libsparse-utils
 
       - name: Python compile, unit tests, and merge_fragment self-test
         run: |
@@ -1270,29 +1278,115 @@ jobs:
           retention-days: 7
           if-no-files-found: ignore
 
-  # Unified N-distro rootfs build job (release tags and manual package_sources=true).
-  # Dispatches each {distro, device, rootfs_subdir} matrix entry to its registered composite action.
-  rootfs:
-    name: Rootfs (${{ matrix.distro }}, ${{ matrix.device }}, arm64)
+  # Generic Debian base rootfs (built once per release/run, immediately in parallel with `kernel`).
+  base-rootfs-debian:
+    name: Base Rootfs (Debian, arm64)
+    needs: [checks]
+    if: >-
+      !cancelled() &&
+      needs.checks.result == 'success' &&
+      needs.checks.outputs.run_debian_build == 'true'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 45
+    env:
+      DEBIAN_FRONTEND: noninteractive
+      INPUT_INSTALL_DOCKER: ${{ inputs.install_docker }}
+      PACKAGE_SOURCES: ${{ needs.checks.outputs.package_sources }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build and verify generic Debian arm64 base rootfs
+        uses: ./.github/actions/build-rootfs-debian
+        with:
+          apt_repo_url: ${{ vars.APT_REPO_URL }}
+
+      - name: Upload Debian base packages artifact
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && needs.checks.outputs.package_sources == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: base-debs-debian
+          path: out/ci/base-rootfs-debian/debs
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
+
+      - name: Upload Debian base rootfs artifact
+        if: needs.checks.outputs.package_sources == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: base-rootfs-debian
+          path: out/ci/base-rootfs-debian
+          compression-level: 0
+          retention-days: 14
+          if-no-files-found: error
+
+  # Generic Arch Linux ARM base rootfs (built once per release/run, immediately in parallel with `kernel`).
+  base-rootfs-arch:
+    name: Base Rootfs (Arch, arm64)
+    needs: [checks]
+    if: >-
+      !cancelled() &&
+      needs.checks.result == 'success' &&
+      needs.checks.outputs.run_arch_build == 'true'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 90
+    env:
+      INSTALL_DOCKER: ${{ inputs.install_docker || '1' }}
+      PACKAGE_SOURCES: ${{ needs.checks.outputs.package_sources }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build and verify generic Arch Linux ARM base rootfs
+        uses: ./.github/actions/build-rootfs-arch
+        with:
+          pacman_repo_url: ${{ vars.PACMAN_REPO_URL }}
+
+      - name: Upload Arch base packages artifact
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && needs.checks.outputs.package_sources == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: base-arch-pkgs
+          path: out/ci/base-rootfs-arch/pkgs
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
+
+      - name: Upload Arch base rootfs artifact
+        if: needs.checks.outputs.package_sources == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: base-rootfs-arch
+          path: out/ci/base-rootfs-arch
+          compression-level: 0
+          retention-days: 14
+          if-no-files-found: error
+
+  # Per-device package bundles (headless-phone-device-<dev> + headless-phone-kernel-<dev>)
+  # for release tags and workflow_dispatch with package_sources=true.
+  device-pkgs:
+    name: Device Pkgs (${{ matrix.device }}, arm64)
     needs: [checks, kernel]
     if: >-
       !cancelled() &&
       needs.checks.result == 'success' &&
-      needs.checks.outputs.run_rootfs_build == 'true' &&
       needs.checks.outputs.package_sources == 'true' &&
+      needs.checks.outputs.device_pkgs_devices != '[]' &&
       needs.kernel.result == 'success'
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 90
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
-        include: ${{ fromJson(needs.checks.outputs.rootfs_matrix || '[]') }}
+        device: ${{ fromJson(needs.checks.outputs.device_pkgs_devices || '["raven","oriole","pdx223","rango","flame"]') }}
     env:
       DEBIAN_FRONTEND: noninteractive
       DEVICE: ${{ matrix.device }}
-      DISTRO: ${{ matrix.distro }}
-      INPUT_INSTALL_DOCKER: ${{ inputs.install_docker || '1' }}
-      INSTALL_DOCKER: ${{ inputs.install_docker || '1' }}
       PACKAGE_SOURCES: ${{ needs.checks.outputs.package_sources }}
     steps:
       - name: Checkout repository
@@ -1306,66 +1400,41 @@ jobs:
           name: boot-bundle-${{ matrix.device }}
           path: out/ci/boot-bundle-${{ matrix.device }}
 
-      - name: Build and verify rootfs
-        uses: ./.github/actions/build-rootfs
+      - name: Build and verify per-device package bundles
+        uses: ./.github/actions/build-device-pkgs
         with:
-          distro: ${{ matrix.distro }}
-          apt_repo_url: ${{ vars.APT_REPO_URL }}
-          pacman_repo_url: ${{ vars.PACMAN_REPO_URL }}
+          build_debian: ${{ contains(fromJson(needs.checks.outputs.rootfs_devices || '[]'), matrix.device) }}
+          build_arch: ${{ contains(fromJson(needs.checks.outputs.arch_devices || '[]'), matrix.device) }}
 
-      - name: Upload Debian release packages artifact
-        if: matrix.distro == 'debian' && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && needs.checks.outputs.package_sources == 'true'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: debs-${{ matrix.device }}
-          path: out/ci/rootfs-${{ matrix.device }}/debs
-          compression-level: 0
-          retention-days: 1
-          if-no-files-found: error
-
-      - name: Upload Arch release packages artifact
-        if: matrix.distro == 'arch' && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && needs.checks.outputs.package_sources == 'true'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: arch-pkgs-${{ matrix.device }}
-          path: out/ci/rootfs-arch-${{ matrix.device }}/pkgs
-          compression-level: 0
-          retention-days: 1
-          if-no-files-found: error
-
-      - name: Upload rootfs artifact
+      - name: Upload device package bundle artifact
         if: needs.checks.outputs.package_sources == 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: ${{ matrix.rootfs_subdir }}-${{ matrix.device }}
-          path: out/ci/${{ matrix.rootfs_subdir }}-${{ matrix.device }}
+          name: device-pkgs-${{ matrix.device }}
+          path: out/ci/device-pkgs-${{ matrix.device }}
           compression-level: 0
           retention-days: 14
           if-no-files-found: error
 
-  # Verification-only N-distro rootfs (PRs, master pushes, and manual package_sources=false)
-  # uses ci-verify-stub and never uploads downloadable binaries, so it runs immediately in
-  # parallel with `kernel` instead of waiting 30-82 min behind kernel builds.
-  rootfs-verify:
-    name: Rootfs Verify (${{ matrix.distro }}, ${{ matrix.device }}, arm64)
+  # Verification-only per-device package bundles (PRs, master pushes, and manual package_sources=false)
+  # run immediately in parallel with `kernel` using a minimal boot stub and NEVER upload downloadable binaries.
+  device-pkgs-verify:
+    name: Device Pkgs Verify (${{ matrix.device }}, arm64)
     needs: [checks]
     if: >-
       !cancelled() &&
       needs.checks.result == 'success' &&
-      needs.checks.outputs.run_rootfs_build == 'true' &&
-      needs.checks.outputs.package_sources != 'true'
+      needs.checks.outputs.package_sources != 'true' &&
+      needs.checks.outputs.device_pkgs_devices != '[]'
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 45
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
-        include: ${{ fromJson(needs.checks.outputs.rootfs_matrix || '[]') }}
+        device: ${{ fromJson(needs.checks.outputs.device_pkgs_devices || '["raven","oriole","pdx223","rango","flame"]') }}
     env:
       DEBIAN_FRONTEND: noninteractive
       DEVICE: ${{ matrix.device }}
-      DISTRO: ${{ matrix.distro }}
-      INPUT_INSTALL_DOCKER: ${{ inputs.install_docker || '1' }}
-      INSTALL_DOCKER: ${{ inputs.install_docker || '1' }}
       PACKAGE_SOURCES: ${{ needs.checks.outputs.package_sources }}
     steps:
       - name: Checkout repository
@@ -1373,19 +1442,394 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Build and verify rootfs
-        uses: ./.github/actions/build-rootfs
+      - name: Build and verify per-device package bundles
+        uses: ./.github/actions/build-device-pkgs
         with:
-          distro: ${{ matrix.distro }}
-          apt_repo_url: ${{ vars.APT_REPO_URL }}
-          pacman_repo_url: ${{ vars.PACMAN_REPO_URL }}
+          build_debian: ${{ contains(fromJson(needs.checks.outputs.rootfs_devices || '[]'), matrix.device) }}
+          build_arch: ${{ contains(fromJson(needs.checks.outputs.arch_devices || '[]'), matrix.device) }}
 
-  # Publishes verified release artifacts across all built distros with complete
+  # Attaches detached GPG signatures (.pkg.tar.zst.sig) to Arch device-pkgs bundles on v* release tags
+  # so offline firstboot-provision verifies every package with gpgv against headless-phone.gpg before pacman -U.
+  sign-release-device-pkgs:
+    name: Sign Arch Device Package Bundles
+    needs: [checks, device-pkgs]
+    if: >-
+      !cancelled() &&
+      github.event_name == 'push' &&
+      startsWith(github.ref, 'refs/tags/v') &&
+      needs.checks.result == 'success' &&
+      needs.checks.outputs.run_arch_build == 'true' &&
+      needs.device-pkgs.result == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: r2-publish
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download device package bundle artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: unsigned-device-pkgs
+          pattern: device-pkgs-*
+
+      - name: Install GPG verification tools
+        run: |
+          set -euo pipefail
+          if ! command -v gpg >/dev/null 2>&1 || ! command -v gpgv >/dev/null 2>&1; then
+            sudo apt-get -o Acquire::Retries=3 update -qq
+            sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends gnupg gpgv
+          fi
+
+      - name: Sign Arch device-pkgs bundles and verify with gpgv
+        env:
+          APT_GPG_PRIVATE_KEY: ${{ secrets.APT_GPG_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+
+          if [[ -z "${APT_GPG_PRIVATE_KEY}" ]]; then
+            echo "ERROR: APT_GPG_PRIVATE_KEY is required to sign Arch device-pkgs release bundles" >&2
+            exit 1
+          fi
+
+          PUB_ASC="${PWD}/rootfs/arch/overlay/etc/headless-phone/pacman/headless-phone.asc"
+          OUT_SIGNED="${PWD}/out/ci/signed-device-pkgs-arch"
+          GPG_WORK="$(mktemp -d /tmp/sign-dpkgs-gpg-XXXXXX)"
+          WORK="$(mktemp -d /tmp/sign-dpkgs-work-XXXXXX)"
+          trap 'rm -rf "${GPG_WORK}" "${WORK}"' EXIT
+          chmod 0700 "${GPG_WORK}"
+          rm -rf "${OUT_SIGNED}"
+          mkdir -p "${OUT_SIGNED}"
+
+          export GNUPGHOME="${GPG_WORK}"
+          gpg --batch --no-tty --import <<<"${APT_GPG_PRIVATE_KEY}" >/dev/null 2>&1
+          unset APT_GPG_PRIVATE_KEY
+          FPR="$(gpg --list-secret-keys --with-colons | awk -F: '$1 == "fpr" {print $10; exit}')"
+          test -n "${FPR}"
+
+          PUB_KEYRING="${WORK}/headless-phone.gpg"
+          gpg --dearmor -o "${PUB_KEYRING}" "${PUB_ASC}"
+
+          export SOURCE_DATE_EPOCH="$(git log -1 --format=%ct 2>/dev/null || date +%s)"
+          shopt -s nullglob
+          arch_tars=(unsigned-device-pkgs/device-pkgs-*/headless-phone-device-pkgs-*-arch.tar)
+          test "${#arch_tars[@]}" -gt 0
+
+          for src_tar in "${arch_tars[@]}"; do
+            bname="$(basename "${src_tar}")"
+            echo "Signing ${bname}..."
+            stage="${WORK}/${bname%.tar}"
+            mkdir -p "${stage}"
+            tar -xf "${src_tar}" -C "${stage}"
+            (cd "${stage}" && sha256sum -c SHA256SUMS.txt)
+
+            python3 - "${stage}" <<'PY'
+          import json, pathlib, sys
+          manifest_path = pathlib.Path(sys.argv[1]) / "manifest.json"
+          manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+          manifest["signed"] = True
+          manifest_path.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+          PY
+
+            for target in "${stage}/manifest.json" "${stage}"/*.pkg.tar.zst; do
+              gpg --batch --yes --detach-sign --default-key "${FPR}" --output "${target}.sig" "${target}"
+              gpgv --ignore-time-conflict --keyring "${PUB_KEYRING}" "${target}.sig" "${target}"
+            done
+
+            python3 - "${stage}" <<'PY'
+          import hashlib, pathlib, sys
+          stage = pathlib.Path(sys.argv[1])
+          lines = []
+          for p in sorted(stage.iterdir(), key=lambda x: x.name):
+              if p.name == "SHA256SUMS.txt" or not p.is_file():
+                  continue
+              lines.append(f"{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.name}\n")
+          (stage / "SHA256SUMS.txt").write_text("".join(lines), encoding="utf-8")
+          PY
+            chmod 0644 "${stage}"/*
+            tar --sort=name --owner=0 --group=0 --numeric-owner --mtime="@${SOURCE_DATE_EPOCH}" \
+              -cf "${OUT_SIGNED}/${bname}" -C "${stage}" .
+          done
+
+          rm -rf "${GPG_WORK}"
+          unset GNUPGHOME
+
+          (
+            cd "${OUT_SIGNED}"
+            LC_ALL=C sha256sum headless-phone-device-pkgs-*-arch.tar > SHA256SUMS.txt
+          )
+          cat "${OUT_SIGNED}/SHA256SUMS.txt"
+
+      - name: Upload signed Arch device-pkgs bundles
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: signed-device-pkgs-arch
+          path: out/ci/signed-device-pkgs-arch
+          compression-level: 0
+          retention-days: 14
+          if-no-files-found: error
+
+  # End-to-end composed offline install gate: stages each built device-pkgs bundle into an
+  # ephemeral overlayfs mount over the real generic base-rootfs-{debian,arch} ext4 image and
+  # runs firstboot-provision inside chroot (verifying dpkg --audit / pacman -Qk, modprobe
+  # blacklists, GPG verification, persistent service enablement, and staging cleanup).
+  verify-device-install:
+    name: Verify Composed Offline Install (arm64)
+    needs: [checks, base-rootfs-debian, base-rootfs-arch, device-pkgs, sign-release-device-pkgs]
+    if: >-
+      !cancelled() &&
+      needs.checks.result == 'success' &&
+      needs.checks.outputs.package_sources == 'true' &&
+      needs.device-pkgs.result == 'success' &&
+      (needs.base-rootfs-debian.result == 'success' || needs.base-rootfs-debian.result == 'skipped') &&
+      (needs.base-rootfs-arch.result == 'success' || needs.base-rootfs-arch.result == 'skipped') &&
+      (needs.sign-release-device-pkgs.result == 'success' || needs.sign-release-device-pkgs.result == 'skipped')
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download base rootfs and device-pkgs artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: verify-artifacts
+
+      - name: Install unpack and mount tools
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = "aarch64"
+          sudo apt-get -o Acquire::Retries=3 update -qq
+          sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
+            android-sdk-libsparse-utils zstd e2fsprogs util-linux
+
+      - name: Run offline firstboot-provision against base-rootfs for every device bundle
+        env:
+          RUN_DEBIAN_BUILD: ${{ needs.checks.outputs.run_debian_build }}
+          RUN_ARCH_BUILD: ${{ needs.checks.outputs.run_arch_build }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          WORK="$(mktemp -d /tmp/ci-compose-verify-XXXXXX)"
+          cleanup() {
+            for mp in "${WORK}"/mnt-* "${WORK}"/base-*; do
+              if mountpoint -q "${mp}" 2>/dev/null; then
+                sudo umount -R -l "${mp}" || true
+              fi
+            done
+            sudo rm -rf "${WORK}"
+          }
+          trap cleanup EXIT
+
+          run_compose_check() {
+            local distro="$1"
+            local base_mnt="$2"
+            local bundle_tar="$3"
+            local tag="$4"
+
+            echo "=== Composed offline firstboot-provision check: ${tag} (${distro}) ==="
+            local upper="${WORK}/upper-${tag}"
+            local owork="${WORK}/work-${tag}"
+            local merged="${WORK}/mnt-${tag}"
+            mkdir -p "${upper}" "${owork}" "${merged}"
+            sudo mount -t overlay overlay -o "lowerdir=${base_mnt},upperdir=${upper},workdir=${owork}" "${merged}"
+            # Recreate firstboot-pkgs purely in the overlay upperdir so atomic os.rename()
+            # during cleanup never hits EXDEV on lower-layer merged directories.
+            sudo rm -rf "${merged}/var/lib/headless-phone/firstboot-pkgs"
+            sudo mkdir -p "${merged}/var/lib/headless-phone" "${merged}/run/headless-phone" "${merged}/proc" "${merged}/dev"
+            sudo mkdir -m 0700 "${merged}/var/lib/headless-phone/firstboot-pkgs"
+            sudo tar -xf "${bundle_tar}" -C "${merged}/var/lib/headless-phone/firstboot-pkgs"
+            sudo chown -R 0:0 "${merged}/var/lib/headless-phone/firstboot-pkgs"
+
+            # Mount minimal /proc and /dev inside chroot so pacman CheckSpace, gpgv, and dpkg ischroot work accurately.
+            sudo mount -t proc proc "${merged}/proc"
+            sudo mount -t tmpfs -o mode=0755,nosuid,noexec tmpfs "${merged}/dev"
+            for devnode in null zero random urandom; do
+              sudo touch "${merged}/dev/${devnode}"
+              sudo mount --bind "/dev/${devnode}" "${merged}/dev/${devnode}"
+            done
+
+            local prov_bin="/usr/sbin/firstboot-provision"
+            if [[ "${distro}" == "arch" ]]; then
+              prov_bin="/usr/bin/firstboot-provision"
+            fi
+            sudo chroot "${merged}" "${prov_bin}" --allow-kver-mismatch
+
+            sudo test -s "${merged}/var/lib/headless-phone/firstboot-provision.done"
+            sudo test ! -e "${merged}/var/lib/headless-phone/firstboot-pkgs/manifest.json"
+            sudo test ! -e "${merged}/var/lib/headless-phone/firstboot-pkgs.removing"
+            local installed_dev
+            installed_dev="$(sudo cat "${merged}/etc/headless-phone/device" | tr -d '[:space:]')"
+            test -n "${installed_dev}"
+            test "${tag}" = "headless-phone-device-pkgs-${installed_dev}-${distro}"
+
+            if [[ "${distro}" == "debian" ]]; then
+              local dpkg_audit
+              dpkg_audit="$(sudo chroot "${merged}" dpkg --audit)"
+              if [[ -n "${dpkg_audit}" ]]; then
+                echo "ERROR: dpkg --audit failed for ${installed_dev}: ${dpkg_audit}" >&2
+                exit 1
+              fi
+              local installed_cnt
+              installed_cnt="$(sudo chroot "${merged}" dpkg-query -W -f='${Status}\n' \
+                "headless-phone-device-${installed_dev}" "headless-phone-kernel-${installed_dev}" \
+                | grep -Fxc 'install ok installed')"
+              test "${installed_cnt}" -eq 2
+            else
+              sudo chroot "${merged}" pacman -Qk \
+                headless-phone-system \
+                "headless-phone-device-${installed_dev}" \
+                "headless-phone-kernel-${installed_dev}" >/dev/null
+            fi
+
+            # Verify hardware profile invariants (modprobe blacklists, pure-Bionic runtimes,
+            # AudioReach topology, and persistent systemd enable/disable state).
+            (
+              unset DEVICE_SOC VENDOR_BLACKLIST_MODULES AUDIOREACH_TPLG_BUILD \
+                DEBIAN_ENABLE_SERVICES ARCH_ENABLE_SERVICES DISABLE_SERVICES \
+                BUILD_TPU_RUNTIME BUILD_LM_RUNTIME BUILD_VPU_RUNTIME BUILD_GXP_RUNTIME \
+                BUILD_CAMERA_RUNTIME BUILD_GPU_RUNTIME BUILD_SENSORS_RUNTIME BUILD_GNSS_RUNTIME
+              # shellcheck source=/dev/null
+              source "devices/${installed_dev}/device.env"
+
+              if [[ -n "${VENDOR_BLACKLIST_MODULES:-}" ]]; then
+                sudo test -s "${merged}/usr/lib/modprobe.d/90-headless-vendor-fw.conf"
+                for mod in ${VENDOR_BLACKLIST_MODULES}; do
+                  sudo grep -Eq "^blacklist[[:space:]]+${mod}$" "${merged}/usr/lib/modprobe.d/90-headless-vendor-fw.conf"
+                done
+              fi
+
+              local accel=0 lga=0
+              case "${DEVICE_SOC:-}" in
+                gs101) accel=1 ;;
+                lga) accel=1 lga=1 ;;
+              esac
+              for spec in "tpu:${accel}" "lm:${lga}" "vpu:${lga}" "gxp:${lga}" "camera:${accel}" "gpu:${accel}" "sensors:${accel}" "gnss:${accel}"; do
+                local rname="${spec%:*}"
+                local rvar="BUILD_${rname^^}_RUNTIME"
+                local enabled="${!rvar:-${spec#*:}}"
+                if [[ "${enabled}" == "1" ]]; then
+                  if [[ "${rname}" == "gnss" ]]; then
+                    sudo test -s "${merged}/usr/lib/headless-phone/gnss/shim/libheadless_gnss_stubs.so"
+                  else
+                    sudo test -x "${merged}/usr/lib/headless-phone/${rname}/headless-${rname}-worker"
+                  fi
+                fi
+              done
+
+              if [[ -n "${AUDIOREACH_TPLG_BUILD:-}" ]]; then
+                local tplg_rel="${AUDIOREACH_TPLG_BUILD%%=*}"
+                sudo test -s "${merged}/usr/lib/firmware/${tplg_rel}"
+              fi
+
+              local enable_svcs=()
+              if [[ "${distro}" == "debian" ]]; then
+                for svc in ${DEBIAN_ENABLE_SERVICES:-}; do enable_svcs+=("${svc}"); done
+              else
+                if [[ -f "devices/${installed_dev}/arch/services.txt" ]]; then
+                  while IFS= read -r line; do
+                    line="${line%%#*}"
+                    line="$(printf '%s' "${line}" | xargs || true)"
+                    [[ -n "${line}" ]] && enable_svcs+=("${line}")
+                  done < "devices/${installed_dev}/arch/services.txt"
+                fi
+                for svc in ${ARCH_ENABLE_SERVICES:-}; do enable_svcs+=("${svc}"); done
+              fi
+              for svc in "${enable_svcs[@]}"; do
+                local st
+                st="$(sudo chroot "${merged}" systemctl is-enabled "${svc}" 2>/dev/null | head -n1 || true)"
+                if [[ "${st}" != "enabled" && "${st}" != "static" ]]; then
+                  echo "ERROR: expected ${svc} persistently enabled for ${installed_dev} (${distro}), got '${st}'" >&2
+                  exit 1
+                fi
+              done
+              for svc in ${DISABLE_SERVICES:-}; do
+                local st
+                st="$(sudo chroot "${merged}" systemctl is-enabled "${svc}" 2>/dev/null | head -n1 || true)"
+                case "${st}" in
+                  disabled|masked|indirect|static|not-found) ;;
+                  *)
+                    echo "ERROR: expected ${svc} disabled for ${installed_dev} (${distro}), got '${st}'" >&2
+                    exit 1
+                    ;;
+                esac
+              done
+            )
+
+            for devnode in urandom random zero null; do
+              sudo umount "${merged}/dev/${devnode}"
+            done
+            sudo umount "${merged}/dev"
+            sudo umount "${merged}/proc"
+            sudo umount "${merged}"
+            sudo rm -rf "${upper}" "${owork}" "${merged}"
+          }
+
+          checked=0
+          if [[ "${RUN_DEBIAN_BUILD:-false}" == "true" ]]; then
+            test -s verify-artifacts/base-rootfs-debian/base-rootfs-debian.simg.zst
+            zstd -d -f -q verify-artifacts/base-rootfs-debian/base-rootfs-debian.simg.zst -o "${WORK}/base-debian.simg"
+            simg2img "${WORK}/base-debian.simg" "${WORK}/base-debian.ext4"
+            rm -f "${WORK}/base-debian.simg"
+            mkdir -p "${WORK}/base-debian-mnt"
+            sudo mount -o loop,ro "${WORK}/base-debian.ext4" "${WORK}/base-debian-mnt"
+            deb_bundles=(verify-artifacts/device-pkgs-*/headless-phone-device-pkgs-*-debian.tar)
+            test "${#deb_bundles[@]}" -gt 0
+            for btar in "${deb_bundles[@]}"; do
+              bname="$(basename "${btar}" .tar)"
+              run_compose_check debian "${WORK}/base-debian-mnt" "${btar}" "${bname}"
+              checked=$((checked + 1))
+            done
+            sudo umount "${WORK}/base-debian-mnt"
+            rm -f "${WORK}/base-debian.ext4"
+          fi
+
+          if [[ "${RUN_ARCH_BUILD:-false}" == "true" ]]; then
+            test -s verify-artifacts/base-rootfs-arch/base-rootfs-arch.simg.zst
+            zstd -d -f -q verify-artifacts/base-rootfs-arch/base-rootfs-arch.simg.zst -o "${WORK}/base-arch.simg"
+            simg2img "${WORK}/base-arch.simg" "${WORK}/base-arch.ext4"
+            rm -f "${WORK}/base-arch.simg"
+            mkdir -p "${WORK}/base-arch-mnt"
+            sudo mount -o loop,ro "${WORK}/base-arch.ext4" "${WORK}/base-arch-mnt"
+            # Prefer signed bundles when present (v* tags) so gpgv verification is exercised end-to-end.
+            arch_bundles=(verify-artifacts/signed-device-pkgs-arch/headless-phone-device-pkgs-*-arch.tar)
+            if [[ "${#arch_bundles[@]}" -eq 0 ]]; then
+              arch_bundles=(verify-artifacts/device-pkgs-*/headless-phone-device-pkgs-*-arch.tar)
+            fi
+            test "${#arch_bundles[@]}" -gt 0
+            for btar in "${arch_bundles[@]}"; do
+              bname="$(basename "${btar}" .tar)"
+              run_compose_check arch "${WORK}/base-arch-mnt" "${btar}" "${bname}"
+              checked=$((checked + 1))
+            done
+            sudo umount "${WORK}/base-arch-mnt"
+            rm -f "${WORK}/base-arch.ext4"
+          fi
+          test "${checked}" -gt 0
+          echo "All ${checked} composed offline firstboot-provision verification checks passed."
+
+  # Publishes verified decoupled base rootfs + per-device boot/package bundles with complete
   # corresponding sources for every shipped GPL/copyleft binary.
   release:
     name: Publish GitHub Release
-    needs: [checks, kernel, rootfs]
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: [checks, kernel, base-rootfs-debian, base-rootfs-arch, device-pkgs, sign-release-device-pkgs, verify-device-install]
+    if: >-
+      !cancelled() &&
+      github.event_name == 'push' &&
+      startsWith(github.ref, 'refs/tags/v') &&
+      needs.checks.result == 'success' &&
+      needs.kernel.result == 'success' &&
+      needs.base-rootfs-debian.result == 'success' &&
+      needs.device-pkgs.result == 'success' &&
+      needs.verify-device-install.result == 'success' &&
+      (needs.base-rootfs-arch.result == 'success' || needs.base-rootfs-arch.result == 'skipped') &&
+      (needs.sign-release-device-pkgs.result == 'success' || needs.sign-release-device-pkgs.result == 'skipped')
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     permissions:
@@ -1404,7 +1848,7 @@ jobs:
         with:
           path: release-artifacts
 
-      - name: Verify live signed APT & Pacman repositories and rootfs btop digest parity
+      - name: Verify live signed APT & Pacman repositories and base rootfs btop digest parity
         env:
           APT_REPO_URL_VAR: ${{ vars.APT_REPO_URL }}
           PACMAN_REPO_URL_VAR: ${{ vars.PACMAN_REPO_URL }}
@@ -1450,55 +1894,26 @@ jobs:
           fi
           LIVE_SHA="$(sha256sum "${LIVE_DEB}" | awk '{print $1}')"
 
+          BASE_DEB_DIR="release-artifacts/base-rootfs-debian"
+          test -d "${BASE_DEB_DIR}"
+          (cd "${BASE_DEB_DIR}" && sha256sum -c SHA256SUMS.txt)
+          DIGEST_FILE="${BASE_DEB_DIR}/btop-deb.sha256"
+          test -s "${DIGEST_FILE}"
+          BAKED_SHA="$(awk '{print $1}' "${DIGEST_FILE}")"
+          BAKED_NAME="$(awk '{print $2}' "${DIGEST_FILE}")"
+          if [[ "${BAKED_NAME}" != "btop_${BTOP_DEB_VERSION}_arm64.deb" || "${BAKED_SHA}" != "${LIVE_SHA}" ]]; then
+            echo "ERROR: base-rootfs-debian baked btop digest mismatch against live signed APT repo!" >&2
+            echo "  rootfs : ${BAKED_NAME} (${BAKED_SHA})" >&2
+            echo "  live   : btop_${BTOP_DEB_VERSION}_arm64.deb (${LIVE_SHA})" >&2
+            exit 1
+          fi
+          echo "Verified exact btop .deb SHA-256 parity for base-rootfs-debian: ${LIVE_SHA}"
+
+          # Harvest system + btop .debs from base-rootfs-debian and device + kernel .debs from device-pkgs-*
           shopt -s nullglob
-          DISTRO_LIST="$(python3 tools/distros.py list)"
-          non_default_rootfs_subdirs=()
-          while IFS= read -r d; do
-            [[ -n "${d}" && "${d}" != "debian" ]] || continue
-            non_default_rootfs_subdirs+=("$(python3 tools/distros.py field "${d}" rootfs_subdir)")
-          done <<< "${DISTRO_LIST}"
-          matches_longer_distro_subdir() {
-            local base_dir="$1" own_subdir="$2" other
-            for other in "${non_default_rootfs_subdirs[@]}"; do
-              if (( ${#other} > ${#own_subdir} )) && [[ "${base_dir}" == "${other}-"* ]]; then
-                return 0
-              fi
-            done
-            return 1
-          }
-          rootfs_dirs=(release-artifacts/rootfs-*)
-          debian_debs_dirs=()
-          for dir in "${rootfs_dirs[@]}"; do
-            [[ -d "${dir}" ]] || continue
-            base_dir="$(basename "${dir}")"
-            is_non_default=0
-            for nd_subdir in "${non_default_rootfs_subdirs[@]}"; do
-              if [[ "${base_dir}" == "${nd_subdir}-"* ]]; then
-                is_non_default=1
-                break
-              fi
-            done
-            (( is_non_default )) && continue
-            (cd "${dir}" && sha256sum -c SHA256SUMS.txt)
-            DIGEST_FILE="${dir}/btop-deb.sha256"
-            if [[ ! -s "${DIGEST_FILE}" ]]; then
-              echo "ERROR: missing ${DIGEST_FILE} in rootfs artifact" >&2
-              exit 1
-            fi
-            BAKED_SHA="$(awk '{print $1}' "${DIGEST_FILE}")"
-            BAKED_NAME="$(awk '{print $2}' "${DIGEST_FILE}")"
-            if [[ "${BAKED_NAME}" != "btop_${BTOP_DEB_VERSION}_arm64.deb" || "${BAKED_SHA}" != "${LIVE_SHA}" ]]; then
-              echo "ERROR: rootfs ${dir} baked btop digest mismatch against live signed APT repo!" >&2
-              echo "  rootfs : ${BAKED_NAME} (${BAKED_SHA})" >&2
-              echo "  live   : btop_${BTOP_DEB_VERSION}_arm64.deb (${LIVE_SHA})" >&2
-              exit 1
-            fi
-            echo "Verified exact btop .deb SHA-256 parity for ${dir}: ${LIVE_SHA}"
-            test -d "${dir}/debs"
-            debian_debs_dirs+=("${dir}/debs")
-          done
+          deb_sources=("${BASE_DEB_DIR}/debs" release-artifacts/device-pkgs-*/debs)
           bash .github/actions/scripts/stage-dedup.sh \
-            --dest-dir "${TMP_DEB_STAGE}" --pkg-glob '*.deb' -- "${debian_debs_dirs[@]}"
+            --dest-dir "${TMP_DEB_STAGE}" --pkg-glob '*.deb' -- "${deb_sources[@]}"
           echo "Validating release Debian packages (immutability & kernel module identity) against authenticated live APT repo..."
           python3 apt/build_repo.py \
             --deb-dir "${TMP_DEB_STAGE}" \
@@ -1511,60 +1926,56 @@ jobs:
             --max-kernel-versions "${APT_MAX_KERNEL_VERSIONS}" \
             --unsigned
 
-          WANT_ARCH_BTOP="headless-btop-${BTOP_UPSTREAM_VERSION}-${BTOP_ARCH_PKGREL}-aarch64.pkg.tar.zst"
-          echo "Authenticating live signed Pacman repository at ${PACMAN_URL} for ${WANT_ARCH_BTOP}..."
-          python3 pacman/build_repo.py \
-            --fetch-live-url "${PACMAN_URL}" \
-            --public-key "${PUB_KEY}" \
-            --output-dir "${TMP_PAC}" \
-            --repo-name headless-phone \
-            --arch aarch64 \
-            --retain-prior-versions 4
-          LIVE_ARCH_PKG="${TMP_PAC}/pkgs/${WANT_ARCH_BTOP}"
-          if [[ ! -s "${LIVE_ARCH_PKG}" ]]; then
-            echo "ERROR: live signed Pacman repo (${PACMAN_URL}) does not publish ${WANT_ARCH_BTOP}; run/wait for 'Package Repositories (APT & Pacman / Cloudflare R2)' before releasing." >&2
-            exit 1
-          fi
-          LIVE_ARCH_SHA="$(sha256sum "${LIVE_ARCH_PKG}" | awk '{print $1}')"
-
-          arch_pkgs_dirs=()
-          for dir in release-artifacts/rootfs-arch-*; do
-            [[ -d "${dir}" ]] || continue
-            if matches_longer_distro_subdir "$(basename "${dir}")" "rootfs-arch"; then
-              continue
-            fi
-            DIGEST_FILE="${dir}/btop-pkg.sha256"
-            if [[ ! -s "${DIGEST_FILE}" ]]; then
-              echo "ERROR: missing ${DIGEST_FILE} in Arch rootfs artifact" >&2
+          BASE_ARCH_DIR="release-artifacts/base-rootfs-arch"
+          if [[ -d "${BASE_ARCH_DIR}" ]]; then
+            WANT_ARCH_BTOP="headless-btop-${BTOP_UPSTREAM_VERSION}-${BTOP_ARCH_PKGREL}-aarch64.pkg.tar.zst"
+            echo "Authenticating live signed Pacman repository at ${PACMAN_URL} for ${WANT_ARCH_BTOP}..."
+            python3 pacman/build_repo.py \
+              --fetch-live-url "${PACMAN_URL}" \
+              --public-key "${PUB_KEY}" \
+              --output-dir "${TMP_PAC}" \
+              --repo-name headless-phone \
+              --arch aarch64 \
+              --retain-prior-versions 4
+            LIVE_ARCH_PKG="${TMP_PAC}/pkgs/${WANT_ARCH_BTOP}"
+            if [[ ! -s "${LIVE_ARCH_PKG}" ]]; then
+              echo "ERROR: live signed Pacman repo (${PACMAN_URL}) does not publish ${WANT_ARCH_BTOP}; run/wait for 'Package Repositories (APT & Pacman / Cloudflare R2)' before releasing." >&2
               exit 1
             fi
+            LIVE_ARCH_SHA="$(sha256sum "${LIVE_ARCH_PKG}" | awk '{print $1}')"
+
+            (cd "${BASE_ARCH_DIR}" && sha256sum -c SHA256SUMS.txt)
+            DIGEST_FILE="${BASE_ARCH_DIR}/btop-pkg.sha256"
+            test -s "${DIGEST_FILE}"
             BAKED_SHA="$(awk '{print $1}' "${DIGEST_FILE}")"
             BAKED_NAME="$(awk '{print $2}' "${DIGEST_FILE}")"
             if [[ "${BAKED_NAME}" != "${WANT_ARCH_BTOP}" || "${BAKED_SHA}" != "${LIVE_ARCH_SHA}" ]]; then
-              echo "ERROR: Arch rootfs ${dir} baked headless-btop digest mismatch against live signed Pacman repo!" >&2
+              echo "ERROR: base-rootfs-arch baked headless-btop digest mismatch against live signed Pacman repo!" >&2
               echo "  rootfs : ${BAKED_NAME} (${BAKED_SHA})" >&2
               echo "  live   : ${WANT_ARCH_BTOP} (${LIVE_ARCH_SHA})" >&2
               exit 1
             fi
-            echo "Verified exact headless-btop .pkg.tar.zst SHA-256 parity for ${dir}: ${LIVE_ARCH_SHA}"
-            test -d "${dir}/pkgs"
-            arch_pkgs_dirs+=("${dir}/pkgs")
-          done
-          bash .github/actions/scripts/stage-dedup.sh \
-            --dest-dir "${TMP_ARCH_STAGE}" --pkg-glob '*.pkg.tar.*' --skip-prefix 'headless-btop-' -- "${arch_pkgs_dirs[@]}"
-          echo "Validating release Arch packages (immutability & durable kernel module identity) against authenticated live Pacman repo..."
-          python3 pacman/build_repo.py \
-            --pkg-dir "${TMP_ARCH_STAGE}" \
-            --output-dir "${TMP_ARCH_DRY}" \
-            --repo-name headless-phone \
-            --arch aarch64 \
-            --public-key "${PUB_KEY}" \
-            --carry-forward-dir "${TMP_PAC}" \
-            --retain-prior-versions 4 \
-            --max-kernel-versions "${PACMAN_MAX_KERNEL_VERSIONS}" \
-            --unsigned
+            echo "Verified exact headless-btop .pkg.tar.zst SHA-256 parity for base-rootfs-arch: ${LIVE_ARCH_SHA}"
+
+            pkg_sources=("${BASE_ARCH_DIR}/pkgs" release-artifacts/device-pkgs-*/pkgs)
+            bash .github/actions/scripts/stage-dedup.sh \
+              --dest-dir "${TMP_ARCH_STAGE}" --pkg-glob '*.pkg.tar.*' --skip-prefix 'headless-btop-' -- "${pkg_sources[@]}"
+            echo "Validating release Arch packages (immutability & durable kernel module identity) against authenticated live Pacman repo..."
+            python3 pacman/build_repo.py \
+              --pkg-dir "${TMP_ARCH_STAGE}" \
+              --output-dir "${TMP_ARCH_DRY}" \
+              --repo-name headless-phone \
+              --arch aarch64 \
+              --public-key "${PUB_KEY}" \
+              --carry-forward-dir "${TMP_PAC}" \
+              --retain-prior-versions 4 \
+              --max-kernel-versions "${PACMAN_MAX_KERNEL_VERSIONS}" \
+              --unsigned
+          fi
 
       - name: Verify artifact checksums and stage release assets
+        env:
+          RUN_ARCH_BUILD: ${{ needs.checks.outputs.run_arch_build }}
         run: |
           set -euo pipefail
 
@@ -1572,144 +1983,108 @@ jobs:
           rm -rf release-dist
           mkdir -p release-dist
 
-          for dir in release-artifacts/boot-bundle-* release-artifacts/rootfs-*; do
+          for dir in release-artifacts/boot-bundle-* release-artifacts/base-rootfs-* release-artifacts/device-pkgs-* release-artifacts/signed-device-pkgs-arch; do
             [[ -d "${dir}" ]] || continue
             echo "Verifying ${dir}/SHA256SUMS.txt"
             (cd "${dir}" && sha256sum -c SHA256SUMS.txt)
           done
 
-          # Deduplicate per-device Debian deb-src archives into shared release-dist/rootfs-debian-source*.tar
-          # (< 2 GiB each) and emit updated per-device SOURCES-AND-LICENSES-rootfs-<dev>.txt notices.
-          python3 tools/dedupe_debian_sources.py \
-            --artifacts-dir release-artifacts \
-            --output-dir release-dist
+          # Verify base-rootfs-debian artifact completeness
+          BASE_DEB="release-artifacts/base-rootfs-debian"
+          test -s "${BASE_DEB}/base-rootfs-debian.simg.zst"
+          test -s "${BASE_DEB}/rootfs-debian-source.tar"
+          test -s "${BASE_DEB}/SOURCES-AND-LICENSES-rootfs-debian.txt"
 
-          debian_src_tars=(release-dist/rootfs-debian-source*.tar)
-          test "${#debian_src_tars[@]}" -gt 0
-          debian_src_sums=()
-          for idx in "${!debian_src_tars[@]}"; do
-            src_tar="${debian_src_tars[$idx]}"
-            test -s "${src_tar}"
-            src_sz="$(stat -c%s "${src_tar}")"
-            if (( src_sz >= 2000000000 )); then
-              echo "ERROR: ${src_tar} (${src_sz} bytes) exceeds GitHub 2 GiB release asset limit" >&2
-              exit 1
+          # Verify base-rootfs-arch (when Arch builds are enabled) carries full corresponding
+          # source archives (< 2 GiB each) and every released Arch device-pkgs bundle is GPG-signed.
+          BASE_ARCH="release-artifacts/base-rootfs-arch"
+          ARCH_STAGE_FILES=()
+          if [[ "${RUN_ARCH_BUILD:-true}" == "true" || -d "${BASE_ARCH}" ]]; then
+            test -d "${BASE_ARCH}"
+            test -d "${BASE_ARCH}/pkgs"
+            (cd "${BASE_ARCH}/pkgs" && sha256sum -c SHA256SUMS.txt)
+            bash "${GITHUB_WORKSPACE:-${PWD}}/.github/actions/scripts/verify-arch-release-sources.sh" \
+              --dir "${BASE_ARCH}" --device base --compressed true
+            arch_notice="${BASE_ARCH}/SOURCES-AND-LICENSES-rootfs-arch.txt"
+            if [[ -f "${BASE_ARCH}/rootfs-arch-source.tar" ]]; then
+              arch_src_tars=("${BASE_ARCH}/rootfs-arch-source.tar")
+            else
+              arch_src_tars=("${BASE_ARCH}"/rootfs-arch-source-part*.tar)
             fi
-            tar -tf "${src_tar}" >/dev/null
-            if (( idx == 0 )); then
-              tar -tf "${src_tar}" MANIFEST.json >/dev/null
-            fi
-            src_sha="$(sha256sum "${src_tar}" | awk '{print $1}')"
-            debian_src_sums+=("${src_sha}  $(basename "${src_tar}")")
-          done
-          checked_debian_notices=0
-          DISTRO_LIST="$(python3 tools/distros.py list)"
-          non_default_rootfs_subdirs=()
-          while IFS= read -r d; do
-            [[ -n "${d}" && "${d}" != "debian" ]] || continue
-            non_default_rootfs_subdirs+=("$(python3 tools/distros.py field "${d}" rootfs_subdir)")
-          done <<< "${DISTRO_LIST}"
-          matches_longer_distro_subdir() {
-            local base_dir="$1" own_subdir="$2" other
-            for other in "${non_default_rootfs_subdirs[@]}"; do
-              if (( ${#other} > ${#own_subdir} )) && [[ "${base_dir}" == "${other}-"* ]]; then
-                return 0
-              fi
-            done
-            return 1
-          }
-          for dir in release-artifacts/rootfs-*; do
-            [[ -d "${dir}" ]] || continue
-            base_dir="$(basename "${dir}")"
-            is_non_default=0
-            for nd_subdir in "${non_default_rootfs_subdirs[@]}"; do
-              if [[ "${base_dir}" == "${nd_subdir}-"* ]]; then
-                is_non_default=1
-                break
-              fi
-            done
-            (( is_non_default )) && continue
-            dev="${dir##*/rootfs-}"
-            notice="release-dist/SOURCES-AND-LICENSES-rootfs-${dev}.txt"
-            test -s "${notice}"
-            if grep -Fq "rootfs-debian-source-${dev}.tar" "${notice}"; then
-              echo "ERROR: ${notice} still references per-device rootfs-debian-source-${dev}.tar" >&2
-              exit 1
-            fi
-            for sum_entry in "${debian_src_sums[@]}"; do
-              grep -Fq "${sum_entry}" "${notice}"
-            done
-            checked_debian_notices=$((checked_debian_notices + 1))
-          done
-          test "${checked_debian_notices}" -gt 0
 
-          # Verify every non-default distro artifact (e.g. Arch Linux ARM) carries full
-          # corresponding source archives (< 2 GiB each) and matching license notices.
-          non_default_rootfs_src_tars=()
-          non_default_rootfs_license_docs=()
-          while IFS= read -r d; do
-            [[ -n "${d}" && "${d}" != "debian" ]] || continue
-            nd_subdir="$(python3 tools/distros.py field "${d}" rootfs_subdir)"
-            nd_suffix="$(python3 tools/distros.py field "${d}" image_suffix)"
-            nd_dirs=()
-            for cand in release-artifacts/"${nd_subdir}"-*; do
-              [[ -d "${cand}" ]] || continue
-              if matches_longer_distro_subdir "$(basename "${cand}")" "${nd_subdir}"; then
-                continue
-              fi
-              nd_dirs+=("${cand}")
+            signed_arch_bundles=(release-artifacts/signed-device-pkgs-arch/headless-phone-device-pkgs-*-arch.tar)
+            test "${#signed_arch_bundles[@]}" -gt 0
+            for atar in "${signed_arch_bundles[@]}"; do
+              python3 - "${atar}" <<'PY'
+          import hashlib, json, re, sys, tarfile
+
+          tar_path = sys.argv[1]
+          entries = {}
+          with tarfile.open(tar_path, "r") as tf:
+              for member in tf.getmembers():
+                  if member.name in (".", "./"):
+                      continue
+                  norm = member.name[2:] if member.name.startswith("./") else member.name
+                  if not member.isfile() or "/" in norm or norm in ("", ".", ".."):
+                      raise SystemExit(f"ERROR: unsafe or non-regular member {member.name!r} in {tar_path}")
+                  if norm in entries:
+                      raise SystemExit(f"ERROR: duplicate member {norm!r} in {tar_path}")
+                  fp = tf.extractfile(member)
+                  if fp is None:
+                      raise SystemExit(f"ERROR: unreadable member {member.name!r} in {tar_path}")
+                  entries[norm] = fp.read()
+
+          if "manifest.json" not in entries or "SHA256SUMS.txt" not in entries:
+              raise SystemExit(f"ERROR: {tar_path} missing manifest.json or SHA256SUMS.txt")
+          m = json.loads(entries["manifest.json"].decode("utf-8"))
+          if not m.get("signed"):
+              raise SystemExit(f"ERROR: release Arch bundle {tar_path} is not GPG-signed (signed != true)")
+          if "manifest.json.sig" not in entries:
+              raise SystemExit(f"ERROR: release Arch bundle {tar_path} missing manifest.json.sig")
+          pkgs = m.get("packages") or []
+          if not pkgs:
+              raise SystemExit(f"ERROR: release Arch bundle {tar_path} has no packages in manifest.json")
+          for p in pkgs:
+              fname = p.get("filename", "")
+              if fname not in entries or f"{fname}.sig" not in entries:
+                  raise SystemExit(f"ERROR: release Arch bundle {tar_path} missing {fname!r} or {fname + '.sig'!r}")
+          sums = {}
+          for ln in entries["SHA256SUMS.txt"].decode("utf-8").splitlines():
+              if not ln.strip():
+                  continue
+              mm = re.match(r"^([0-9a-fA-F]{64})  ([^\r\n/\\]+)$", ln)
+              if not mm:
+                  raise SystemExit(f"ERROR: malformed SHA256SUMS.txt line in {tar_path}: {ln!r}")
+              sums[mm.group(2)] = mm.group(1).lower()
+          expected_names = set(entries) - {"SHA256SUMS.txt"}
+          if set(sums) != expected_names:
+              raise SystemExit(f"ERROR: SHA256SUMS.txt file set mismatch in {tar_path}")
+          for name, digest in sums.items():
+              if hashlib.sha256(entries[name]).hexdigest() != digest:
+                  raise SystemExit(f"ERROR: SHA-256 mismatch for {name!r} in {tar_path}")
+          PY
             done
-            if [[ "${d}" == "arch" ]]; then
-              test "${#nd_dirs[@]}" -gt 0
-            fi
-            for dir in "${nd_dirs[@]}"; do
-              dev="${dir##*/${nd_subdir}-}"
-              notice="${dir}/SOURCES-AND-LICENSES-rootfs-${dev}${nd_suffix}.txt"
-              dev_src_tars=("${dir}"/rootfs-"${d}"-source-"${dev}"*.tar)
-              if [[ "${d}" == "arch" ]]; then
-                test -d "${dir}/pkgs"
-                (cd "${dir}/pkgs" && sha256sum -c SHA256SUMS.txt)
-                bash "${GITHUB_WORKSPACE:-${PWD}}/.github/actions/scripts/verify-arch-release-sources.sh" \
-                  --dir "${dir}" --device "${dev}" --compressed true
-              else
-                test -s "${dir}/userdata-${dev}${nd_suffix}.simg.zst"
-                test ! -e "${dir}/headless-phone-system-${dev}${nd_suffix}.tar.zst"
-                test -s "${notice}"
-                if grep -Fq 'LOCAL DEVELOPMENT ONLY' "${notice}"; then
-                  echo "ERROR: ${notice} is a local-only build without upstream corresponding sources" >&2
-                  exit 1
-                fi
-                test "${#dev_src_tars[@]}" -gt 0
-                for src_tar in "${dev_src_tars[@]}"; do
-                  test -s "${src_tar}"
-                  src_sz="$(stat -c%s "${src_tar}")"
-                  if (( src_sz >= 2000000000 )); then
-                    echo "ERROR: ${src_tar} (${src_sz} bytes) exceeds GitHub 2 GiB release asset limit" >&2
-                    exit 1
-                  fi
-                  src_sha="$(sha256sum "${src_tar}" | awk '{print $1}')"
-                  grep -Fq "${src_sha}  $(basename "${src_tar}")" "${notice}"
-                done
-              fi
-              non_default_rootfs_src_tars+=("${dev_src_tars[@]}")
-              non_default_rootfs_license_docs+=("${notice}")
-            done
-          done <<< "${DISTRO_LIST}"
+            ARCH_STAGE_FILES+=(
+              "${BASE_ARCH}/base-rootfs-arch.simg.zst"
+              "${arch_src_tars[@]}"
+              "${arch_notice}"
+              "${signed_arch_bundles[@]}"
+            )
+          fi
 
           boot_tars=(release-artifacts/boot-bundle-*/headless-phone-boot-*.tar.zst)
           kernel_src_tars=(release-artifacts/boot-bundle-*/kernel-source-*.tar.zst)
           bb_src_tars=(release-artifacts/boot-bundle-*/busybox-source-*.tar.zst)
           e2fsck_src_tars=(release-artifacts/boot-bundle-*/e2fsprogs-source-*.tar.zst)
           boot_license_docs=(release-artifacts/boot-bundle-*/SOURCES-AND-LICENSES*.txt)
-          rootfs_imgs=(release-artifacts/rootfs-*/userdata-*.simg.zst)
+          deb_device_bundles=(release-artifacts/device-pkgs-*/headless-phone-device-pkgs-*-debian.tar)
+          tplg_src_tars=(release-artifacts/device-pkgs-*/audioreach-topology-source-*.tar.zst)
           test "${#boot_tars[@]}" -gt 0
           test "${#kernel_src_tars[@]}" -gt 0
           test "${#bb_src_tars[@]}" -gt 0
           test "${#e2fsck_src_tars[@]}" -gt 0
           test "${#boot_license_docs[@]}" -gt 0
-          test "${#rootfs_imgs[@]}" -gt 0
-          test "${#non_default_rootfs_src_tars[@]}" -gt 0
-          test "${#non_default_rootfs_license_docs[@]}" -gt 0
+          test "${#deb_device_bundles[@]}" -gt 0
 
           # Move assets into release-dist/ on the same filesystem (0 extra disk bytes).
           mv \
@@ -1718,21 +2093,17 @@ jobs:
             "${bb_src_tars[@]}" \
             "${e2fsck_src_tars[@]}" \
             "${boot_license_docs[@]}" \
-            "${rootfs_imgs[@]}" \
-            "${non_default_rootfs_src_tars[@]}" \
-            "${non_default_rootfs_license_docs[@]}" \
+            "${BASE_DEB}/base-rootfs-debian.simg.zst" \
+            "${BASE_DEB}/rootfs-debian-source.tar" \
+            "${BASE_DEB}/SOURCES-AND-LICENSES-rootfs-debian.txt" \
+            "${deb_device_bundles[@]}" \
+            "${tplg_src_tars[@]}" \
+            "${ARCH_STAGE_FILES[@]}" \
             release-dist/
           (
             cd release-dist
-            LC_ALL=C sha256sum \
-              headless-phone-boot-*.tar.zst \
-              kernel-source-*.tar.zst \
-              busybox-source-*.tar.zst \
-              e2fsprogs-source-*.tar.zst \
-              userdata-*.simg.zst \
-              rootfs-*-source*.tar \
-              SOURCES-AND-LICENSES*.txt \
-              > SHA256SUMS.txt
+            mapfile -t dist_files < <(find . -maxdepth 1 -type f ! -name 'SHA256SUMS.txt' -printf '%f\n' | LC_ALL=C sort)
+            LC_ALL=C sha256sum "${dist_files[@]}" > SHA256SUMS.txt
             sha256sum -c SHA256SUMS.txt >/dev/null
           )
 
@@ -1826,17 +2197,23 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Download Debian release package artifacts
+      - name: Download Debian base package artifact (system + btop .debs)
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          path: release-debs
-          pattern: debs-*
+          path: release-artifacts/base-rootfs-debian/debs
+          name: base-debs-debian
+
+      - name: Download device package artifacts (device + kernel .debs)
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: release-artifacts
+          pattern: device-pkgs-*
 
       - name: Deduplicate release .debs across devices
         run: |
           set -euo pipefail
           shopt -s nullglob
-          deb_dirs=(release-debs/debs-*)
+          deb_dirs=(release-artifacts/base-rootfs-debian/debs release-artifacts/device-pkgs-*/debs)
           bash .github/actions/scripts/stage-dedup.sh \
             --dest-dir "${RUNNER_TEMP}/release-debs" --pkg-glob '*.deb' -- "${deb_dirs[@]}"
 
@@ -1874,17 +2251,23 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Download Arch release package artifacts
+      - name: Download Arch base package artifact (system .pkg.tar.zst)
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          path: release-arch-pkgs
-          pattern: arch-pkgs-*
+          path: release-arch-artifacts/base-rootfs-arch/pkgs
+          name: base-arch-pkgs
+
+      - name: Download device package artifacts (device + kernel .pkg.tar.zst)
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: release-arch-artifacts
+          pattern: device-pkgs-*
 
       - name: Deduplicate release Arch packages across devices
         run: |
           set -euo pipefail
           shopt -s nullglob
-          pkg_dirs=(release-arch-pkgs/arch-pkgs-*)
+          pkg_dirs=(release-arch-artifacts/base-rootfs-arch/pkgs release-arch-artifacts/device-pkgs-*/pkgs)
           bash .github/actions/scripts/stage-dedup.sh \
             --dest-dir "${RUNNER_TEMP}/release-arch-pkgs" \
             --pkg-glob '*.pkg.tar.*' \

@@ -486,9 +486,17 @@ def classify_ci_workflow_diff_by_distro(
             else:
                 for d in reg.order:
                     distro_all[d] = True
+        elif sec == "base-rootfs-debian":
+            distro_all[reg.default_distro] = True
+        elif sec == "base-rootfs-arch":
+            if "arch" in distro_all:
+                distro_all["arch"] = True
+        elif sec in ("device-pkgs", "device-pkgs-verify", "verify-device-install"):
+            for d in reg.order:
+                distro_all[d] = True
         elif sec in distro_job_map:
             distro_all[distro_job_map[sec]] = True
-        elif sec in ("release", "checks") or sec.startswith("publish-release-"):
+        elif sec in ("sign-release-device-pkgs", "release", "checks") or sec.startswith("publish-release-"):
             pass
         else:
             # `<top>`, `kernel`, `checks:plan`, or any unrecognized job fails closed.
@@ -785,6 +793,10 @@ def classify_changed_files_by_distro(
                 continue
 
         # 7. CI workflow and composite actions
+        if path.startswith(".github/actions/build-device-pkgs/"):
+            mark_all_verified_distros()
+            add_reason(".github/actions/build-device-pkgs/: device-pkgs-only (0 kernels)")
+            continue
         if path.startswith(".github/actions/"):
             matched_distro_action = False
             for d in reg.order:
@@ -945,12 +957,20 @@ def _format_plan_result(
     normalized = {d: list(distro_devices.get(d, [])) for d in registry.order}
     run_distro_builds = {d: bool(normalized[d]) for d in registry.order}
     rootfs_matrix = build_rootfs_matrix(normalized, registry=registry)
+    device_pkgs_devices: list[str] = []
+    seen_dpkgs: set[str] = set()
+    for d in registry.order:
+        for dev in normalized[d]:
+            if dev not in seen_dpkgs:
+                seen_dpkgs.add(dev)
+                device_pkgs_devices.append(dev)
     return {
         "kernel_devices": list(kernel_devices),
         "distro_devices": normalized,
         "rootfs_matrix": rootfs_matrix,
         "rootfs_devices": normalized.get(registry.default_distro, []),
         "arch_devices": normalized.get("arch", []),
+        "device_pkgs_devices": device_pkgs_devices,
         "run_build": bool(kernel_devices),
         "run_rootfs_build": bool(rootfs_matrix),
         "run_distro_builds": run_distro_builds,

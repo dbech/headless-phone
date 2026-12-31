@@ -42,6 +42,17 @@ export function finalizeBootBundle(
   const buildInfoText = buildInfoRaw ? decoder.decode(buildInfoRaw) : undefined;
   const bootManifestRaw = extracted.get("boot-manifest.json");
   const bootManifestText = bootManifestRaw ? decoder.decode(bootManifestRaw) : undefined;
+  let kernelRelease: string | undefined;
+  if (bootManifestText) {
+    try {
+      const parsed = JSON.parse(bootManifestText) as { kernel_release?: unknown };
+      if (typeof parsed.kernel_release === "string" && parsed.kernel_release.trim()) {
+        kernelRelease = parsed.kernel_release.trim();
+      }
+    } catch {
+      // Handled by assertBootBundleDeviceMatch below
+    }
+  }
 
   if (options.expectedDevice) {
     assertBootBundleDeviceMatch(
@@ -92,6 +103,14 @@ export function finalizeBootBundle(
       assertSha256Match(`boot bundle inner ${name}`, actual, expected);
       innerSha256[name] = actual;
     }
+    if (bootManifestRaw) {
+      const expectedManifestSha = sumsMap.get("boot-manifest.json");
+      if (expectedManifestSha) {
+        assertSha256Match("boot bundle inner boot-manifest.json", sha256Hex(bootManifestRaw), expectedManifestSha);
+      } else if (kernelRelease !== undefined) {
+        throw new Error("Inner SHA256SUMS.txt is missing an entry for boot-manifest.json");
+      }
+    }
     innerVerified = true;
   } else {
     // Preserve compatibility with older local boot archives that omit inner SHA256SUMS.txt;
@@ -115,6 +134,7 @@ export function finalizeBootBundle(
       vendorKernelBootImg: payloads.vendorKernelBootImg,
       dtboImg: payloads.dtboImg,
       buildInfoText,
+      kernelRelease,
       outerSha256: options.outerSha256,
       outerVerified: Boolean(options.outerVerified),
       innerVerified,

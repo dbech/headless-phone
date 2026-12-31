@@ -1,2 +1,1 @@
-# used by wpan-tools
-libnl
+# No extra Arch packages required beyond base.txt (libnl and wpan-tools are shared).

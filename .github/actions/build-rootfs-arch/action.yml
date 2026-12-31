@@ -1,5 +1,5 @@
-name: Build and verify Arch Linux ARM rootfs
-description: Install native arm64 Arch deps, prepare modules, build Arch ext4/sparse image, verify packages/ext4, and stage artifacts.
+name: Build and verify generic Arch Linux ARM base rootfs
+description: Install native arm64 Arch deps, build generic Arch base ext4/sparse image (--base), verify packages/ext4, and stage artifacts.
 inputs:
   pacman_repo_url:
     description: 'Optional PACMAN_REPO_URL override'
@@ -40,11 +40,7 @@ runs:
           echo "Skipping Mercurial 7.2.6 venv install (verification-only run uses --mode local-only)."
         fi
 
-    - name: Verify boot bundle or prepare verification boot stub
-      id: modules
-      uses: ./.github/actions/prepare-boot-bundle
-
-    - name: Build Arch Linux ARM rootfs natively (and collect GPL sources unprivileged)
+    - name: Build generic Arch Linux ARM base rootfs natively (and collect GPL sources unprivileged)
       shell: bash
       env:
         PACMAN_REPO_URL_VAR: ${{ inputs.pacman_repo_url }}
@@ -56,7 +52,7 @@ runs:
         PACMAN_REPO_URL="${PACMAN_REPO_URL_VAR:-${PACMAN_REPO_URL_DEFAULT}}"
         PACMAN_REPO_URL="${PACMAN_REPO_URL%/}"
         HEADLESS_VERSION="git-${GITHUB_SHA:0:12}"
-        LOCAL_ARCH_SRC="${PWD}/out/${DEVICE}/local-arch-sources"
+        LOCAL_ARCH_SRC="${PWD}/out/base/local-arch-sources"
         BTOP_STAGE_TMP="$(mktemp -d /tmp/ci-live-pacman-XXXXXX)"
         trap 'rm -rf "${BTOP_STAGE_TMP}"' EXIT
         chmod 0700 "${BTOP_STAGE_TMP}"
@@ -68,24 +64,29 @@ runs:
         fi
         BTOP_PKG_PATH="$(bash "${GITHUB_ACTION_PATH}/../scripts/fetch-live-btop.sh" "${FETCH_ARGS[@]}")"
 
+        REQUIRE_SIGNED_FB="0"
+        if [[ "${GITHUB_EVENT_NAME:-}" == "push" && "${GITHUB_REF:-}" == refs/tags/v* ]]; then
+          REQUIRE_SIGNED_FB="1"
+        fi
+
         sudo env \
-          OUT_DIR="${PWD}/out/${DEVICE}" \
+          OUT_DIR="${PWD}/out/base" \
           BOOTSTRAP_MODE=root \
           INSTALL_DOCKER="${INSTALL_DOCKER}" \
           BTOP_PKG_PATH="${BTOP_PKG_PATH}" \
           PACMAN_REPO_URL="${PACMAN_REPO_URL}" \
+          REQUIRE_SIGNED_FIRSTBOOT_PKGS="${REQUIRE_SIGNED_FB}" \
           SKIP_SOURCE_COLLECTION=1 \
           LOCAL_SOURCES_OUT="${LOCAL_ARCH_SRC}" \
           GITHUB_SERVER_URL="${GITHUB_SERVER_URL:-}" \
           GITHUB_REPOSITORY="${GITHUB_REPOSITORY:-}" \
           GITHUB_SHA="${GITHUB_SHA:-}" \
           HEADLESS_VERSION="${HEADLESS_VERSION}" \
-          bash rootfs/build.sh --distro arch "${DEVICE}"
-        sudo chown -R "$(id -u):$(id -g)" "out/${DEVICE}/rootfs-arch" "${LOCAL_ARCH_SRC}"
+          bash rootfs/build.sh --distro arch --base
+        sudo chown -R "$(id -u):$(id -g)" "out/base/rootfs-arch" "${LOCAL_ARCH_SRC}"
 
         # Collect and verify upstream GPL/copyleft corresponding sources strictly unprivileged
-        # (never under sudo/root). Verification-only runs (PACKAGE_SOURCES=false) skip uploading
-        # any binary artifact and run local-only mode to keep PR runs fast.
+        # (never under sudo/root) once for the shared Arch base rootfs.
         SOURCE_MODE="local-only"
         if [[ "${PACKAGE_SOURCES:-false}" == "true" ]]; then
           SOURCE_MODE="full"
@@ -94,51 +95,48 @@ runs:
           exit 1
         fi
         python3 rootfs/arch/collect_arch_sources.py \
-          --device "${DEVICE}" \
-          --output-dir "out/${DEVICE}/rootfs-arch" \
-          --manifest "out/${DEVICE}/rootfs-arch/pacman-manifest-${DEVICE}-arch.tsv" \
+          --target base \
+          --output-dir "out/base/rootfs-arch" \
+          --manifest "out/base/rootfs-arch/pacman-manifest-arch.tsv" \
           --sources-dir "${LOCAL_ARCH_SRC}" \
           --mode "${SOURCE_MODE}" \
           --docker-enabled "${INSTALL_DOCKER}"
 
-    - name: Verify Arch packages and ext4 image
+    - name: Verify Arch base packages and ext4 image
       shell: bash
-      env:
-        MODULES_SOURCE: ${{ steps.modules.outputs.source }}
       run: |
         set -euo pipefail
         REPO_ROOT="${GITHUB_WORKSPACE:-${PWD}}"
         ACTIONS_DIR="${GITHUB_ACTION_PATH:+${GITHUB_ACTION_PATH}/..}"
         ACTIONS_DIR="${ACTIONS_DIR:-${REPO_ROOT}/.github/actions}"
-        cd "out/${DEVICE}/rootfs-arch"
-        RAW_IMG="rootfs-${DEVICE}-arch.ext4"
-        test -s "userdata-${DEVICE}-arch.simg"
-        test -s "SOURCES-AND-LICENSES-rootfs-${DEVICE}-arch.txt"
-        test -s "pacman-manifest-${DEVICE}-arch.tsv"
-        test ! -e "headless-phone-system-${DEVICE}-arch.tar.zst"
+        cd "out/base/rootfs-arch"
+        RAW_IMG="base-rootfs-arch.ext4"
+        test -s "base-rootfs-arch.simg"
+        test -s "SOURCES-AND-LICENSES-rootfs-arch.txt"
+        test -s "pacman-manifest-arch.tsv"
         if [[ "${PACKAGE_SOURCES:-false}" == "true" ]]; then
           bash "${ACTIONS_DIR}/scripts/verify-arch-release-sources.sh" \
             --dir "${PWD}" \
-            --device "${DEVICE}" \
+            --device base \
             --compressed false
         fi
-        if cut -f1 "pacman-manifest-${DEVICE}-arch.tsv" | grep -Eqx 'base-devel|gcc|meson'; then
-          echo "ERROR: build tools were left in the Arch image" >&2
+        if cut -f1 "pacman-manifest-arch.tsv" | grep -Eqx 'base-devel|gcc|meson'; then
+          echo "ERROR: build tools were left in the Arch base image" >&2
           exit 1
         fi
 
-        # Verify staged native Arch packages (system, device, versioned+meta kernel, and optional btop).
+        # Verify staged native Arch packages (system + optional btop; zero device/kernel packages).
         test -d pkgs
         (cd pkgs && sha256sum -c SHA256SUMS.txt)
         shopt -s nullglob
         sys_pkgs=(pkgs/headless-phone-system-*-any.pkg.tar.zst)
-        dev_pkgs=(pkgs/headless-phone-device-"${DEVICE}"-*-aarch64.pkg.tar.zst)
-        kern_pkgs=(pkgs/headless-phone-kernel-"${DEVICE}"-*-aarch64.pkg.tar.zst)
+        dev_pkgs=(pkgs/headless-phone-device-*.pkg.tar.zst)
+        kern_pkgs=(pkgs/headless-phone-kernel-*.pkg.tar.zst)
         shopt -u nullglob
         test "${#sys_pkgs[@]}" -eq 1
-        test "${#dev_pkgs[@]}" -eq 1
-        test "${#kern_pkgs[@]}" -ge 2
-        for pkg in "${sys_pkgs[@]}" "${dev_pkgs[@]}" "${kern_pkgs[@]}"; do
+        test "${#dev_pkgs[@]}" -eq 0
+        test "${#kern_pkgs[@]}" -eq 0
+        for pkg in "${sys_pkgs[@]}"; do
           if tar --zstd -tf "${pkg}" | grep -Eq '^(./)?(usr/sbin|usr/local)(/|$)'; then
             echo "ERROR: ${pkg} violates Arch FHS (/usr/sbin or /usr/local)" >&2
             exit 1
@@ -148,8 +146,7 @@ runs:
         bash "${ACTIONS_DIR}/scripts/verify-rootfs-image.sh" \
           --distro arch \
           --raw-img "${RAW_IMG}" \
-          --device "${DEVICE}" \
-          --modules-source "${MODULES_SOURCE:-fresh-kernel-build}" \
+          --base \
           --repo-root "${REPO_ROOT}"
 
         image_stat() {
@@ -159,6 +156,9 @@ runs:
         check_file() {
           image_stat "$1" | grep -Eq "Type:[[:space:]]+regular[[:space:]]+Mode:[[:space:]]+$2([[:space:]]|$)"
         }
+        for tool in iwpan rmtfs tqftpserv pd-mapper; do
+          check_file "/usr/bin/${tool}" 0755
+        done
         for cfg in /etc/pacman.d/headless-phone.conf /usr/share/pacman/keyrings/headless-phone.gpg \
             /usr/share/pacman/keyrings/headless-phone-trusted; do
           check_file "${cfg}" 0644
@@ -171,33 +171,18 @@ runs:
           check_file /usr/bin/btop 0755
         fi
 
-        DEVICE_UNITS=()
-        case "${DEVICE}" in
-          raven)
-            check_file /usr/bin/iwpan 0755
-            for file in tpu/headless-tpu-worker camera/headless-camera-worker \
-                gpu/headless-gpu-worker sensors/headless-sensors-worker \
-                gnss/shim/libheadless_gnss_stubs.so; do
-              check_file "/usr/lib/headless-phone/${file}" 0755
-            done
-            for subsys in tpu camera gpu sensors gnss; do
-              image_stat "/usr/local/lib/headless-${subsys}" | grep -Eq 'Type:[[:space:]]+symlink'
-            done
-            ;;
-          flame)
-            for tool in rmtfs tqftpserv pd-mapper; do
-              check_file "/usr/bin/${tool}" 0755
-              DEVICE_UNITS+=("${tool}.service")
-            done
-            ;;
-        esac
-
-        # The two early-boot units declare WantedBy=sysinit.target.
-        for unit in NetworkManager.service sshd.service pacman-init.service mark-boot-ok.service "${DEVICE_UNITS[@]}"; do
+        for unit in NetworkManager.service sshd.service pacman-init.service mark-boot-ok.service firstboot-activate-services.service; do
           image_stat "/etc/systemd/system/multi-user.target.wants/${unit}" | grep -Eq 'Type:[[:space:]]+symlink'
         done
-        for unit in mount-vendor.service firstboot-setup.service; do
+        for unit in firstboot-provision.service mount-vendor.service firstboot-setup.service; do
           image_stat "/etc/systemd/system/sysinit.target.wants/${unit}" | grep -Eq 'Type:[[:space:]]+symlink'
+        done
+        # Qualcomm daemons must remain disabled in the generic Arch base image (enabled by device pkg install).
+        for qsvc in rmtfs.service tqftpserv.service pd-mapper.service; do
+          if image_stat "/etc/systemd/system/multi-user.target.wants/${qsvc}" | grep -Eq 'Type:[[:space:]]+'; then
+            echo "ERROR: ${qsvc} must remain disabled in generic Arch base rootfs" >&2
+            exit 1
+          fi
         done
         for retired_svc in apt-repo-sync.service pacman-repo-sync.service; do
           for dir in /usr/lib/systemd/system /etc/systemd/system /etc/systemd/system/multi-user.target.wants; do
@@ -208,22 +193,26 @@ runs:
           done
         done
 
-    - name: Compress sparse Arch rootfs and stage build artifacts
+    - name: Compress sparse Arch base rootfs and stage build artifacts
       shell: bash
       run: |
         set -euo pipefail
         shopt -s nullglob
-        DEST="${PWD}/out/ci/rootfs-arch-${DEVICE}"
+        DEST="${PWD}/out/ci/base-rootfs-arch"
         rm -rf "${DEST}"
         mkdir -p "${DEST}"
-        cd "out/${DEVICE}/rootfs-arch"
+        cd "out/base/rootfs-arch"
         if [[ "${PACKAGE_SOURCES:-false}" == "true" ]]; then
           mkdir -p "${DEST}/pkgs"
-          arch_src_tars=(rootfs-arch-source-"${DEVICE}"*.tar)
+          if [[ -f rootfs-arch-source.tar ]]; then
+            arch_src_tars=(rootfs-arch-source.tar)
+          else
+            arch_src_tars=(rootfs-arch-source-part*.tar)
+          fi
           test "${#arch_src_tars[@]}" -gt 0
-          zstd -T0 -c "userdata-${DEVICE}-arch.simg" > "${DEST}/userdata-${DEVICE}-arch.simg.zst"
-          cp "SOURCES-AND-LICENSES-rootfs-${DEVICE}-arch.txt" \
-             "pacman-manifest-${DEVICE}-arch.tsv" \
+          zstd -T0 -c "base-rootfs-arch.simg" > "${DEST}/base-rootfs-arch.simg.zst"
+          cp "SOURCES-AND-LICENSES-rootfs-arch.txt" \
+             "pacman-manifest-arch.tsv" \
              "${arch_src_tars[@]}" "${DEST}/"
           cp -a pkgs/*.pkg.tar.* pkgs/SHA256SUMS.txt "${DEST}/pkgs/"
           if [[ -f "btop-pkg.sha256" ]]; then
@@ -233,14 +222,14 @@ runs:
           mapfile -t top_files < <(find . -maxdepth 1 -type f ! -name SHA256SUMS.txt -printf '%f\n' | LC_ALL=C sort)
           LC_ALL=C sha256sum "${top_files[@]}" > SHA256SUMS.txt
           {
-            echo "### Arch Linux ARM rootfs (${DEVICE})"
+            echo "### Generic Arch Linux ARM Base Rootfs (\`base-rootfs-arch\`)"
             echo "Docker enabled = ${INSTALL_DOCKER}. Full GPL/copyleft corresponding source packaged (${#arch_src_tars[@]} archive(s))."
             echo
             sed 's/^/    /' SHA256SUMS.txt
           } >> "${GITHUB_STEP_SUMMARY}"
         else
           {
-            echo "### Arch Linux ARM rootfs (${DEVICE})"
+            echo "### Generic Arch Linux ARM Base Rootfs (\`base-rootfs-arch\`)"
             echo "Docker enabled = ${INSTALL_DOCKER}. Verification-only CI run (downloadable artifacts and full upstream GPL archives are uploaded on \`v*\` tags & \`workflow_dispatch\`)."
           } >> "${GITHUB_STEP_SUMMARY}"
         fi

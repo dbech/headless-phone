@@ -16,12 +16,14 @@ import { Aside, Steps, Tabs, TabItem } from '@astrojs/starlight/components';
 
 ## 1. Download & Unpack Release Artifacts
 
-Every GitHub Release publishes:
+Every decoupled GitHub Release publishes:
 
 - `headless-phone-boot-<device>.tar.zst` — matched Android boot images (`boot.img` + `dtbo.img` Header v2 with AVB hash footers on Pixel 4 `flame`; `boot.img`, `vendor_boot.img`, `dtbo.img` Header v4 on GS101 `raven`/`oriole` and `pdx223`; plus `init_boot.img` and `vendor_kernel_boot.img` on 5-partition Tensor G5 `rango`), `boot-manifest.json`, `modules-*.tar.zst`, `kernel.config`, and `SOURCES-AND-LICENSES.txt`
-- `userdata-<device>.simg.zst` — Zstandard-compressed Android sparse ext4 Debian 13 + Docker rootfs
-- `headless-phone-system-<device>.tar.zst` *(releases built with [PR #3](https://github.com/dbech/headless-phone/pull/3) / post-`v0.2.0`)* — on-device OTA system overlay bundle (used later by [`os-upgrade`](/operations/ota-updates/))
+- `base-rootfs-debian.simg.zst` (or `base-rootfs-arch.simg.zst` on Arch-verified devices) — shared generic Zstandard-compressed Android sparse ext4 rootfs + Docker + `headless-phone-system` + `btop`
+- `headless-phone-device-pkgs-<device>-<distro>.tar` — small per-device hardware & kernel package bundle staged offline into `/var/lib/headless-phone/firstboot-pkgs/` by `tools/flash.py --device-pkgs` (and installed automatically before `systemd-udevd` on first boot)
 - Combined `SHA256SUMS.txt` (GitHub Actions CI artifacts instead place a separate `SHA256SUMS.txt` inside each artifact folder)
+
+*(Legacy `<= v0.8.x` releases instead shipped monolithic `userdata-<device>[-arch].simg.zst` images; `tools/flash.py` continues to support both formats.)*
 
 ```bash
 # Verify SHA-256 checksums of downloaded release assets
@@ -30,15 +32,9 @@ sha256sum -c --ignore-missing SHA256SUMS.txt
 # Extract matched boot images
 mkdir -p boot-raven
 tar --zstd -xf headless-phone-boot-raven.tar.zst -C boot-raven/
-
-# Decompress sparse userdata image (flashable directly for zero-config wired DHCP)
-zstd -d userdata-raven.simg.zst
-
-# Only needed when injecting flash-time cloud-init config (Options B & C below):
-simg2img userdata-raven.simg rootfs-raven.ext4
 ```
 
-*(If you built locally with `kernel/build.sh`, `initramfs/build.sh`, and `rootfs/build.sh`, substitute `out/<device>/boot` and `out/<device>/rootfs/rootfs-<device>.ext4` — for example `out/raven/...`, `out/flame/...`, `out/rango/...`, or `out/pdx223/...`. On Pixel 4 `flame`, `tools/flash.py` automatically flashes Header v2 `boot` + `dtbo` with verified AVB v1.0 hash footers and omits `vendor_boot`/`init_boot`. On Pixel 10 Pro Fold `rango`, `tools/flash.py` automatically flashes all 5 Header v4 partitions — `boot`, `init_boot`, `vendor_boot`, `vendor_kernel_boot`, `dtbo` — plus the 31.3 GiB conventional non-zoned `userdata` partition, leaving the separate 427.5 GiB `host-managed` ZUFS `/dev/sde` untouched.)*
+*(When passing `--device-pkgs`, `tools/flash.py` automatically decompresses `base-rootfs-<distro>.simg.zst`, unpacks the sparse image, stages and SHA-256 read-back verifies the device packages + optional `cloud-init` seed, and repacks to sparse `.simg` before flashing. If you built a monolithic local rootfs with `rootfs/build.sh <device>`, omit `--device-pkgs` and pass `--userdata out/<device>/rootfs/userdata-<device>.simg` or `rootfs-<device>.ext4`. On Pixel 4 `flame`, `tools/flash.py` automatically flashes Header v2 `boot` + `dtbo` with verified AVB v1.0 hash footers and omits `vendor_boot`/`init_boot`. On Pixel 10 Pro Fold `rango`, `tools/flash.py` automatically flashes all 5 Header v4 partitions — `boot`, `init_boot`, `vendor_boot`, `vendor_kernel_boot`, `dtbo` — plus the 31.3 GiB conventional non-zoned `userdata` partition, leaving the separate 427.5 GiB `host-managed` ZUFS `/dev/sde` untouched.)*
 
 ## 2. Choose Your Inactive Slot & Flash with `tools/flash.py`
 
@@ -70,21 +66,23 @@ Always preview your plan with `--dry-run` before writing.
 
 <Tabs>
   <TabItem label="Option A: Zero-Config Wired DHCP">
-    Plug the phone into a USB-C Ethernet adapter or PD dock after flashing. You can flash the decompressed sparse `.simg` directly without converting to raw `.ext4` (replace `<inactive-slot>` with `a` or `b` from `fastboot getvar current-slot`):
+    Plug the phone into a USB-C Ethernet adapter or PD dock after flashing (replace `<inactive-slot>` with `a` or `b` from `fastboot getvar current-slot`):
 
     ```bash
     # Preview first
     python tools/flash.py \
       --boot-dir boot-raven \
       --slot <inactive-slot> \
-      --userdata userdata-raven.simg \
+      --userdata base-rootfs-debian.simg.zst \
+      --device-pkgs headless-phone-device-pkgs-raven-debian.tar \
       --dry-run
 
     # Flash and reboot
     python tools/flash.py \
       --boot-dir boot-raven \
       --slot <inactive-slot> \
-      --userdata userdata-raven.simg \
+      --userdata base-rootfs-debian.simg.zst \
+      --device-pkgs headless-phone-device-pkgs-raven-debian.tar \
       --reboot
     ```
 
@@ -92,13 +90,14 @@ Always preview your plan with `--dry-run` before writing.
   </TabItem>
 
   <TabItem label="Option B: Wi-Fi + SSH Key">
-    Injects a pre-first-boot NoCloud seed into raw `.ext4` (keeps password fallback enabled):
+    Stages device packages and injects a pre-first-boot NoCloud seed in a single pass (keeps password fallback enabled):
 
     ```bash
     python tools/flash.py \
       --boot-dir boot-raven \
       --slot <inactive-slot> \
-      --userdata rootfs-raven.ext4 \
+      --userdata base-rootfs-debian.simg.zst \
+      --device-pkgs headless-phone-device-pkgs-raven-debian.tar \
       --hostname pixel-node1 \
       --wifi-ssid "YourNetwork" \
       --wifi-psk "YourPassphrase" \
@@ -114,7 +113,8 @@ Always preview your plan with `--dry-run` before writing.
     python tools/flash.py \
       --boot-dir boot-raven \
       --slot <inactive-slot> \
-      --userdata rootfs-raven.ext4 \
+      --userdata base-rootfs-debian.simg.zst \
+      --device-pkgs headless-phone-device-pkgs-raven-debian.tar \
       --hostname pixel-node1 \
       --wifi-ssid "YourNetwork" \
       --wifi-psk "YourPassphrase" \
@@ -131,7 +131,8 @@ Always preview your plan with `--dry-run` before writing.
     python tools/flash.py \
       --boot-dir boot-raven \
       --slot <inactive-slot> \
-      --userdata rootfs-raven.ext4 \
+      --userdata base-rootfs-debian.simg.zst \
+      --device-pkgs headless-phone-device-pkgs-raven-debian.tar \
       --config node.yaml \
       --reboot
     ```

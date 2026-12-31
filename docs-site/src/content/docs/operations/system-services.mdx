@@ -11,6 +11,8 @@ import { Aside } from '@astrojs/starlight/components';
 
 | Service | Lifecycle / Type | Enabled by Default? | Role |
 |---|---|---|---|
+| `firstboot-provision.service` | `oneshot`, `RemainAfterExit=yes` (`Before=systemd-udevd.service`, `ConditionPathExists=/var/lib/headless-phone/firstboot-pkgs/manifest.json`) | Yes | Offline first-boot installer for decoupled `generic-base` images: verifies `SHA256SUMS.txt` (plus `gpgv` detached signatures on signed Arch bundles), installs `headless-phone-device-<codename>` strictly before `headless-phone-kernel-<codename>` with `HEADLESS_SKIP_BOOT_FLASH=1`, removes staged packages on success, and records newly enabled services for activation. |
+| `firstboot-activate-services.service` | `oneshot` (`multi-user.target`, `ConditionPathExists=/run/headless-phone/firstboot-start-units`) | Yes | Starts device services newly enabled during `firstboot-provision.service` (such as `rmtfs`, `tqftpserv`, `pd-mapper`) in the live boot-1 systemd transaction. |
 | `mount-vendor.service` | `oneshot`, `RemainAfterExit=yes` (before `sysinit.target` & `cloud-init-local`) | Yes | Parses `super` LP metadata (SHA-256 verified), mounts `/dev/mapper/headless-vendor` read-only at `/vendor`, and runs `modprobe` for `VENDOR_MODULES` (`bcmdhd4389`, AoC, audio, haptics, ToF, GNSS on GS101; `google-usb-phy`, `dwc3-google`, `bcmdhd4390`, radios, accelerators, optics, `hall_sensor` on Tensor G5 `rango`). |
 | `firstboot-setup.service` | `oneshot`, `RemainAfterExit=yes` (before `network-pre.target`) | Yes | Online `resize2fs` of `/`, fallback `<codename>-<serial6>` hostname if unseeded, fallback `ssh-keygen -A`. |
 | `charge-limit.service` | `oneshot`, `RemainAfterExit=yes` | Yes | Sets battery charge window (`55%–70%` default, `/etc/headless-phone/charge-limit.conf`). |
@@ -88,7 +90,8 @@ If the active slot has no populated `vendor` extents (common when stock Android 
 
 | File | Purpose | Preserved on OTA? |
 |---|---|---|
-| `/etc/headless-phone/device` & `device.conf` | Device codename, SoC, and metadata (build-generated) | Managed by OTA |
+| `/etc/headless-phone/device` & `device.conf` | Device codename, SoC, and metadata (installed by `headless-phone-device-<codename>`) | Managed by package |
+| `/etc/headless-phone/image-kind` & `system-version` | Identifies decoupled `generic-base` rootfs images and pins exact `headless-phone-system` version compatibility at flash time | Image identity (never overwritten) |
 | `/etc/headless-phone/bootctrl.conf` | `BOOTCTRL_BACKEND`, `BOOT_DEVICE`, `BOOTCTRL_ALLOW_BOOTLOADERS`, `BOOTCTRL_ALLOW_ABL_SHA256`, `BOOTCTRL_ALLOW_XBL_SHA256`, `BOOTCTRL_ALLOW_SLOT_SWITCH` | 3-way conffile protected |
 | `/etc/headless-phone/vendor.conf` | `VENDOR_MODULES` loaded after `/vendor` mounts | 3-way conffile protected |
 | `/etc/headless-phone/charge-limit.conf` | Custom `CHARGE_START` / `CHARGE_STOP` battery thresholds | Never overwritten (denylisted) |

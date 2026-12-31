@@ -5,7 +5,7 @@
 # implements its own builder under rootfs/<distro>/build.sh.
 #
 # Usage:
-#   rootfs/build.sh [--distro <name>] <device>
+#   rootfs/build.sh [--distro <name>] (--base | <device>)
 #
 # Environment variables:
 #   DISTRO         Target rootfs distro (default: debian)
@@ -238,16 +238,18 @@ usage() {
   local distros_pipe default_distro
   distros_pipe="$(distro_registry_list | paste -sd '|' -)"
   default_distro="$(distro_registry_default)"
-  echo "Usage: rootfs/build.sh [--distro ${distros_pipe}] <device>"
-  echo "Defaults to DISTRO=${default_distro} and device raven. --distro may follow the device."
+  echo "Usage: rootfs/build.sh [--distro ${distros_pipe}] [--base | <device>]"
+  echo "Defaults to DISTRO=${default_distro} and device raven. --distro / --base may appear in any order."
 }
 
 DEFAULT_DISTRO="$(distro_registry_default)"
 DISTRO="${DISTRO-${DEFAULT_DISTRO}}"
 DEVICE=""
+BASE_MODE="0"
 while (( $# )); do
   case "$1" in
     -h|--help) usage; exit 0 ;;
+    --base) BASE_MODE="1" ;;
     --distro)
       if (( $# < 2 )); then usage >&2; exit 1; fi
       DISTRO="$2"; shift ;;
@@ -259,7 +261,13 @@ while (( $# )); do
   esac
   shift
 done
-DEVICE="${DEVICE:-raven}"
+if [[ "${BASE_MODE}" == "1" && -n "${DEVICE}" ]]; then
+  echo "ERROR: --base cannot be combined with a device codename ('${DEVICE}')" >&2
+  exit 1
+fi
+if [[ "${BASE_MODE}" == "0" ]]; then
+  DEVICE="${DEVICE:-raven}"
+fi
 
 BUILDER_REL=""
 if ! BUILDER_REL="$(distro_registry_field "${DISTRO}" builder 2>/dev/null)"; then
@@ -275,4 +283,7 @@ fi
 
 # Each distro entry point loads and validates its own profile, preserving the
 # caller's environment before distro-specific defaults can take effect.
+if [[ "${BASE_MODE}" == "1" ]]; then
+  exec bash "${BUILDER_PATH}" --base
+fi
 exec bash "${BUILDER_PATH}" "${DEVICE}"

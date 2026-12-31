@@ -1,5 +1,5 @@
 import { useEffect, useRef } from "react";
-import { formatBytes, rootfsForDistro, type ReleaseSummary } from "../api/releases";
+import { formatBytes, resolveReleaseRootfsPlan, type ReleaseSummary } from "../api/releases";
 import { describeBootctrlOrExperimentalNotice, supportsAutoBootctrlForSelection } from "../config/schema";
 import { getRequiredBootPartitionSpecs } from "../fastboot/guardrails";
 import { inspectVbmetaImage } from "../fastboot/vbmeta";
@@ -53,7 +53,7 @@ export function ImageSource({
     selection.selectedDistro
   );
   const bundle = release?.devices[device.codename] ?? null;
-  const rootfs = rootfsForDistro(bundle, selection.selectedDistro);
+  const rootfsPlan = resolveReleaseRootfsPlan(release, device.codename, selection.selectedDistro);
   const bootctrlOrExperimentalNotice = describeBootctrlOrExperimentalNotice({
     device,
     distro: selection.selectedDistro,
@@ -159,9 +159,18 @@ export function ImageSource({
             <span className="font-mono">{bundle.bootBundle.name}</span> · {formatBytes(bundle.bootBundle.size)}
           </li>
           {!selection.bootOnly &&
-            (rootfs ? (
+            (rootfsPlan?.mode === "decoupled" ? (
+              <>
+                <li>
+                  <span className="font-mono">{rootfsPlan.baseRootfs.name}</span> · {formatBytes(rootfsPlan.baseRootfs.size)}
+                </li>
+                <li>
+                  <span className="font-mono">{rootfsPlan.devicePkgs.name}</span> · {formatBytes(rootfsPlan.devicePkgs.size)}
+                </li>
+              </>
+            ) : rootfsPlan?.mode === "legacy" ? (
               <li>
-                <span className="font-mono">{rootfs.name}</span> · {formatBytes(rootfs.size)}
+                <span className="font-mono">{rootfsPlan.rootfs.name}</span> · {formatBytes(rootfsPlan.rootfs.size)}
               </li>
             ) : (
               <li className="text-warn">This release has no rootfs image for {device.codename} ({DISTRO_LABELS[selection.selectedDistro]}).</li>
@@ -323,22 +332,38 @@ function ImageOptions({
             )}
 
             {!selection.bootOnly && (
-              <FileInput
-                id="local-userdata"
-                label={
-                  <>
-                    Rootfs image <span className="font-normal text-faint">(.simg.zst, .simg or .ext4)</span>
-                  </>
-                }
-                accept=".zst,.simg,.ext4,.img"
-                file={selection.local.userdataFile}
-                onFile={(f) => setLocalFile("userdataFile", f)}
-                error={
-                  selection.local.userdataFile && !userdataFormat
-                    ? "Unrecognised extension. Use .simg.zst, .simg or .ext4."
-                    : undefined
-                }
-              />
+              <>
+                <FileInput
+                  id="local-userdata"
+                  label={
+                    <>
+                      Rootfs image <span className="font-normal text-faint">(.simg.zst, .simg or .ext4)</span>
+                    </>
+                  }
+                  accept=".zst,.simg,.ext4,.img"
+                  file={selection.local.userdataFile}
+                  onFile={(f) => setLocalFile("userdataFile", f)}
+                  error={
+                    selection.local.userdataFile && !userdataFormat
+                      ? "Unrecognised extension. Use .simg.zst, .simg or .ext4."
+                      : undefined
+                  }
+                />
+                <FileInput
+                  id="local-device-pkgs"
+                  label={
+                    <>
+                      Device packages{" "}
+                      <span className="font-normal text-faint">
+                        (optional: headless-phone-device-pkgs-{device.codename}-{selection.selectedDistro}.tar for generic base rootfs)
+                      </span>
+                    </>
+                  }
+                  accept=".tar"
+                  file={selection.local.devicePkgsFile}
+                  onFile={(f) => setLocalFile("devicePkgsFile", f)}
+                />
+              </>
             )}
           </div>
         )}

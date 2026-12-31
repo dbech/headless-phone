@@ -65,9 +65,12 @@ const NON_DEFAULT_SUFFIX_ENTRIES: ReadonlyArray<{ distro: DistroId; suffix: stri
   .filter((entry) => entry.suffix.length > 0)
   .sort((a, b) => b.suffix.length - a.suffix.length);
 const KNOWN_DISTRO_ALT = KNOWN_DISTROS.map((d) => d.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|");
-const SHARED_DISTRO_SOURCE_RE = new RegExp(`^rootfs-(${KNOWN_DISTRO_ALT})-source(?:-part\\d+)?\\.tar$`);
+const BASE_ROOTFS_RE = new RegExp(`^base-rootfs-(${KNOWN_DISTRO_ALT})\\.simg\\.zst$`);
+const DEVICE_PKGS_RE = new RegExp(`^headless-phone-device-pkgs-([a-z0-9_-]+)-(${KNOWN_DISTRO_ALT})\\.tar$`);
+const SHARED_LICENSE_RE = new RegExp(`^SOURCES-AND-LICENSES-rootfs-(${KNOWN_DISTRO_ALT})\\.txt$`);
+const SHARED_DISTRO_SOURCE_RE = new RegExp(`^rootfs-(${KNOWN_DISTRO_ALT})-source(?:-part\\d+)?\\.tar(?:\\.zst)?$`);
 const SOURCE_RE = new RegExp(
-  `^(?:kernel-source|busybox-source|e2fsprogs-source|rootfs-(?:${KNOWN_DISTRO_ALT})-source)-([a-z0-9_-]+?)(?:-part\\d+)?\\.tar(?:\\.zst)?$`
+  `^(?:kernel-source|busybox-source|e2fsprogs-source|audioreach-topology-source|rootfs-(?:${KNOWN_DISTRO_ALT})-source)-([a-z0-9_-]+?)(?:-part\\d+)?\\.tar(?:\\.zst)?$`
 );
 
 function splitDeviceAndDistro(stem: string): { codename: string; distro: DistroId } {
@@ -104,6 +107,9 @@ export function normalizeGitHubReleases(raw: GitHubRelease[]): NormalizedRelease
     if (rel.draft || !TAG_RE.test(rel.tag_name)) continue;
 
     let checksums: NormalizedAsset | null = null;
+    const baseRootfs: Partial<Record<DistroId, NormalizedAsset>> = {};
+    const sharedLicenseDocs: NormalizedAsset[] = [];
+    const sharedSourceArchives: Array<{ name: string; size: number; githubUrl: string }> = [];
     const devices: Record<string, NormalizedDeviceRelease> = {};
     const sharedDistroSources: Partial<Record<DistroId, Array<{ name: string; size: number; githubUrl: string }>>> =
       {};
@@ -117,6 +123,7 @@ export function normalizeGitHubReleases(raw: GitHubRelease[]): NormalizedRelease
           rootfsByDistro: createEmptyRootfsByDistro(),
           rootfs: null,
           archRootfs: null,
+          devicePkgs: {},
           licenseDocs: [],
           sourceArchives: [],
         };
@@ -128,6 +135,17 @@ export function normalizeGitHubReleases(raw: GitHubRelease[]): NormalizedRelease
     for (const asset of rel.assets ?? []) {
       if (asset.name === "SHA256SUMS.txt" && ASSET_RE.test(asset.name)) {
         checksums = toProxyAsset(rel.tag_name, asset);
+        continue;
+      }
+      const mBase = BASE_ROOTFS_RE.exec(asset.name);
+      if (mBase && ASSET_RE.test(asset.name)) {
+        baseRootfs[mBase[1] as DistroId] = toProxyAsset(rel.tag_name, asset);
+        continue;
+      }
+      const mDevPkgs = DEVICE_PKGS_RE.exec(asset.name);
+      if (mDevPkgs && ASSET_RE.test(asset.name)) {
+        const dev = ensureDev(mDevPkgs[1]!);
+        (dev.devicePkgs ??= {})[mDevPkgs[2] as DistroId] = toProxyAsset(rel.tag_name, asset);
         continue;
       }
       const mBoot = BOOT_RE.exec(asset.name);
@@ -145,6 +163,10 @@ export function normalizeGitHubReleases(raw: GitHubRelease[]): NormalizedRelease
         else if (distro === "arch") dev.archRootfs = proxy;
         continue;
       }
+      if (SHARED_LICENSE_RE.test(asset.name) && ASSET_RE.test(asset.name)) {
+        sharedLicenseDocs.push(toProxyAsset(rel.tag_name, asset));
+        continue;
+      }
       const mLic = LICENSE_STEM_RE.exec(asset.name);
       if (mLic && ASSET_RE.test(asset.name)) {
         const { codename } = splitDeviceAndDistro(mLic[1]!);
@@ -154,12 +176,14 @@ export function normalizeGitHubReleases(raw: GitHubRelease[]): NormalizedRelease
       const mSharedSrc = SHARED_DISTRO_SOURCE_RE.exec(asset.name);
       if (mSharedSrc) {
         const distro = mSharedSrc[1] as DistroId;
-        const list = (sharedDistroSources[distro] ??= []);
-        list.push({
+        const entry = {
           name: asset.name,
           size: asset.size,
           githubUrl: asset.browser_download_url,
-        });
+        };
+        sharedSourceArchives.push(entry);
+        const list = (sharedDistroSources[distro] ??= []);
+        list.push(entry);
         continue;
       }
       const mSrc = SOURCE_RE.exec(asset.name);
@@ -179,6 +203,7 @@ export function normalizeGitHubReleases(raw: GitHubRelease[]): NormalizedRelease
       for (const dev of Object.values(devices)) {
         const hasDistro =
           dev.rootfsByDistro[distroKey] !== null ||
+          Boolean(dev.devicePkgs?.[distroKey]) ||
           dev.licenseDocs.some((doc) => {
             const m = ROOTFS_LICENSE_STEM_RE.exec(doc.name);
             return m !== null && splitDeviceAndDistro(m[1]!).distro === distroKey;
@@ -198,6 +223,9 @@ export function normalizeGitHubReleases(raw: GitHubRelease[]): NormalizedRelease
         htmlUrl: rel.html_url,
         targetCommitish: rel.target_commitish,
         checksums,
+        baseRootfs,
+        sharedLicenseDocs,
+        sharedSourceArchives,
         devices,
       });
     }

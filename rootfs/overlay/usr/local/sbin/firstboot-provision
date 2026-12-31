@@ -1,0 +1,803 @@
+#!/usr/bin/env python3
+"""Offline early-boot package provisioner for decoupled headless-phone base images.
+
+Runs strictly BEFORE systemd-udevd.service, systemd-modules-load.service,
+mount-vendor.service, and sysinit.target whenever
+`/var/lib/headless-phone/firstboot-pkgs/manifest.json` is present.
+
+Guarantees:
+  - 0 ms no-op when no staged payload exists (boot #2+ and legacy pre-composed images).
+  - Fail-closed validation of schema, distro, running kernel release, package roles,
+    file sizes, and SHA-256 checksums before mutating package databases.
+  - On Arch, verifies detached `.pkg.tar.zst.sig` signatures via `gpgv` against
+    `/usr/share/pacman/keyrings/headless-phone.gpg` without disabling pacman's
+    signature settings.
+  - Strict install ordering: installs `extra` + `headless-phone-device-<dev>` FIRST
+    (so `/usr/lib/modprobe.d/90-headless-vendor-fw.conf` is on disk before any kernel
+    modules exist — critical for Tensor G5 `rango` `arm_smmu_v3_kvm`/`vh_sched` safety),
+    and ONLY THEN installs `headless-phone-kernel-<dev>-<kver>` + metapackage with
+    `HEADLESS_SKIP_BOOT_FLASH=1`.
+  - Crash-safe idempotency: retains `/var/lib/headless-phone/firstboot-pkgs/` until
+    package installation, audit, verification, and `sync` succeed.
+  - Two-phase service activation: writes newly enabled device services to
+    `/run/headless-phone/firstboot-start-units` so `firstboot-activate-services.service`
+    starts them in `multi-user.target` on boot #1.
+
+Zero third-party dependencies (Python 3.11+ stdlib only).
+License: AGPL-3.0-only
+"""
+
+from __future__ import annotations
+
+import argparse
+from datetime import datetime, timezone
+import hashlib
+import json
+import os
+import pathlib
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from typing import Any, Callable, Sequence
+
+LOG_PREFIX = "[firstboot-provision]"
+SCHEMA_VERSION = 1
+MIN_FREE_BYTES = 256 * 1024 * 1024  # 256 MiB minimum headroom before unpack
+
+DEVICE_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
+DISTRO_RE = re.compile(r"^(?:debian|arch)$")
+KVER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]{0,127}$")
+BASENAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+~@-]{0,199}$")
+SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+UNIT_RE = re.compile(r"^[A-Za-z0-9_.@-]+\.(?:service|socket|timer|target)$")
+ALLOWED_ROLES = frozenset({"extra", "device", "kernel-versioned", "kernel-meta"})
+REQUIRED_ROLES = frozenset({"device", "kernel-versioned", "kernel-meta"})
+
+
+class ProvisionError(RuntimeError):
+    """Fail-closed error during offline first-boot provisioning."""
+
+
+def _log(msg: str) -> None:
+    print(f"{LOG_PREFIX} {msg}", flush=True)
+
+
+def _err(msg: str) -> None:
+    print(f"{LOG_PREFIX} ERROR: {msg}", file=sys.stderr, flush=True)
+
+
+def _fsync_dir(path: pathlib.Path) -> None:
+    try:
+        fd = os.open(str(path), os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+
+
+def _atomic_write_text(dst: pathlib.Path, text: str, mode: int = 0o644) -> None:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if dst.is_symlink():
+        raise ProvisionError(f"refusing to write through symlink: {dst}")
+    tmp = dst.parent / f".{dst.name}.{os.getpid()}.tmp"
+    try:
+        with tmp.open("wb") as fh:
+            fh.write(text.encode("utf-8"))
+            fh.flush()
+            os.chmod(tmp, mode)
+            os.fsync(fh.fileno())
+        os.replace(tmp, dst)
+        _fsync_dir(dst.parent)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+def _sha256_file(path: pathlib.Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _read_regular_text(path: pathlib.Path, label: str) -> str:
+    if path.is_symlink() or not path.is_file():
+        raise ProvisionError(f"missing or non-regular {label}: {path}")
+    return path.read_text(encoding="utf-8").strip()
+
+
+def validate_manifest(
+    stage_dir: pathlib.Path,
+    *,
+    expected_distro: str,
+    running_kver: str,
+    allow_kver_mismatch: bool = False,
+) -> dict[str, Any]:
+    if stage_dir.is_symlink() or not stage_dir.is_dir():
+        raise ProvisionError(f"stage directory is not a regular directory: {stage_dir}")
+    manifest_path = stage_dir / "manifest.json"
+    if manifest_path.is_symlink() or not manifest_path.is_file():
+        raise ProvisionError(f"manifest.json missing or non-regular in {stage_dir}")
+
+    try:
+        data = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        raise ProvisionError(f"invalid manifest.json: {exc}") from exc
+    if not isinstance(data, dict):
+        raise ProvisionError("manifest.json must be a JSON object")
+
+    if data.get("schema_version") != SCHEMA_VERSION:
+        raise ProvisionError(f"unsupported manifest schema_version: {data.get('schema_version')!r}")
+
+    device = str(data.get("device") or "").strip()
+    if not DEVICE_RE.fullmatch(device):
+        raise ProvisionError(f"invalid device codename in manifest: {device!r}")
+
+    distro = str(data.get("distro") or "").strip()
+    if not DISTRO_RE.fullmatch(distro):
+        raise ProvisionError(f"invalid distro in manifest: {distro!r}")
+    if distro != expected_distro:
+        raise ProvisionError(f"manifest distro {distro!r} does not match rootfs distro {expected_distro!r}")
+
+    want_fmt = "deb" if distro == "debian" else "arch"
+    pkg_fmt = str(data.get("package_format") or "").strip()
+    if pkg_fmt != want_fmt:
+        raise ProvisionError(f"manifest package_format {pkg_fmt!r} does not match expected {want_fmt!r}")
+
+    kver = str(data.get("kernel_release") or "").strip()
+    if not KVER_RE.fullmatch(kver):
+        raise ProvisionError(f"invalid kernel_release in manifest: {kver!r}")
+    if not allow_kver_mismatch and running_kver and kver != running_kver:
+        raise ProvisionError(
+            f"staged kernel_release {kver!r} does not match running kernel {running_kver!r}; "
+            "ensure boot bundle and device-pkgs come from the same release"
+        )
+
+    raw_pkgs = data.get("packages")
+    if not isinstance(raw_pkgs, list) or not raw_pkgs:
+        raise ProvisionError("manifest packages list must be non-empty")
+
+    seen_names: set[str] = set()
+    seen_roles: set[str] = set()
+    validated_pkgs: list[dict[str, Any]] = []
+    for entry in raw_pkgs:
+        if not isinstance(entry, dict):
+            raise ProvisionError("manifest packages entry must be an object")
+        fname = str(entry.get("filename") or "").strip()
+        role = str(entry.get("role") or "").strip()
+        sha = str(entry.get("sha256") or "").strip().lower()
+        size = entry.get("size")
+        if not BASENAME_RE.fullmatch(fname) or "/" in fname or fname in (".", ".."):
+            raise ProvisionError(f"invalid package filename in manifest: {fname!r}")
+        if fname in seen_names:
+            raise ProvisionError(f"duplicate package filename in manifest: {fname!r}")
+        if role not in ALLOWED_ROLES:
+            raise ProvisionError(f"invalid package role {role!r} for {fname}")
+        if not SHA256_RE.fullmatch(sha):
+            raise ProvisionError(f"invalid sha256 for {fname}")
+        if not isinstance(size, int) or isinstance(size, bool) or size <= 0:
+            raise ProvisionError(f"invalid size for {fname}: {size!r}")
+
+        fpath = stage_dir / fname
+        if fpath.is_symlink() or not fpath.is_file():
+            raise ProvisionError(f"staged package missing or non-regular: {fpath}")
+        actual_size = fpath.stat().st_size
+        if actual_size != size:
+            raise ProvisionError(f"size mismatch for {fname}: got {actual_size}, expected {size}")
+        actual_sha = _sha256_file(fpath)
+        if actual_sha != sha:
+            raise ProvisionError(f"SHA-256 mismatch for {fname}: got {actual_sha}, expected {sha}")
+
+        seen_names.add(fname)
+        seen_roles.add(role)
+        validated_pkgs.append({"filename": fname, "role": role, "size": size, "sha256": sha, "path": fpath})
+
+    missing_roles = sorted(REQUIRED_ROLES - seen_roles)
+    if missing_roles:
+        raise ProvisionError(f"manifest missing required package role(s): {', '.join(missing_roles)}")
+
+    enable_services: list[str] = []
+    raw_enable = data.get("enable_services") or []
+    if not isinstance(raw_enable, list):
+        raise ProvisionError("manifest enable_services must be a list")
+    for unit in raw_enable:
+        if not isinstance(unit, str) or not UNIT_RE.fullmatch(unit.strip()):
+            raise ProvisionError(f"invalid unit in enable_services: {unit!r}")
+        u = unit.strip()
+        if u not in enable_services:
+            enable_services.append(u)
+
+    disable_services: list[str] = []
+    raw_disable = data.get("disable_services") or []
+    if not isinstance(raw_disable, list):
+        raise ProvisionError("manifest disable_services must be a list")
+    for unit in raw_disable:
+        if not isinstance(unit, str) or not UNIT_RE.fullmatch(unit.strip()):
+            raise ProvisionError(f"invalid unit in disable_services: {unit!r}")
+        u = unit.strip()
+        if u not in disable_services:
+            disable_services.append(u)
+
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "device": device,
+        "distro": distro,
+        "package_format": pkg_fmt,
+        "version": str(data.get("version") or "").strip(),
+        "required_system_version": str(data.get("required_system_version") or "").strip(),
+        "kernel_release": kver,
+        "signed": bool(data.get("signed", False)),
+        "enable_services": enable_services,
+        "disable_services": disable_services,
+        "packages": validated_pkgs,
+    }
+
+
+def _arch_requires_signatures(root_dir: pathlib.Path, stage_dir: pathlib.Path, manifest: dict[str, Any]) -> bool:
+    """Return True if Arch GPG signature verification is mandatory.
+
+    Release base images bake /etc/headless-phone/require-signed-firstboot-pkgs so an
+    unsigned payload cannot downgrade signature enforcement by setting signed=false.
+    """
+    marker = root_dir / "etc/headless-phone/require-signed-firstboot-pkgs"
+    if marker.exists() or marker.is_symlink():
+        if marker.is_symlink() or not marker.is_file():
+            raise ProvisionError(f"invalid non-regular signature policy marker: {marker}")
+        val = marker.read_text(encoding="utf-8", errors="replace").strip()
+        if val not in ("0", "false", "no"):
+            return True
+
+    pkgs = manifest["packages"]
+    sig_paths = [stage_dir / "manifest.json.sig", *(stage_dir / f"{p['filename']}.sig" for p in pkgs)]
+    any_sig = any(sp.exists() or sp.is_symlink() for sp in sig_paths)
+    return bool(manifest.get("signed")) or any_sig
+
+
+def _verify_arch_signatures(
+    manifest: dict[str, Any],
+    stage_dir: pathlib.Path,
+    root_dir: pathlib.Path,
+    run_cmd: Callable[..., subprocess.CompletedProcess[str]],
+) -> bool:
+    """Verify detached .sig files for manifest.json AND every package via gpgv against the
+    pinned headless-phone keyring (with --ignore-time-conflict for 1970/unsynced PMIC RTCs).
+    """
+    if not _arch_requires_signatures(root_dir, stage_dir, manifest):
+        return False
+
+    keyring = root_dir / "usr/share/pacman/keyrings/headless-phone.gpg"
+    if keyring.is_symlink() or not keyring.is_file():
+        raise ProvisionError(f"missing pinned Pacman keyring for signature verification: {keyring}")
+
+    pkgs = manifest["packages"]
+    targets: list[tuple[str, pathlib.Path, pathlib.Path]] = [
+        ("manifest.json", stage_dir / "manifest.json", stage_dir / "manifest.json.sig"),
+        *((p["filename"], p["path"], stage_dir / f"{p['filename']}.sig") for p in pkgs),
+    ]
+
+    raw_key = keyring.read_bytes()
+    with tempfile.TemporaryDirectory(dir=stage_dir.parent, prefix=".firstboot-gpgv-") as td:
+        tmp_dir = pathlib.Path(td)
+        os.chmod(tmp_dir, 0o700)
+        gpg_env = {**os.environ, "GNUPGHOME": str(tmp_dir), "TMPDIR": str(tmp_dir)}
+        verify_ring = keyring
+        if b"-----BEGIN PGP PUBLIC KEY BLOCK-----" in raw_key:
+            dearmored = tmp_dir / "headless-phone.kbx"
+            res = run_cmd(
+                ["gpg", "--batch", "--yes", "--dearmor", "--output", str(dearmored), str(keyring)],
+                env=gpg_env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if res.returncode != 0 or not dearmored.is_file():
+                raise ProvisionError(f"gpg --dearmor failed for {keyring}: {res.stderr.strip()}")
+            verify_ring = dearmored
+
+        for label, payload_path, sp in targets:
+            if sp.is_symlink() or not sp.is_file():
+                raise ProvisionError(f"missing required detached signature {sp.name} for signed Arch payload")
+            vres = run_cmd(
+                ["gpgv", "--ignore-time-conflict", "--keyring", str(verify_ring), str(sp), str(payload_path)],
+                env=gpg_env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if vres.returncode != 0:
+                raise ProvisionError(
+                    f"GPG signature verification failed for {label}: {vres.stderr.strip()}"
+                )
+    _log(f"verified GPG signatures for manifest.json + {len(pkgs)} Arch package(s) against {keyring}")
+    return True
+
+
+def _ensure_free_space(
+    root_dir: pathlib.Path,
+    total_pkg_bytes: int,
+    run_cmd: Callable[..., subprocess.CompletedProcess[str]],
+) -> None:
+    if root_dir.resolve() != pathlib.Path("/"):
+        return
+    need = max(MIN_FREE_BYTES, total_pkg_bytes * 4)
+    try:
+        st = os.statvfs("/")
+        avail = st.f_bavail * st.f_frsize
+    except OSError:
+        return
+    if avail >= need:
+        return
+
+    _log(f"free space on / is {avail // (1024 * 1024)} MiB (< {need // (1024 * 1024)} MiB); attempting online resize2fs")
+    fm = run_cmd(["findmnt", "-n", "-o", "SOURCE", "/"], capture_output=True, text=True, check=False)
+    root_dev = fm.stdout.strip() if fm.returncode == 0 else ""
+    if root_dev and pathlib.Path(root_dev).exists() and shutil.which("resize2fs"):
+        rres = run_cmd(["resize2fs", root_dev], capture_output=True, text=True, check=False)
+        if rres.returncode != 0:
+            _log(f"WARN: pre-provision resize2fs {root_dev} failed: {rres.stderr.strip()}")
+
+
+def _pacman_is_running() -> bool:
+    proc = pathlib.Path("/proc")
+    if not proc.is_dir():
+        return False
+    for ent in proc.iterdir():
+        if not ent.name.isdigit():
+            continue
+        try:
+            comm = (ent / "comm").read_text(encoding="utf-8", errors="replace").strip()
+            if comm == "pacman":
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def _install_debian(
+    manifest: dict[str, Any],
+    stage_dir: pathlib.Path,
+    root_dir: pathlib.Path,
+    run_cmd: Callable[..., subprocess.CompletedProcess[str]],
+) -> None:
+    pkgs = manifest["packages"]
+    phase1 = [str(p["path"]) for p in pkgs if p["role"] in ("extra", "device")]
+    phase2 = [str(p["path"]) for p in pkgs if p["role"] == "kernel-versioned"] + [
+        str(p["path"]) for p in pkgs if p["role"] == "kernel-meta"
+    ]
+
+    dpkg_base = ["dpkg"]
+    if root_dir.resolve() != pathlib.Path("/"):
+        dpkg_base.append(f"--root={root_dir}")
+
+    with tempfile.TemporaryDirectory(dir=stage_dir.parent, prefix=".firstboot-dpkg-") as td:
+        os.chmod(td, 0o700)
+        env = {
+            **os.environ,
+            "DEBIAN_FRONTEND": "noninteractive",
+            "HEADLESS_SKIP_BOOT_FLASH": "1",
+            "TMPDIR": td,
+        }
+
+        # Recover cleanly from an interrupted prior dpkg transaction (e.g. power cut mid-unpack)
+        # before invoking dpkg -i on retry.
+        updates_dir = root_dir / "var/lib/dpkg/updates"
+        if updates_dir.is_dir() and any(updates_dir.iterdir()):
+            _log("recovering interrupted dpkg transaction before offline package install")
+            pre_cfg = run_cmd(
+                [*dpkg_base, "--configure", "-a"],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if pre_cfg.returncode != 0:
+                raise ProvisionError(
+                    f"pre-install dpkg --configure -a failed (rc={pre_cfg.returncode}): "
+                    f"{pre_cfg.stderr.strip() or pre_cfg.stdout.strip()}"
+                )
+
+        for label, batch in (("device/extra", phase1), ("kernel", phase2)):
+            if not batch:
+                continue
+            _log(f"installing Debian {label} package(s): {', '.join(pathlib.Path(b).name for b in batch)}")
+            res = run_cmd(
+                [*dpkg_base, "--force-confnew", "-i", *batch],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if res.returncode != 0:
+                raise ProvisionError(
+                    f"dpkg -i ({label}) failed (rc={res.returncode}): {res.stderr.strip() or res.stdout.strip()}"
+                )
+
+        cfg = run_cmd([*dpkg_base, "--configure", "-a"], env=env, capture_output=True, text=True, check=False)
+        if cfg.returncode != 0:
+            raise ProvisionError(f"dpkg --configure -a failed (rc={cfg.returncode}): {cfg.stderr.strip() or cfg.stdout.strip()}")
+
+        aud = run_cmd([*dpkg_base, "--audit"], env=env, capture_output=True, text=True, check=False)
+        if aud.returncode != 0 or aud.stdout.strip():
+            raise ProvisionError(f"dpkg --audit reported broken state: {aud.stdout.strip() or aud.stderr.strip()}")
+
+
+def _extract_unowned_authenticated_conflicts(
+    batch_paths: list[str],
+    stderr_text: str,
+    pac_base: list[str],
+    env: dict[str, str],
+    run_cmd: Callable[..., subprocess.CompletedProcess[str]],
+) -> list[str]:
+    """Extract only unowned file paths reported by pacman 'exists in filesystem' that belong
+    strictly to the already-authenticated package archives in batch_paths."""
+    # Parse lines of the form: `<pkg>: /path/to/file exists in filesystem`
+    conflict_re = re.compile(r":\s+(/[^\s]+)\s+exists in filesystem(?:\s|$)")
+    reported: list[str] = []
+    for line in stderr_text.splitlines():
+        if "exists in filesystem (owned by" in line:
+            # Never overwrite a file owned by another installed package!
+            return []
+        m = conflict_re.search(line)
+        if m:
+            rel = m.group(1).lstrip("/")
+            if rel and rel not in reported:
+                reported.append(rel)
+    if not reported:
+        return []
+
+    pkg_members: set[str] = set()
+    for ppath in batch_paths:
+        tf_res = run_cmd(["tar", "--zstd", "-tf", ppath], env=env, capture_output=True, text=True, check=False)
+        if tf_res.returncode != 0:
+            return []
+        for raw_member in tf_res.stdout.splitlines():
+            norm = raw_member.strip().removeprefix("./").lstrip("/")
+            if not norm or norm.endswith("/") or norm.startswith("."):
+                continue
+            pkg_members.add(norm)
+
+    # Every reported conflicting path must be in our authenticated package archives,
+    # contain no pacman glob metacharacters, and be explicitly reported as unowned by alpm.
+    safe_overwrites: list[str] = []
+    for rel in reported:
+        if rel not in pkg_members or any(ch in rel for ch in "*?[]"):
+            return []
+        own = run_cmd([*pac_base, "-Qoq", f"/{rel}"], env=env, capture_output=True, text=True, check=False)
+        own_err = (own.stderr or "").lower()
+        if own.returncode == 0 or "no package owns" not in own_err:
+            return []
+        safe_overwrites.append(rel)
+    return safe_overwrites
+
+
+def _install_arch(
+    manifest: dict[str, Any],
+    stage_dir: pathlib.Path,
+    root_dir: pathlib.Path,
+    run_cmd: Callable[..., subprocess.CompletedProcess[str]],
+) -> None:
+    _verify_arch_signatures(manifest, stage_dir, root_dir, run_cmd)
+
+    db_lck = root_dir / "var/lib/pacman/db.lck"
+    if db_lck.exists() and not db_lck.is_symlink() and not _pacman_is_running():
+        _log("removing stale /var/lib/pacman/db.lck from interrupted prior boot")
+        db_lck.unlink(missing_ok=True)
+
+    hook_dir = root_dir / "usr/share/headless-phone/firstboot-pacman-hooks"
+    pac_base = ["pacman", "--noconfirm", "--disable-sandbox"]
+    if root_dir.resolve() != pathlib.Path("/"):
+        pac_base.extend(["--root", str(root_dir)])
+    if hook_dir.is_dir():
+        pac_base.extend(["--hookdir", str(hook_dir)])
+
+    pkgs = manifest["packages"]
+    # Stage .sig-free same-FS hardlinks under /var/lib/headless-phone/ (never /tmp, avoiding
+    # tmp.mount races and EXDEV copies into RAM). Signatures were already verified with gpgv above,
+    # so we never depend on pacman-init.service having finished populating /etc/pacman.d/gnupg.
+    with tempfile.TemporaryDirectory(dir=stage_dir.parent, prefix=".firstboot-pacman-") as td:
+        link_dir = pathlib.Path(td)
+        os.chmod(link_dir, 0o700)
+        env = {
+            **os.environ,
+            "HEADLESS_SKIP_BOOT_FLASH": "1",
+            "HEADLESS_SKIP_KEYRING_POPULATE": "1",
+            "TMPDIR": str(link_dir),
+        }
+
+        def _pkg_arg(p: dict[str, Any]) -> str:
+            orig: pathlib.Path = p["path"]
+            sig = stage_dir / f"{p['filename']}.sig"
+            if not sig.exists():
+                return str(orig)
+            dst = link_dir / p["filename"]
+            try:
+                os.link(orig, dst)
+            except OSError:
+                shutil.copy2(orig, dst)
+            return str(dst)
+
+        phase1 = [_pkg_arg(p) for p in pkgs if p["role"] in ("extra", "device")]
+        phase2 = [_pkg_arg(p) for p in pkgs if p["role"] == "kernel-versioned"] + [
+            _pkg_arg(p) for p in pkgs if p["role"] == "kernel-meta"
+        ]
+
+        for label, batch in (("device/extra", phase1), ("kernel", phase2)):
+            if not batch:
+                continue
+            _log(f"installing Arch {label} package(s): {', '.join(pathlib.Path(b).name for b in batch)}")
+            res = run_cmd(
+                [*pac_base, "-U", *batch],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if res.returncode != 0:
+                combined_err = f"{res.stderr}\n{res.stdout}"
+                if "exists in filesystem" in combined_err:
+                    safe_paths = _extract_unowned_authenticated_conflicts(batch, combined_err, pac_base, env, run_cmd)
+                    if safe_paths:
+                        _log(
+                            f"retrying Arch {label} install with scoped --overwrite for {len(safe_paths)} "
+                            "unowned path(s) from interrupted prior extraction"
+                        )
+                        ov_args: list[str] = []
+                        for rel in safe_paths:
+                            ov_args.extend(["--overwrite", rel])
+                        res = run_cmd(
+                            [*pac_base, "-U", *ov_args, *batch],
+                            env=env,
+                            capture_output=True,
+                            text=True,
+                            check=False,
+                        )
+            if res.returncode != 0:
+                raise ProvisionError(
+                    f"pacman -U ({label}) failed (rc={res.returncode}): {res.stderr.strip() or res.stdout.strip()}"
+                )
+
+    kver = manifest["kernel_release"]
+    mod_dep = root_dir / "usr/lib/modules" / kver / "modules.dep"
+    if not mod_dep.is_file() and root_dir.resolve() == pathlib.Path("/") and shutil.which("depmod"):
+        run_cmd(["depmod", kver], capture_output=True, text=True, check=False)
+
+
+def _reconcile_service_state(
+    manifest: dict[str, Any],
+    root_dir: pathlib.Path,
+    run_cmd: Callable[..., subprocess.CompletedProcess[str]],
+) -> None:
+    """Reconcile and verify persistent systemd enable/disable state for device services."""
+    enable_svcs: list[str] = list(manifest.get("enable_services") or [])
+    disable_svcs: list[str] = list(manifest.get("disable_services") or [])
+    if not enable_svcs and not disable_svcs:
+        return
+    if not shutil.which("systemctl"):
+        return
+
+    sc_base = ["systemctl"]
+    if root_dir.resolve() != pathlib.Path("/"):
+        sc_base.append(f"--root={root_dir}")
+
+    for svc in enable_svcs:
+        chk = run_cmd([*sc_base, "is-enabled", svc], capture_output=True, text=True, check=False)
+        if chk.returncode != 0 or chk.stdout.strip() not in ("enabled", "static"):
+            en = run_cmd([*sc_base, "enable", svc], capture_output=True, text=True, check=False)
+            if en.returncode != 0:
+                raise ProvisionError(
+                    f"failed to enable persistent device service {svc}: {en.stderr.strip() or en.stdout.strip()}"
+                )
+            chk2 = run_cmd([*sc_base, "is-enabled", svc], capture_output=True, text=True, check=False)
+            if chk2.returncode != 0 or chk2.stdout.strip() not in ("enabled", "static"):
+                raise ProvisionError(
+                    f"device service {svc} is still not persistently enabled (state={chk2.stdout.strip()!r})"
+                )
+
+    for svc in disable_svcs:
+        chk = run_cmd([*sc_base, "is-enabled", svc], capture_output=True, text=True, check=False)
+        state = chk.stdout.strip()
+        if state in ("disabled", "masked", "indirect", "static", "not-found"):
+            continue
+        if state == "enabled":
+            dis = run_cmd([*sc_base, "disable", svc], capture_output=True, text=True, check=False)
+            if dis.returncode != 0:
+                raise ProvisionError(
+                    f"failed to disable profile-disabled service {svc}: {dis.stderr.strip() or dis.stdout.strip()}"
+                )
+            chk2 = run_cmd([*sc_base, "is-enabled", svc], capture_output=True, text=True, check=False)
+            state2 = chk2.stdout.strip()
+            if state2 not in ("disabled", "masked", "indirect", "static", "not-found"):
+                raise ProvisionError(
+                    f"profile-disabled service {svc} is still not disabled after systemctl disable (state={state2!r})"
+                )
+        else:
+            raise ProvisionError(
+                f"unexpected systemctl is-enabled state for profile-disabled service {svc}: "
+                f"rc={chk.returncode} stdout={state!r} stderr={chk.stderr.strip()!r}"
+            )
+
+
+def _verify_post_install(manifest: dict[str, Any], root_dir: pathlib.Path) -> None:
+    dev_marker = _read_regular_text(root_dir / "etc/headless-phone/device", "/etc/headless-phone/device")
+    if dev_marker != manifest["device"]:
+        raise ProvisionError(
+            f"post-install /etc/headless-phone/device={dev_marker!r} != expected {manifest['device']!r}"
+        )
+    kver = manifest["kernel_release"]
+    mod_dep = root_dir / "usr/lib/modules" / kver / "modules.dep"
+    if not mod_dep.is_file():
+        raise ProvisionError(f"post-install kernel modules index missing: {mod_dep}")
+
+
+def activate_services(
+    *,
+    run_dir: pathlib.Path,
+    run_cmd: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+) -> int:
+    units_file = run_dir / "firstboot-start-units"
+    if not units_file.exists():
+        return 0
+    if units_file.is_symlink() or not units_file.is_file():
+        raise ProvisionError(f"non-regular units handoff file: {units_file}")
+    units = [ln.strip() for ln in units_file.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    bad = [u for u in units if not UNIT_RE.fullmatch(u)]
+    if bad:
+        raise ProvisionError(f"invalid unit name(s) in {units_file}: {', '.join(bad)}")
+    if units:
+        _log(f"starting newly enabled first-boot service(s): {', '.join(units)}")
+        res = run_cmd(
+            ["systemctl", "start", "--no-block", *units],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if res.returncode != 0:
+            raise ProvisionError(f"systemctl start --no-block failed: {res.stderr.strip()}")
+    units_file.unlink(missing_ok=True)
+    return 0
+
+
+def provision(
+    *,
+    root_dir: pathlib.Path = pathlib.Path("/"),
+    stage_dir: pathlib.Path | None = None,
+    run_dir: pathlib.Path | None = None,
+    running_kver: str | None = None,
+    allow_kver_mismatch: bool = False,
+    run_cmd: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+) -> int:
+    stage = stage_dir if stage_dir is not None else (root_dir / "var/lib/headless-phone/firstboot-pkgs")
+    rdir = run_dir if run_dir is not None else (root_dir / "run/headless-phone")
+    # Clean up any leftover atomically-renamed staging dir or interrupted scratch dirs
+    # (.firstboot-pacman-* / .firstboot-gpgv-* / .firstboot-dpkg-*) from a prior power-cut.
+    cleaned_leftovers = False
+    leftover_removing = stage.parent / f"{stage.name}.removing"
+    if leftover_removing.exists() and not leftover_removing.is_symlink():
+        shutil.rmtree(leftover_removing, ignore_errors=True)
+        cleaned_leftovers = True
+    if stage.parent.is_dir():
+        for prefix in (".firstboot-pacman-", ".firstboot-gpgv-", ".firstboot-dpkg-"):
+            for scratch in stage.parent.glob(f"{prefix}*"):
+                if scratch.is_dir() and not scratch.is_symlink():
+                    shutil.rmtree(scratch, ignore_errors=True)
+                    cleaned_leftovers = True
+    if cleaned_leftovers:
+        _fsync_dir(stage.parent)
+
+    manifest_path = stage / "manifest.json"
+    if not manifest_path.exists() and not manifest_path.is_symlink():
+        return 0
+
+    kver = running_kver if running_kver is not None else os.uname().release
+    expected_distro = _read_regular_text(root_dir / "etc/headless-phone/distro", "/etc/headless-phone/distro")
+
+    manifest = validate_manifest(
+        stage,
+        expected_distro=expected_distro,
+        running_kver=kver,
+        allow_kver_mismatch=allow_kver_mismatch,
+    )
+    _log(
+        f"validated offline payload for device={manifest['device']} distro={manifest['distro']} "
+        f"version={manifest['version'] or 'unknown'} kver={manifest['kernel_release']} "
+        f"({len(manifest['packages'])} packages)"
+    )
+
+    total_bytes = sum(int(p["size"]) for p in manifest["packages"])
+    _ensure_free_space(root_dir, total_bytes, run_cmd)
+
+    if manifest["distro"] == "debian":
+        _install_debian(manifest, stage, root_dir, run_cmd)
+    else:
+        _install_arch(manifest, stage, root_dir, run_cmd)
+
+    _verify_post_install(manifest, root_dir)
+    _reconcile_service_state(manifest, root_dir, run_cmd)
+
+    live_systemd = root_dir.resolve() == pathlib.Path("/") and pathlib.Path("/run/systemd/system").is_dir()
+    if live_systemd and shutil.which("systemctl"):
+        rel = run_cmd(["systemctl", "daemon-reload"], capture_output=True, text=True, check=False)
+        if rel.returncode != 0:
+            _log(f"WARN: systemctl daemon-reload failed: {rel.stderr.strip()}")
+
+    if manifest["enable_services"]:
+        _atomic_write_text(
+            rdir / "firstboot-start-units",
+            "\n".join(manifest["enable_services"]) + "\n",
+            mode=0o644,
+        )
+
+    done_stamp = {
+        "schema_version": SCHEMA_VERSION,
+        "device": manifest["device"],
+        "distro": manifest["distro"],
+        "version": manifest["version"],
+        "kernel_release": manifest["kernel_release"],
+        "packages": [
+            {"filename": p["filename"], "role": p["role"], "sha256": p["sha256"], "size": p["size"]}
+            for p in manifest["packages"]
+        ],
+        "enable_services": manifest["enable_services"],
+        "completed_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    }
+    state_dir = root_dir / "var/lib/headless-phone"
+    _atomic_write_text(
+        state_dir / "firstboot-provision.done",
+        json.dumps(done_stamp, indent=2, sort_keys=True) + "\n",
+        mode=0o644,
+    )
+
+    if root_dir.resolve() == pathlib.Path("/") and hasattr(os, "sync"):
+        os.sync()
+
+    # Atomically rename staging out of the ConditionPathExists activation path BEFORE recursive deletion
+    # so a power loss mid-rmtree can never leave manifest.json with missing packages on next boot.
+    removing_dir = stage.parent / f"{stage.name}.removing"
+    if removing_dir.exists() and not removing_dir.is_symlink():
+        shutil.rmtree(removing_dir, ignore_errors=True)
+    os.rename(stage, removing_dir)
+    _fsync_dir(stage.parent)
+    shutil.rmtree(removing_dir)
+    _fsync_dir(stage.parent)
+    if root_dir.resolve() == pathlib.Path("/") and hasattr(os, "sync"):
+        os.sync()
+
+    _log(f"completed offline provisioning for {manifest['device']} ({manifest['distro']})")
+    return 0
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Offline first-boot package provisioner for headless-phone")
+    parser.add_argument("--root", type=pathlib.Path, default=pathlib.Path("/"))
+    parser.add_argument("--stage-dir", type=pathlib.Path, default=None)
+    parser.add_argument("--run-dir", type=pathlib.Path, default=None)
+    parser.add_argument("--running-kver", type=str, default=None)
+    parser.add_argument("--allow-kver-mismatch", action="store_true")
+    parser.add_argument("--activate-services", action="store_true")
+    args = parser.parse_args(argv)
+
+    try:
+        if args.activate_services:
+            rdir = args.run_dir if args.run_dir is not None else (args.root / "run/headless-phone")
+            return activate_services(run_dir=rdir)
+        return provision(
+            root_dir=args.root,
+            stage_dir=args.stage_dir,
+            run_dir=args.run_dir,
+            running_kver=args.running_kver,
+            allow_kver_mismatch=args.allow_kver_mismatch,
+        )
+    except ProvisionError as exc:
+        _err(str(exc))
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

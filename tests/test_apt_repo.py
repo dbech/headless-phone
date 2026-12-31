@@ -948,6 +948,92 @@ class TestAptRepoBuilder(unittest.TestCase):
             self.assertEqual(cfg_legacy.read_bytes(), old_none)
             self.assertFalse((legacy_state / "pre-apt-conffiles-device.json").exists())
 
+    def test_device_deb_enable_services_and_audioreach_topology(self) -> None:
+        if not shutil.which("dpkg-deb"):
+            self.skipTest("dpkg-deb required")
+        with tempfile.TemporaryDirectory(prefix="device-deb-phase0-") as td:
+            base = pathlib.Path(td)
+            out_dir = base / "out"
+            out_dir.mkdir()
+
+            # 1. pdx223 enables pd-mapper/tqftpserv and keeps rmtfs disabled
+            subprocess.run(
+                [
+                    "bash",
+                    str(REPO_ROOT / "packages/device/build-deb.sh"),
+                    "--device",
+                    "pdx223",
+                    "--version",
+                    "0.8.0",
+                    "--skip-runtimes",
+                    str(out_dir),
+                ],
+                cwd=REPO_ROOT,
+                check=True,
+                capture_output=True,
+            )
+            pdx_ctrl = base / "pdx_ctrl"
+            subprocess.run(
+                ["dpkg-deb", "-e", str(out_dir / "headless-phone-device-pdx223_0.8.0_arm64.deb"), str(pdx_ctrl)],
+                check=True,
+            )
+            pdx_postinst = (pdx_ctrl / "postinst").read_text(encoding="utf-8")
+            self.assertIn("for svc in pd-mapper.service tqftpserv.service; do", pdx_postinst)
+            self.assertIn("for svc in rmtfs.service; do", pdx_postinst)
+
+            # 2. flame enables pd-mapper/rmtfs/tqftpserv and disables nothing
+            subprocess.run(
+                [
+                    "bash",
+                    str(REPO_ROOT / "packages/device/build-deb.sh"),
+                    "--device",
+                    "flame",
+                    "--version",
+                    "0.8.0",
+                    "--skip-runtimes",
+                    str(out_dir),
+                ],
+                cwd=REPO_ROOT,
+                check=True,
+                capture_output=True,
+            )
+            flame_ctrl = base / "flame_ctrl"
+            subprocess.run(
+                ["dpkg-deb", "-e", str(out_dir / "headless-phone-device-flame_0.8.0_arm64.deb"), str(flame_ctrl)],
+                check=True,
+            )
+            flame_postinst = (flame_ctrl / "postinst").read_text(encoding="utf-8")
+            self.assertIn("for svc in pd-mapper.service rmtfs.service tqftpserv.service; do", flame_postinst)
+
+            # 3. xun packages AudioReach topology into /usr/lib/firmware/qcom/sm4250/SM6225-Xun-tplg.bin
+            tplg_bin = base / "SM6225-Xun-tplg.bin"
+            tplg_bin.write_bytes(b"synthetic-audioreach-tplg")
+            subprocess.run(
+                [
+                    "bash",
+                    str(REPO_ROOT / "packages/device/build-deb.sh"),
+                    "--device",
+                    "xun",
+                    "--version",
+                    "0.8.0",
+                    "--skip-runtimes",
+                    "--topology-bin",
+                    str(tplg_bin),
+                    str(out_dir),
+                ],
+                cwd=REPO_ROOT,
+                check=True,
+                capture_output=True,
+            )
+            xun_data = base / "xun_data"
+            subprocess.run(
+                ["dpkg-deb", "-x", str(out_dir / "headless-phone-device-xun_0.8.0_arm64.deb"), str(xun_data)],
+                check=True,
+            )
+            installed_tplg = xun_data / "usr/lib/firmware/qcom/sm4250/SM6225-Xun-tplg.bin"
+            self.assertTrue(installed_tplg.is_file())
+            self.assertEqual(installed_tplg.read_bytes(), b"synthetic-audioreach-tplg")
+
 
 class TestAptRepoSecurityAndRegressionFixes(unittest.TestCase):
     """Targeted regression tests for APT repo, R2 publisher, migration, and packaging fixes."""
@@ -1156,6 +1242,7 @@ class TestAptRepoSecurityAndRegressionFixes(unittest.TestCase):
                     "--version",
                     "0.7.0~ut1",
                     "--skip-runtimes",
+                    "--skip-topology",
                     str(out),
                 ],
                 env={

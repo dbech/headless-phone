@@ -9,6 +9,7 @@
 
 import { USERNAME_RE } from "../config/schema";
 import type { NoCloudSeedFiles } from "../config/seed";
+import { assertSha256Match, StreamingSha256 } from "../crypto/sha256";
 import type { SparseBlockStore } from "../storage/sparse-store";
 import { DEFAULT_DISTRO, isKnownDistro, type Distro } from "../types/devices";
 import { instantiateWasiReactor } from "./wasi-stubs";
@@ -34,11 +35,27 @@ interface Ext4WasmExports {
     netPtr: number,
     netLen: number
   ): number;
+  headless_stage_begin(): number;
+  headless_stage_abort(): void;
+  headless_stage_file_open(namePtr: number, nameLen: number, modePerm: number): number;
+  headless_stage_file_write(chunkPtr: number, chunkLen: number): number;
+  headless_stage_file_close(): number;
+  headless_stage_finish(): number;
+  headless_stage_verify_open(
+    namePtr: number,
+    nameLen: number,
+    expectedSizeLo: number,
+    expectedSizeHi: number,
+    expectedModePerm: number
+  ): number;
+  headless_stage_verify_read(dstPtr: number, maxLen: number): number;
+  headless_stage_verify_close(): void;
   headless_last_error_ptr(): number;
   headless_last_error_len(): number;
 }
 
 export type FrigateCliLayout = "descriptive" | "legacy" | "mixed" | "none";
+export type RootfsImageKind = "generic-base" | "device-baked";
 
 export interface RootfsCapabilities {
   hasTpu: boolean;
@@ -50,6 +67,9 @@ export interface RootfsCapabilities {
   deviceCodename: string | null;
   factoryUser: string | null;
   distro: Distro;
+  imageKind: RootfsImageKind;
+  systemVersion: string | null;
+  requiresSignedDevicePkgs: boolean;
   cliLayout: FrigateCliLayout;
   supportsFrigateContainerOnly: boolean;
   supportsFrigateExternalOnly: boolean;
@@ -257,7 +277,15 @@ export class Ext4SeedWasm {
       if (!isKnownDistro(distro)) {
         throw new Error("Rootfs image has an invalid /etc/headless-phone/distro value. Refusing to flash.");
       }
-
+      const rawImageKind = this.readBoundMarker("image-kind");
+      if (rawImageKind !== null && rawImageKind !== "generic-base") {
+        throw new Error(`Rootfs image has an unsupported /etc/headless-phone/image-kind value '${rawImageKind}'.`);
+      }
+      const imageKind: RootfsImageKind = rawImageKind === "generic-base" ? "generic-base" : "device-baked";
+      const systemVersion = this.readBoundMarker("system-version");
+      const rawRequireSigned = this.readBoundMarker("require-signed-firstboot-pkgs");
+      const requiresSignedDevicePkgs =
+        rawRequireSigned !== null && !["0", "false", "no"].includes(rawRequireSigned.toLowerCase());
       const hasDockerStack = hasDocker && hasDockerCompose;
       const supportsFrigateContainerOnly = hasDockerStack;
       const supportsFrigateExternalOnly =
@@ -281,6 +309,9 @@ export class Ext4SeedWasm {
         deviceCodename,
         factoryUser,
         distro,
+        imageKind,
+        systemVersion,
+        requiresSignedDevicePkgs,
         cliLayout,
         supportsFrigateContainerOnly,
         supportsFrigateExternalOnly,
@@ -333,5 +364,179 @@ export class Ext4SeedWasm {
       if (netPtr) this.exports.free(netPtr);
       this.activeStore = null;
     }
+  }
+
+  /**
+   * Open a bounded-memory streaming staging session targeting /var/lib/headless-phone/firstboot-pkgs/
+   * inside the ext4 image. Uses a single reusable 512 KiB WASM bounce buffer regardless of file size.
+   */
+  openFirstbootStageSession(store: SparseBlockStore): FirstbootStageSession {
+    return new FirstbootStageSession(this.exports, store, () => this.readLastError(), (s) => {
+      this.activeStore = s;
+      this.lastIoError = null;
+    });
+  }
+}
+
+const STAGE_BOUNCE_BYTES = 512 * 1024;
+
+export class FirstbootStageSession {
+  private readonly exports: Ext4WasmExports;
+  private readonly store: SparseBlockStore;
+  private readonly readLastError: () => string;
+  private readonly bindStore: (store: SparseBlockStore | null) => void;
+  private bouncePtr = 0;
+  private open = false;
+  private fileOpen = false;
+
+  constructor(
+    exports: Ext4WasmExports,
+    store: SparseBlockStore,
+    readLastError: () => string,
+    bindStore: (store: SparseBlockStore | null) => void
+  ) {
+    this.exports = exports;
+    this.store = store;
+    this.readLastError = readLastError;
+    this.bindStore = bindStore;
+
+    this.bindStore(this.store);
+    this.bouncePtr = this.exports.malloc(STAGE_BOUNCE_BYTES);
+    if (!this.bouncePtr) {
+      this.bindStore(null);
+      throw new Error("Out of WASM heap memory allocating 512 KiB staging bounce buffer");
+    }
+    const rc = this.exports.headless_stage_begin();
+    if (rc !== 0) {
+      const msg = this.readLastError();
+      this.cleanup();
+      throw new Error(`ext4 firstboot staging begin failed (rc=${rc}): ${msg}`);
+    }
+    this.open = true;
+  }
+
+  openFile(name: string, modePerm = 0o644): void {
+    if (!this.open) throw new Error("Firstboot staging session is not open");
+    if (this.fileOpen) throw new Error("A staged file is already open");
+    const nameBytes = encoder.encode(name);
+    if (nameBytes.byteLength === 0 || nameBytes.byteLength > 200) {
+      throw new Error(`Invalid staged filename length: '${name}'`);
+    }
+    const namePtr = this.exports.malloc(nameBytes.byteLength);
+    if (!namePtr) throw new Error("Out of WASM heap allocating staged filename");
+    try {
+      new Uint8Array(this.exports.memory.buffer, namePtr, nameBytes.byteLength).set(nameBytes);
+      const rc = this.exports.headless_stage_file_open(namePtr, nameBytes.byteLength, modePerm);
+      if (rc !== 0) {
+        throw new Error(`ext4 stage open('${name}') failed (rc=${rc}): ${this.readLastError()}`);
+      }
+      this.fileOpen = true;
+    } finally {
+      this.exports.free(namePtr);
+    }
+  }
+
+  writeChunk(chunk: Uint8Array): void {
+    if (!this.open || !this.fileOpen) throw new Error("No open staged file");
+    let off = 0;
+    while (off < chunk.byteLength) {
+      const step = Math.min(STAGE_BOUNCE_BYTES, chunk.byteLength - off);
+      new Uint8Array(this.exports.memory.buffer, this.bouncePtr, step).set(chunk.subarray(off, off + step));
+      const rc = this.exports.headless_stage_file_write(this.bouncePtr, step);
+      if (rc !== 0) {
+        throw new Error(`ext4 stage write failed (rc=${rc}): ${this.readLastError()}`);
+      }
+      off += step;
+    }
+  }
+
+  closeFile(): void {
+    if (!this.open || !this.fileOpen) return;
+    const rc = this.exports.headless_stage_file_close();
+    this.fileOpen = false;
+    if (rc !== 0) {
+      throw new Error(`ext4 stage close failed (rc=${rc}): ${this.readLastError()}`);
+    }
+  }
+
+  commitAndVerify(expectedFiles: Array<{ name: string; size: number; sha256: string; mode?: number }>): void {
+    if (!this.open) throw new Error("Firstboot staging session is not open");
+    if (this.fileOpen) throw new Error("Cannot commit while a staged file is still open");
+    try {
+      const frc = this.exports.headless_stage_finish();
+      this.open = false;
+      if (frc !== 0) {
+        throw new Error(`ext4 stage finish failed (rc=${frc}): ${this.readLastError()}`);
+      }
+
+      for (const item of expectedFiles) {
+        const modePerm = item.mode ?? 0o644;
+        const nameBytes = encoder.encode(item.name);
+        const namePtr = this.exports.malloc(nameBytes.byteLength);
+        if (!namePtr) throw new Error("Out of WASM heap allocating verify filename");
+        try {
+          new Uint8Array(this.exports.memory.buffer, namePtr, nameBytes.byteLength).set(nameBytes);
+          const szBig = BigInt(item.size);
+          const szLo = Number(szBig & 0xffffffffn);
+          const szHi = Number((szBig >> 32n) & 0xffffffffn);
+          const orc = this.exports.headless_stage_verify_open(
+            namePtr,
+            nameBytes.byteLength,
+            szLo,
+            szHi,
+            modePerm
+          );
+          if (orc !== 0) {
+            throw new Error(
+              `ext4 stage read-back open('${item.name}') failed (rc=${orc}): ${this.readLastError()}`
+            );
+          }
+          const hasher = new StreamingSha256();
+          let totalRead = 0;
+          try {
+            while (true) {
+              const got = this.exports.headless_stage_verify_read(this.bouncePtr, STAGE_BOUNCE_BYTES);
+              if (got < 0) {
+                throw new Error(
+                  `ext4 stage read-back read('${item.name}') failed (rc=${got}): ${this.readLastError()}`
+                );
+              }
+              if (got === 0) break;
+              hasher.update(new Uint8Array(this.exports.memory.buffer, this.bouncePtr, got));
+              totalRead += got;
+            }
+          } finally {
+            this.exports.headless_stage_verify_close();
+          }
+          if (totalRead !== item.size) {
+            throw new Error(
+              `ext4 stage read-back size mismatch for '${item.name}': read ${totalRead}, expected ${item.size}`
+            );
+          }
+          assertSha256Match(`staged firstboot file '${item.name}'`, hasher.digestHex(), item.sha256);
+        } finally {
+          this.exports.free(namePtr);
+        }
+      }
+    } finally {
+      this.cleanup();
+    }
+  }
+
+  abort(): void {
+    if (this.open) {
+      this.exports.headless_stage_abort();
+      this.open = false;
+      this.fileOpen = false;
+    }
+    this.cleanup();
+  }
+
+  private cleanup(): void {
+    if (this.bouncePtr) {
+      this.exports.free(this.bouncePtr);
+      this.bouncePtr = 0;
+    }
+    this.bindStore(null);
   }
 }

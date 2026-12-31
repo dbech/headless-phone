@@ -73,6 +73,7 @@ install -d -m 0755 \
   "${PKG_ROOT}/usr/lib/tmpfiles.d" \
   "${PKG_ROOT}/usr/lib/modules-load.d" \
   "${PKG_ROOT}/usr/share/libalpm/hooks" \
+  "${PKG_ROOT}/usr/share/headless-phone/firstboot-pacman-hooks" \
   "${PKG_ROOT}/usr/share/pacman/keyrings" \
   "${PKG_ROOT}/usr/share/licenses/headless-phone-system" \
   "${PKG_ROOT}/etc/pacman.d" \
@@ -99,6 +100,11 @@ AbortOnFail
 NeedsTargets
 EOF
 chmod 0644 "${PKG_ROOT}/usr/share/libalpm/hooks/10-headless-phone-kernel-guard.hook"
+
+# Masked ALPM hooks used only during pre-sysinit firstboot-provision (prevents
+# sshd-restart or premature modules-load before udev/sysinit are ready).
+ln -s /dev/null "${PKG_ROOT}/usr/share/headless-phone/firstboot-pacman-hooks/10-openssh-mark-sshd-for-restart.hook"
+ln -s /dev/null "${PKG_ROOT}/usr/share/headless-phone/firstboot-pacman-hooks/36-systemd-modules-load.hook"
 
 cmp -s "${OVERLAY_DIR}/etc/headless-phone/apt/headless-phone.asc" \
        "${ARCH_OVERLAY_DIR}/etc/headless-phone/pacman/headless-phone.asc" || {
@@ -175,6 +181,8 @@ post_install() {
   # Apply default service enablement only on initial install (preserve operator choices on upgrades).
   if command -v systemctl >/dev/null 2>&1; then
     systemctl enable \
+      firstboot-provision.service \
+      firstboot-activate-services.service \
       firstboot-setup.service \
       mount-vendor.service \
       mark-boot-ok.service \

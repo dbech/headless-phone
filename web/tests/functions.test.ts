@@ -1,5 +1,10 @@
 import { describe, expect, it } from "vitest";
-import { handleArchiveSha256, handleReleaseAsset, handleReleasesIndex } from "../functions/api/releases/_handlers";
+import {
+  handleArchiveSha256,
+  handleReleaseAsset,
+  handleReleasesIndex,
+  normalizeGitHubReleases,
+} from "../functions/api/releases/_handlers";
 import type { ReleasesResponse } from "../src/api/releases";
 import { buildDeviceProfile } from "../scripts/sync-devices.mjs";
 import { createInitialImageSelection, imageSelectionProblem } from "../src/types/image-selection";
@@ -453,5 +458,86 @@ describe("Cloudflare Pages Functions: /api/releases & /api/releases/:tag/:asset"
       { fetchImpl: encodedFetch, cache: null }
     );
     expect(badEncoding.status).toBe(502);
+  });
+
+  it("normalizes decoupled base-rootfs + device-pkgs releases alongside legacy releases", () => {
+    const normalized = normalizeGitHubReleases([
+      {
+        id: 2,
+        tag_name: "v0.9.0",
+        name: "headless-phone v0.9.0",
+        draft: false,
+        prerelease: false,
+        published_at: "2026-12-30T00:00:00Z",
+        html_url: "https://github.com/dbech/headless-phone/releases/tag/v0.9.0",
+        target_commitish: "master",
+        assets: [
+          {
+            id: 100,
+            name: "SHA256SUMS.txt",
+            size: 1024,
+            updated_at: "2026-12-30T00:00:00Z",
+            browser_download_url: "https://github.com/dbech/headless-phone/releases/download/v0.9.0/SHA256SUMS.txt",
+          },
+          {
+            id: 101,
+            name: "base-rootfs-debian.simg.zst",
+            size: 590_000_000,
+            updated_at: "2026-12-30T00:00:00Z",
+            browser_download_url: "https://github.com/dbech/headless-phone/releases/download/v0.9.0/base-rootfs-debian.simg.zst",
+          },
+          {
+            id: 102,
+            name: "base-rootfs-arch.simg.zst",
+            size: 780_000_000,
+            updated_at: "2026-12-30T00:00:00Z",
+            browser_download_url: "https://github.com/dbech/headless-phone/releases/download/v0.9.0/base-rootfs-arch.simg.zst",
+          },
+          {
+            id: 103,
+            name: "headless-phone-boot-raven.tar.zst",
+            size: 42_000_000,
+            updated_at: "2026-12-30T00:00:00Z",
+            browser_download_url: "https://github.com/dbech/headless-phone/releases/download/v0.9.0/headless-phone-boot-raven.tar.zst",
+          },
+          {
+            id: 104,
+            name: "headless-phone-device-pkgs-raven-debian.tar",
+            size: 48_000_000,
+            updated_at: "2026-12-30T00:00:00Z",
+            browser_download_url: "https://github.com/dbech/headless-phone/releases/download/v0.9.0/headless-phone-device-pkgs-raven-debian.tar",
+          },
+          {
+            id: 105,
+            name: "headless-phone-device-pkgs-raven-arch.tar",
+            size: 49_000_000,
+            updated_at: "2026-12-30T00:00:00Z",
+            browser_download_url: "https://github.com/dbech/headless-phone/releases/download/v0.9.0/headless-phone-device-pkgs-raven-arch.tar",
+          },
+          {
+            id: 106,
+            name: "SOURCES-AND-LICENSES-rootfs-debian.txt",
+            size: 12_000,
+            updated_at: "2026-12-30T00:00:00Z",
+            browser_download_url: "https://github.com/dbech/headless-phone/releases/download/v0.9.0/SOURCES-AND-LICENSES-rootfs-debian.txt",
+          },
+          {
+            id: 107,
+            name: "rootfs-debian-source.tar",
+            size: 1_200_000_000,
+            updated_at: "2026-12-30T00:00:00Z",
+            browser_download_url: "https://github.com/dbech/headless-phone/releases/download/v0.9.0/rootfs-debian-source.tar",
+          },
+        ],
+      },
+    ]);
+    expect(normalized).toHaveLength(1);
+    const rel = normalized[0]!;
+    expect(rel.baseRootfs?.debian?.name).toBe("base-rootfs-debian.simg.zst");
+    expect(rel.baseRootfs?.arch?.name).toBe("base-rootfs-arch.simg.zst");
+    expect(rel.devices.raven?.devicePkgs?.debian?.name).toBe("headless-phone-device-pkgs-raven-debian.tar");
+    expect(rel.devices.raven?.devicePkgs?.arch?.name).toBe("headless-phone-device-pkgs-raven-arch.tar");
+    expect(rel.sharedLicenseDocs?.map((d) => d.name)).toEqual(["SOURCES-AND-LICENSES-rootfs-debian.txt"]);
+    expect(rel.sharedSourceArchives?.map((s) => s.name)).toEqual(["rootfs-debian-source.tar"]);
   });
 });

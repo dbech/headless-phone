@@ -10,7 +10,7 @@ export const GITHUB_REPO = "headless-phone";
 export const USER_AGENT = "headless-phone-web-installer/0.1";
 
 export const ASSET_RE =
-  /^(?:headless-phone-boot-[a-z0-9_-]+\.tar\.zst|userdata-[a-z0-9_-]+\.simg\.zst|SHA256SUMS\.txt|SOURCES-AND-LICENSES-[a-z0-9_-]+\.txt)$/;
+  /^(?:headless-phone-boot-[a-z0-9_-]+\.tar\.zst|headless-phone-device-pkgs-[a-z0-9_-]+-(?:debian|arch)\.tar|base-rootfs-(?:debian|arch)\.simg\.zst|userdata-[a-z0-9_-]+\.simg\.zst|SHA256SUMS\.txt|SOURCES-AND-LICENSES-[a-z0-9_-]+\.txt)$/;
 export const CACHE_BUST_RE = /^[0-9]{1,20}-[0-9]{1,15}$/;
 
 export const ALLOWED_REDIRECT_HOSTS: ReadonlySet<string> = new Set([

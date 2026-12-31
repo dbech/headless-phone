@@ -17,6 +17,7 @@ A/B vs non-A/B slot scheme, partition existence, and image payload sizes).
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import platform
@@ -25,6 +26,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import tarfile
 import tempfile
 from pathlib import Path
 from typing import Any, Callable
@@ -47,6 +49,15 @@ from triage import (
 from verify_device_profiles import parse_env_file
 
 SEED_EXT4_DIR = "/var/lib/cloud/seed/nocloud"
+FIRSTBOOT_PKGS_EXT4_DIR = "/var/lib/headless-phone/firstboot-pkgs"
+SAFE_STAGE_FILENAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+~@-]{0,199}$")
+MANIFEST_DEVICE_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
+MANIFEST_KVER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]{0,127}$")
+MANIFEST_UNIT_RE = re.compile(r"^[A-Za-z0-9_.@-]+\.(?:service|socket|timer|target)$")
+SHA256_LINE_RE = re.compile(r"^([0-9a-fA-F]{64})  ([^\r\n/\\]+)$")
+MAX_DEVICE_PKGS_TOTAL_BYTES = 512 * 1024 * 1024
+REQUIRED_DEVICE_PKG_ROLES = frozenset({"device", "kernel-versioned", "kernel-meta"})
+ALLOWED_DEVICE_PKG_ROLES = frozenset({"device", "kernel-versioned", "kernel-meta", "extra"})
 ALLOWED_BOOT_PARTITIONS = ("boot", "init_boot", "vendor_boot", "vendor_kernel_boot", "dtbo")
 SPARSE_HEADER_MAGIC = 0xED26FF3A
 MAX_INITRAMFS_DECOMPRESSED = _bootimg.MAX_INITRAMFS_DECOMPRESSED
@@ -337,6 +348,73 @@ def _resolve_ext4_distro_from_reader(read_at: Any, logical_size: int, path: Path
     return distro
 
 
+def _resolve_ext4_image_kind_from_reader(read_at: Any, logical_size: int, path: Path) -> str | None:
+    """Read /etc/headless-phone/image-kind; absent on legacy pre-baked device images."""
+    status, raw = _lookup_ext4_path_from_reader(read_at, logical_size, "/etc/headless-phone/image-kind", max_bytes=64)
+    if status == "absent":
+        return None
+    if status != "ok" or raw is None:
+        raise SystemExit(f"ERROR: invalid or unreadable /etc/headless-phone/image-kind in {path} ({status})")
+    kind = raw.decode("utf-8", errors="replace").strip()
+    if kind != "generic-base":
+        raise SystemExit(
+            f"ERROR: unsupported /etc/headless-phone/image-kind in {path}: {kind!r} (expected 'generic-base')"
+        )
+    return kind
+
+
+def _resolve_ext4_system_version_from_reader(read_at: Any, logical_size: int, path: Path) -> str | None:
+    """Read /etc/headless-phone/system-version if present."""
+    status, raw = _lookup_ext4_path_from_reader(
+        read_at, logical_size, "/etc/headless-phone/system-version", max_bytes=128
+    )
+    if status == "absent":
+        return None
+    if status != "ok" or raw is None:
+        raise SystemExit(f"ERROR: invalid or unreadable /etc/headless-phone/system-version in {path} ({status})")
+    ver = raw.decode("utf-8", errors="replace").strip()
+    if not ver:
+        raise SystemExit(f"ERROR: empty /etc/headless-phone/system-version in {path}")
+    return ver
+
+
+def _resolve_ext4_requires_signed_from_reader(read_at: Any, logical_size: int, path: Path) -> bool:
+    """Read /etc/headless-phone/require-signed-firstboot-pkgs if present."""
+    status, raw = _lookup_ext4_path_from_reader(
+        read_at, logical_size, "/etc/headless-phone/require-signed-firstboot-pkgs", max_bytes=64
+    )
+    if status == "absent":
+        return False
+    if status != "ok" or raw is None:
+        raise SystemExit(
+            f"ERROR: invalid or unreadable /etc/headless-phone/require-signed-firstboot-pkgs in {path} ({status})"
+        )
+    val = raw.decode("utf-8", errors="replace").strip().lower()
+    return val not in ("0", "false", "no")
+
+
+def _resolve_ext4_staged_manifest_from_reader(read_at: Any, logical_size: int, path: Path) -> dict[str, Any] | None:
+    """Read /var/lib/headless-phone/firstboot-pkgs/manifest.json if already staged in the ext4 image."""
+    status, raw = _lookup_ext4_path_from_reader(
+        read_at, logical_size, f"{FIRSTBOOT_PKGS_EXT4_DIR}/manifest.json", max_bytes=65536
+    )
+    if status == "absent":
+        return None
+    if status != "ok" or raw is None:
+        raise SystemExit(
+            f"ERROR: invalid or unreadable {FIRSTBOOT_PKGS_EXT4_DIR}/manifest.json in {path} ({status})"
+        )
+    try:
+        parsed = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise SystemExit(
+            f"ERROR: malformed {FIRSTBOOT_PKGS_EXT4_DIR}/manifest.json in {path}: {exc}"
+        ) from exc
+    if not isinstance(parsed, dict):
+        raise SystemExit(f"ERROR: {FIRSTBOOT_PKGS_EXT4_DIR}/manifest.json in {path} must be a JSON object")
+    return parsed
+
+
 def _validate_ext4_superblock_geometry(sb: bytes, logical_size: int, path: Path) -> None:
     """Validate ext4 superblock magic and filesystem geometry against the image's logical size."""
     if len(sb) < 1024 or struct.unpack_from("<H", sb, 0x38)[0] != EXT4_SUPER_MAGIC:
@@ -413,12 +491,35 @@ def validate_userdata_image(
             _validate_ext4_superblock_geometry(sb_bytes, payload_size, path)
             dev_raw = _read_ext4_small_file_from_reader(reader, payload_size, "/etc/headless-phone/device")
             device_marker = dev_raw.decode("utf-8", errors="replace").strip().lower() if dev_raw is not None else None
+            factory_user = _resolve_ext4_factory_user_from_reader(reader, payload_size, path)
+            distro = _resolve_ext4_distro_from_reader(reader, payload_size, path)
+            image_kind = _resolve_ext4_image_kind_from_reader(reader, payload_size, path)
+            system_version = _resolve_ext4_system_version_from_reader(reader, payload_size, path)
+            requires_signed = _resolve_ext4_requires_signed_from_reader(reader, payload_size, path)
+            staged_manifest = (
+                _resolve_ext4_staged_manifest_from_reader(reader, payload_size, path)
+                if image_kind == "generic-base"
+                else None
+            )
             return {
                 "format": fmt,
                 "payload_size": payload_size,
                 "device_marker": device_marker or None,
-                "factory_user": _resolve_ext4_factory_user_from_reader(reader, payload_size, path),
-                "distro": _resolve_ext4_distro_from_reader(reader, payload_size, path),
+                "factory_user": factory_user,
+                "distro": distro,
+                "image_kind": image_kind,
+                "system_version": system_version,
+                "requires_signed_device_pkgs": requires_signed,
+                "staged_device": (
+                    str(staged_manifest.get("device") or "").strip().lower() or None
+                    if staged_manifest is not None
+                    else None
+                ),
+                "staged_distro": (
+                    str(staged_manifest.get("distro") or "").strip().lower() or None
+                    if staged_manifest is not None
+                    else None
+                ),
             }
 
         if len(head) >= 28 and struct.unpack_from("<I", head, 0)[0] == SPARSE_HEADER_MAGIC:
@@ -747,11 +848,16 @@ def resolve_boot_plan(
             ):
                 raise SystemExit(f"ERROR: invalid fastboot_products in boot-manifest.json: {raw_products!r}")
             fastboot_products = list(dict.fromkeys(p.strip() for p in raw_products))
+        kernel_release_raw = manifest.get("kernel_release")
+        if kernel_release_raw is not None and not isinstance(kernel_release_raw, str):
+            raise SystemExit(f"ERROR: invalid kernel_release in boot-manifest.json: {kernel_release_raw!r}")
+        kernel_release = (kernel_release_raw or "").strip() or None
         return plan, {
             "device": device_name,
             "fastboot_products": fastboot_products,
             "header_version": hdr_ver,
             "shell_mode": int(shell_mode) if type(shell_mode) is int else None,
+            "kernel_release": kernel_release,
             "parsed": parsed,
         }
 
@@ -800,6 +906,7 @@ def resolve_boot_plan(
         "fastboot_products": [],
         "header_version": hdr_ver,
         "shell_mode": None,
+        "kernel_release": None,
         "parsed": parsed,
     }
 
@@ -1152,12 +1259,30 @@ def preflight_fastboot_device(
                 if connected_profile is not None
                 else (expected_device.strip().lower() if expected_device else None)
             )
-            _verify_userdata_device_marker(
-                fpath,
-                ud_info.get("device_marker"),
-                target_codename,
-                target_desc="connected target device",
-            )
+            ud_dev = ud_info.get("device_marker")
+            if ud_info.get("image_kind") == "generic-base":
+                if ud_dev:
+                    raise SystemExit(
+                        f"ERROR: generic-base userdata image {fpath} unexpectedly contains /etc/headless-phone/device ({ud_dev!r})"
+                    )
+                staged_dev = ud_info.get("staged_device")
+                if not staged_dev:
+                    raise SystemExit(
+                        f"ERROR: generic-base userdata image {fpath} has no staged device packages "
+                        f"({FIRSTBOOT_PKGS_EXT4_DIR}/manifest.json); pass --device-pkgs"
+                    )
+                if target_codename and staged_dev != target_codename:
+                    raise SystemExit(
+                        f"ERROR: generic-base userdata image {fpath} has staged device packages for {staged_dev!r}, "
+                        f"but connected target device is {target_codename!r}"
+                    )
+            else:
+                _verify_userdata_device_marker(
+                    fpath,
+                    ud_dev,
+                    target_codename,
+                    target_desc="connected target device",
+                )
         if need > limit:
             raise SystemExit(
                 f"ERROR: image {fpath} ({need} bytes) exceeds partition {target_part!r} size ({limit} bytes) on {serial}"
@@ -1257,12 +1382,460 @@ def _validate_dtb_and_overlays_for_targets(
             raise SystemExit(f"ERROR: DTB/DTBO validation failed for {context_label}: {exc}") from exc
 
 
-def inject_seed_into_ext4(raw_ext4: Path, seed_dir: Path, files: dict[str, str]) -> Path:
+def _repack_ext4_to_sparse(work_ext4: Path, out_dir: Path) -> Path:
+    is_win = platform.system() == "Windows"
+    sparse_out = out_dir / "userdata-provisioned.simg"
+    if not is_win and shutil.which("img2simg"):
+        run_cmd(["img2simg", str(work_ext4), str(sparse_out)])
+        return sparse_out
+    if is_win:
+        chk = subprocess.run(["wsl", "sh", "-c", "command -v img2simg"], capture_output=True, check=False)
+        if chk.returncode == 0:
+            run_cmd(["wsl", "img2simg", to_wsl_path(work_ext4), to_wsl_path(sparse_out)])
+            return sparse_out
+    return work_ext4
+
+
+def _sha256_file(path: Path) -> tuple[str, int]:
+    h = hashlib.sha256()
+    total = 0
+    with path.open("rb") as fp:
+        while True:
+            chunk = fp.read(256 * 1024)
+            if not chunk:
+                break
+            h.update(chunk)
+            total += len(chunk)
+    return h.hexdigest(), total
+
+
+def _unpack_zstd_if_needed(src: Path, out_dir: Path) -> Path:
+    with src.open("rb") as fp:
+        magic = fp.read(4)
+    if magic != b"\x28\xb5\x2f\xfd":
+        return src
+    is_win = platform.system() == "Windows"
+    stem = src.name[:-4] if src.name.lower().endswith(".zst") else f"{src.name}.img"
+    dst = out_dir / stem
+    if not is_win:
+        if not shutil.which("zstd"):
+            raise SystemExit("ERROR: zstd is required to decompress .zst userdata images")
+        run_cmd(["zstd", "-d", "-f", "-q", "-o", str(dst), str(src)])
+    else:
+        if not shutil.which("wsl"):
+            raise SystemExit("ERROR: WSL with zstd is required on Windows to decompress .zst userdata images")
+        run_cmd(["wsl", "zstd", "-d", "-f", "-q", "-o", to_wsl_path(dst), to_wsl_path(src)])
+    return dst
+
+
+def _convert_simg_to_raw_ext4(src: Path, dst: Path) -> Path:
+    is_win = platform.system() == "Windows"
+    if not is_win:
+        if not shutil.which("simg2img"):
+            raise SystemExit(
+                "ERROR: simg2img (android-sdk-libsparse-utils) is required to unpack sparse .simg images "
+                "for --device-pkgs or --config injection"
+            )
+        run_cmd(["simg2img", str(src), str(dst)])
+    else:
+        if not shutil.which("wsl"):
+            raise SystemExit("ERROR: WSL with simg2img is required on Windows to unpack sparse .simg images")
+        run_cmd(["wsl", "simg2img", to_wsl_path(src), to_wsl_path(dst)])
+    return dst
+
+
+def validate_device_pkgs_bundle(
+    bundle_path: Path,
+    extract_dir: Path,
+    *,
+    expected_device: str | None,
+    expected_distro: str,
+    expected_system_version: str | None,
+    expected_kernel_release: str | None,
+    require_kernel_release: bool = False,
+    require_signed: bool = False,
+) -> tuple[dict[str, Any], list[tuple[str, Path, str, int]]]:
+    """Extract (if tar) and strictly validate a headless-phone-device-pkgs-<device>-<distro>.tar bundle.
+
+    Returns (manifest_dict, staged_files) where staged_files is a list of
+    (filename, local_path, sha256_hex, size_bytes) in deterministic staging order.
+    """
+    if not bundle_path.exists():
+        raise SystemExit(f"ERROR: missing --device-pkgs bundle: {bundle_path}")
+
+    entries: dict[str, Path] = {}
+    if bundle_path.is_dir():
+        total_bytes = 0
+        for child in sorted(bundle_path.iterdir(), key=lambda p: p.name):
+            if child.is_symlink() or not child.is_file():
+                raise SystemExit(
+                    f"ERROR: --device-pkgs directory {bundle_path} contains non-regular entry: {child.name!r}"
+                )
+            if not SAFE_STAGE_FILENAME_RE.match(child.name):
+                raise SystemExit(f"ERROR: unsafe filename in --device-pkgs directory: {child.name!r}")
+            total_bytes += child.stat().st_size
+            if total_bytes > MAX_DEVICE_PKGS_TOTAL_BYTES:
+                raise SystemExit(
+                    f"ERROR: --device-pkgs bundle exceeds maximum allowed size ({MAX_DEVICE_PKGS_TOTAL_BYTES} bytes)"
+                )
+            entries[child.name] = child
+    else:
+        extract_dir.mkdir(parents=True, exist_ok=True)
+        total_bytes = 0
+        try:
+            with tarfile.open(bundle_path, mode="r:*") as tf:
+                for member in tf.getmembers():
+                    raw_name = member.name
+                    if raw_name in (".", "./"):
+                        continue
+                    clean_name = raw_name[2:] if raw_name.startswith("./") else raw_name
+                    if (
+                        not clean_name
+                        or "/" in clean_name
+                        or "\\" in clean_name
+                        or clean_name in (".", "..")
+                        or not SAFE_STAGE_FILENAME_RE.match(clean_name)
+                    ):
+                        raise SystemExit(
+                            f"ERROR: unsafe tar member path {raw_name!r} in --device-pkgs archive {bundle_path}"
+                        )
+                    if not member.isfile():
+                        raise SystemExit(
+                            f"ERROR: non-regular tar member {raw_name!r} in --device-pkgs archive {bundle_path}"
+                        )
+                    if clean_name in entries:
+                        raise SystemExit(
+                            f"ERROR: duplicate tar member {clean_name!r} in --device-pkgs archive {bundle_path}"
+                        )
+                    if member.size < 0 or total_bytes + member.size > MAX_DEVICE_PKGS_TOTAL_BYTES:
+                        raise SystemExit(
+                            f"ERROR: --device-pkgs archive {bundle_path} exceeds maximum allowed size "
+                            f"({MAX_DEVICE_PKGS_TOTAL_BYTES} bytes)"
+                        )
+                    src_fp = tf.extractfile(member)
+                    if src_fp is None:
+                        raise SystemExit(f"ERROR: failed to read {clean_name!r} from {bundle_path}")
+                    dst_path = extract_dir / clean_name
+                    with src_fp, dst_path.open("wb") as out_fp:
+                        shutil.copyfileobj(src_fp, out_fp, length=256 * 1024)
+                    total_bytes += dst_path.stat().st_size
+                    entries[clean_name] = dst_path
+        except (tarfile.TarError, OSError) as exc:
+            raise SystemExit(f"ERROR: invalid --device-pkgs tar archive {bundle_path}: {exc}") from exc
+
+    if "manifest.json" not in entries:
+        raise SystemExit(f"ERROR: --device-pkgs bundle {bundle_path} is missing manifest.json")
+    if "SHA256SUMS.txt" not in entries:
+        raise SystemExit(f"ERROR: --device-pkgs bundle {bundle_path} is missing SHA256SUMS.txt")
+
+    # Verify SHA256SUMS.txt covers every single file except itself, with zero extras and exact digests.
+    sha_map: dict[str, str] = {}
+    sha_raw = entries["SHA256SUMS.txt"].read_text(encoding="utf-8")
+    for line_no, raw_line in enumerate(sha_raw.splitlines(), start=1):
+        line = raw_line.strip("\r")
+        if not line:
+            continue
+        m = SHA256_LINE_RE.match(line)
+        if not m:
+            raise SystemExit(
+                f"ERROR: malformed line {line_no} in SHA256SUMS.txt of {bundle_path}: {line!r}"
+            )
+        digest, fname = m.group(1).lower(), m.group(2)
+        if not SAFE_STAGE_FILENAME_RE.match(fname):
+            raise SystemExit(f"ERROR: unsafe filename {fname!r} in SHA256SUMS.txt of {bundle_path}")
+        if fname in sha_map:
+            raise SystemExit(f"ERROR: duplicate entry {fname!r} in SHA256SUMS.txt of {bundle_path}")
+        sha_map[fname] = digest
+
+    expected_hashed_names = set(entries.keys()) - {"SHA256SUMS.txt"}
+    missing_from_sums = sorted(expected_hashed_names - set(sha_map.keys()))
+    if missing_from_sums:
+        raise SystemExit(
+            f"ERROR: --device-pkgs bundle {bundle_path} contains file(s) missing from SHA256SUMS.txt: "
+            f"{', '.join(missing_from_sums)}"
+        )
+    missing_from_bundle = sorted(set(sha_map.keys()) - expected_hashed_names)
+    if missing_from_bundle:
+        raise SystemExit(
+            f"ERROR: SHA256SUMS.txt in {bundle_path} references missing file(s): {', '.join(missing_from_bundle)}"
+        )
+
+    actual_digests: dict[str, tuple[str, int]] = {}
+    for fname, fpath in sorted(entries.items()):
+        digest, sz = _sha256_file(fpath)
+        actual_digests[fname] = (digest, sz)
+        if fname != "SHA256SUMS.txt" and digest != sha_map[fname]:
+            raise SystemExit(
+                f"ERROR: SHA-256 mismatch for {fname!r} in {bundle_path} "
+                f"(expected {sha_map[fname]}, got {digest})"
+            )
+
+    try:
+        manifest = json.loads(entries["manifest.json"].read_text(encoding="utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise SystemExit(f"ERROR: invalid manifest.json in {bundle_path}: {exc}") from exc
+    if not isinstance(manifest, dict):
+        raise SystemExit(f"ERROR: manifest.json in {bundle_path} must be a JSON object")
+    if type(manifest.get("schema_version")) is not int or manifest["schema_version"] != 1:
+        raise SystemExit(
+            f"ERROR: unsupported manifest.json schema_version={manifest.get('schema_version')!r} in {bundle_path}"
+        )
+
+    m_device = str(manifest.get("device") or "").strip()
+    if not MANIFEST_DEVICE_RE.fullmatch(m_device):
+        raise SystemExit(
+            f"ERROR: manifest.json in {bundle_path} has invalid or non-canonical device {m_device!r}"
+        )
+    if expected_device and m_device != expected_device.strip().lower():
+        raise SystemExit(
+            f"ERROR: --device-pkgs bundle targets device {m_device!r}, "
+            f"but flashing plan targets {expected_device!r}"
+        )
+
+    m_distro = str(manifest.get("distro") or "").strip()
+    if m_distro not in DISTROS:
+        raise SystemExit(f"ERROR: manifest.json in {bundle_path} has invalid distro {m_distro!r}")
+    if m_distro != expected_distro:
+        raise SystemExit(
+            f"ERROR: --device-pkgs bundle targets distro {m_distro!r}, "
+            f"but base rootfs image is {expected_distro!r}"
+        )
+
+    want_pkg_fmt = "deb" if expected_distro == "debian" else "arch"
+    m_pkg_fmt = str(manifest.get("package_format") or "").strip()
+    if m_pkg_fmt != want_pkg_fmt:
+        raise SystemExit(
+            f"ERROR: manifest.json in {bundle_path} has package_format={m_pkg_fmt!r} (expected {want_pkg_fmt!r})"
+        )
+
+    m_req_sys = str(manifest.get("required_system_version") or "").strip()
+    if not m_req_sys:
+        raise SystemExit(f"ERROR: manifest.json in {bundle_path} is missing 'required_system_version'")
+    if not expected_system_version:
+        raise SystemExit(
+            "ERROR: generic-base rootfs image is missing /etc/headless-phone/system-version; refusing unversioned base"
+        )
+    if m_req_sys != expected_system_version:
+        raise SystemExit(
+            f"ERROR: --device-pkgs requires system_version={m_req_sys!r}, "
+            f"but base rootfs image has /etc/headless-phone/system-version={expected_system_version!r}"
+        )
+
+    m_krel = str(manifest.get("kernel_release") or "").strip()
+    if not MANIFEST_KVER_RE.fullmatch(m_krel):
+        raise SystemExit(f"ERROR: manifest.json in {bundle_path} has invalid 'kernel_release' {m_krel!r}")
+    if require_kernel_release and not expected_kernel_release:
+        raise SystemExit(
+            "ERROR: boot-manifest.json is missing kernel_release; generic-base rootfs + --device-pkgs "
+            "requires a boot bundle with matching kernel_release metadata"
+        )
+    if expected_kernel_release and m_krel != expected_kernel_release:
+        raise SystemExit(
+            f"ERROR: --device-pkgs kernel_release={m_krel!r} does not match "
+            f"boot-manifest.json kernel_release={expected_kernel_release!r}"
+        )
+
+    for svc_key in ("enable_services", "disable_services"):
+        raw_svcs = manifest.get(svc_key)
+        if raw_svcs is None:
+            continue
+        if not isinstance(raw_svcs, list):
+            raise SystemExit(f"ERROR: manifest.json {svc_key} in {bundle_path} must be a list")
+        for unit in raw_svcs:
+            if not isinstance(unit, str) or not MANIFEST_UNIT_RE.fullmatch(unit.strip()):
+                raise SystemExit(f"ERROR: invalid unit {unit!r} in manifest.json {svc_key} of {bundle_path}")
+
+    pkgs = manifest.get("packages")
+    if not isinstance(pkgs, list) or not pkgs:
+        raise SystemExit(f"ERROR: manifest.json in {bundle_path} has no packages list")
+
+    is_signed = bool(manifest.get("signed", False))
+    any_sig_present = any(name.endswith(".sig") for name in entries)
+    must_have_sigs = is_signed or require_signed or any_sig_present
+    if require_signed and not is_signed:
+        raise SystemExit(
+            f"ERROR: base rootfs requires GPG-signed device packages (/etc/headless-phone/require-signed-firstboot-pkgs), "
+            f"but {bundle_path} is unsigned (signed != true)"
+        )
+    seen_roles: set[str] = set()
+    seen_pkg_names: set[str] = set()
+    declared_files: set[str] = {"manifest.json", "SHA256SUMS.txt"}
+    if "manifest.json.sig" in entries:
+        declared_files.add("manifest.json.sig")
+    elif must_have_sigs:
+        raise SystemExit(
+            f"ERROR: detached signature 'manifest.json.sig' is required but missing in {bundle_path}"
+        )
+    for entry in pkgs:
+        if not isinstance(entry, dict):
+            raise SystemExit(f"ERROR: malformed package entry in manifest.json of {bundle_path}")
+        role = str(entry.get("role") or "").strip()
+        fname = str(entry.get("filename") or "").strip()
+        want_sha = str(entry.get("sha256") or "").strip().lower()
+        want_size = entry.get("size")
+        if role not in ALLOWED_DEVICE_PKG_ROLES:
+            raise SystemExit(f"ERROR: unsupported package role {role!r} in manifest.json of {bundle_path}")
+        if fname in seen_pkg_names:
+            raise SystemExit(f"ERROR: duplicate package entry {fname!r} in manifest.json of {bundle_path}")
+        seen_pkg_names.add(fname)
+        if fname not in entries:
+            raise SystemExit(f"ERROR: manifest.json references missing package file {fname!r} in {bundle_path}")
+        got_sha, got_size = actual_digests[fname]
+        if got_sha != want_sha:
+            raise SystemExit(
+                f"ERROR: manifest.json sha256 mismatch for {fname!r} (manifest={want_sha}, actual={got_sha})"
+            )
+        if type(want_size) is not int or want_size <= 0 or got_size != want_size:
+            raise SystemExit(
+                f"ERROR: manifest.json size mismatch or empty file for {fname!r} (manifest={want_size!r}, actual={got_size})"
+            )
+        seen_roles.add(role)
+        declared_files.add(fname)
+
+        sig_name = f"{fname}.sig"
+        if sig_name in entries:
+            declared_files.add(sig_name)
+        elif must_have_sigs:
+            raise SystemExit(
+                f"ERROR: detached signature {sig_name!r} is required but missing in {bundle_path}"
+            )
+
+    missing_roles = sorted(REQUIRED_DEVICE_PKG_ROLES - seen_roles)
+    if missing_roles:
+        raise SystemExit(
+            f"ERROR: --device-pkgs bundle {bundle_path} is missing required package role(s): {', '.join(missing_roles)}"
+        )
+
+    undeclared = sorted(set(entries.keys()) - declared_files)
+    if undeclared:
+        raise SystemExit(
+            f"ERROR: --device-pkgs bundle {bundle_path} contains undeclared file(s) not in manifest.json: "
+            f"{', '.join(undeclared)}"
+        )
+
+    staged_files = [
+        (fname, entries[fname], actual_digests[fname][0], actual_digests[fname][1])
+        for fname in sorted(entries.keys())
+    ]
+    return manifest, staged_files
+
+
+def _stream_debugfs_cat_sha256(is_win: bool, img_arg: str, ext4_path: str) -> tuple[str, int]:
+    """Stream a file out of an ext4 image via `debugfs -R 'cat ...'` and return (sha256_hex, byte_len)."""
+    cmd = (["wsl", "debugfs"] if is_win else ["debugfs"]) + ["-R", f'cat "{ext4_path}"', img_arg]
+    h = hashlib.sha256()
+    total = 0
+    with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+        assert proc.stdout is not None and proc.stderr is not None
+        while True:
+            chunk = proc.stdout.read(256 * 1024)
+            if not chunk:
+                break
+            h.update(chunk)
+            total += len(chunk)
+        stderr_bytes = proc.stderr.read()
+        rc = proc.wait()
+    if rc != 0:
+        raise SystemExit(
+            f"ERROR: debugfs read-back failed for {ext4_path} (rc={rc}): "
+            f"{stderr_bytes.decode('utf-8', errors='replace').strip()}"
+        )
+    return h.hexdigest(), total
+
+
+def inject_device_pkgs_into_ext4(
+    work_ext4: Path,
+    staged_files: list[tuple[str, Path, str, int]],
+    scratch_dir: Path,
+) -> None:
+    """Stage validated device packages into /var/lib/headless-phone/firstboot-pkgs/ inside work_ext4,
+    set root-only directory permissions (0700) and file modes (0644), and verify SHA-256 read-back."""
+    is_win = platform.system() == "Windows"
+    if not is_win and not shutil.which("debugfs"):
+        raise SystemExit("ERROR: debugfs (e2fsprogs) is required to stage --device-pkgs into userdata")
+    if is_win and not shutil.which("wsl"):
+        raise SystemExit("ERROR: WSL with e2fsprogs (debugfs) is required on Windows to stage --device-pkgs")
+
+    img_arg = to_wsl_path(work_ext4) if is_win else str(work_ext4)
+
+    prep_cmds = [
+        'mkdir "/var"',
+        'mkdir "/var/lib"',
+        'mkdir "/var/lib/headless-phone"',
+        f'mkdir "{FIRSTBOOT_PKGS_EXT4_DIR}"',
+        f'sif "{FIRSTBOOT_PKGS_EXT4_DIR}" mode 040700',
+        f'sif "{FIRSTBOOT_PKGS_EXT4_DIR}" uid 0',
+        f'sif "{FIRSTBOOT_PKGS_EXT4_DIR}" gid 0',
+    ]
+    prep_file = scratch_dir / "debugfs-stage-prep.cmds"
+    prep_file.write_text("\n".join(prep_cmds) + "\n", encoding="utf-8", newline="\n")
+    prep_arg = to_wsl_path(prep_file) if is_win else str(prep_file)
+    run_debugfs(is_win, ["-w", "-f", prep_arg, img_arg])
+
+    # Clear any stale entries from previous staging runs before writing fresh files.
+    ls_res = run_debugfs(is_win, ["-R", f'ls -p "{FIRSTBOOT_PKGS_EXT4_DIR}"', img_arg])
+    if ls_res.returncode == 0:
+        for line in ls_res.stdout.splitlines():
+            parts = line.split("/")
+            if len(parts) < 7:
+                continue
+            entry_name = parts[5]
+            if not entry_name or entry_name in (".", ".."):
+                continue
+            if not SAFE_STAGE_FILENAME_RE.match(entry_name):
+                raise SystemExit(
+                    f"ERROR: unexpected unsafe entry {entry_name!r} inside {FIRSTBOOT_PKGS_EXT4_DIR}"
+                )
+            run_debugfs(is_win, ["-w", "-R", f'rm "{FIRSTBOOT_PKGS_EXT4_DIR}/{entry_name}"', img_arg])
+
+    for fname, host_path, want_sha, want_size in staged_files:
+        src_arg = to_wsl_path(host_path) if is_win else str(host_path)
+        dst_path = f"{FIRSTBOOT_PKGS_EXT4_DIR}/{fname}"
+        run_debugfs(is_win, ["-w", "-R", f'rm "{dst_path}"', img_arg])
+
+        wres = run_debugfs(is_win, ["-w", "-R", f'write "{src_arg}" "{dst_path}"', img_arg])
+        if wres.returncode != 0 or "EXT2" in wres.stderr or "not found" in wres.stderr.lower():
+            raise SystemExit(f"ERROR: debugfs write failed for {dst_path}: {wres.stderr.strip()}")
+
+        for attr_cmd in (
+            f'sif "{dst_path}" mode 0100644',
+            f'sif "{dst_path}" uid 0',
+            f'sif "{dst_path}" gid 0',
+        ):
+            sres = run_debugfs(is_win, ["-w", "-R", attr_cmd, img_arg])
+            if sres.returncode != 0 or "not found" in sres.stderr.lower():
+                raise SystemExit(f"ERROR: debugfs '{attr_cmd}' failed: {sres.stderr.strip()}")
+
+        got_sha, got_size = _stream_debugfs_cat_sha256(is_win, img_arg, dst_path)
+        if got_size != want_size or got_sha != want_sha:
+            raise SystemExit(
+                f"ERROR: read-back verification failed for {dst_path} "
+                f"(got size={got_size} sha256={got_sha}, expected size={want_size} sha256={want_sha})"
+            )
+
+        st = run_debugfs(is_win, ["-R", f'stat "{dst_path}"', img_arg])
+        if "Mode:  0100644" not in st.stdout and "Mode: 0100644" not in st.stdout and "0644" not in st.stdout:
+            raise SystemExit(f"ERROR: mode verification failed for {dst_path}:\n{st.stdout}")
+
+    print(f"Verified device-pkgs staging ({len(staged_files)} files) -> {FIRSTBOOT_PKGS_EXT4_DIR}")
+
+
+def inject_seed_into_ext4(
+    raw_ext4: Path,
+    seed_dir: Path,
+    files: dict[str, str],
+    *,
+    convert_to_sparse: bool = True,
+    in_place: bool = False,
+) -> Path:
     """Inject cloud-init NoCloud seed files into a copy of raw_ext4 via debugfs -w,
     set root-only ownership/mode, verify byte-for-byte read-back, and convert to sparse
     when img2simg is available."""
-    work_ext4 = seed_dir / "userdata-provisioned.ext4"
-    shutil.copy2(raw_ext4, work_ext4)
+    if in_place:
+        work_ext4 = raw_ext4
+    else:
+        work_ext4 = seed_dir / "userdata-provisioned.ext4"
+        shutil.copy2(raw_ext4, work_ext4)
 
     is_win = platform.system() == "Windows"
     if not is_win and not shutil.which("debugfs"):
@@ -1334,17 +1907,9 @@ def inject_seed_into_ext4(raw_ext4: Path, seed_dir: Path, files: dict[str, str])
 
     print(f"Verified NoCloud seed injection ({', '.join(files)}) -> {SEED_EXT4_DIR}")
 
-    sparse_out = seed_dir / "userdata-provisioned.simg"
-    if not is_win and shutil.which("img2simg"):
-        run_cmd(["img2simg", str(work_ext4), str(sparse_out)])
-        return sparse_out
-    if is_win:
-        chk = subprocess.run(["wsl", "sh", "-c", "command -v img2simg"], capture_output=True, check=False)
-        if chk.returncode == 0:
-            run_cmd(["wsl", "img2simg", img_arg, to_wsl_path(sparse_out)])
-            return sparse_out
-
-    return work_ext4
+    if not convert_to_sparse:
+        return work_ext4
+    return _repack_ext4_to_sparse(work_ext4, seed_dir)
 
 
 def _parse_profile_env(env_path: Path) -> dict[str, Any]:
@@ -1486,7 +2051,18 @@ def main(argv: list[str] | None = None) -> int:
         help="Explicitly allow retaining an existing device boot partition omitted from the bundle (repeatable)",
     )
     parser.add_argument("--serial", default=None, help="Fastboot device serial (optional if only one device connected)")
-    parser.add_argument("--userdata", type=Path, default=None, help="Optional rootfs image (.ext4 or .simg) to flash to userdata")
+    parser.add_argument(
+        "--userdata",
+        type=Path,
+        default=None,
+        help="Optional rootfs image (.ext4, .simg, or .simg.zst with --device-pkgs) to flash to userdata",
+    )
+    parser.add_argument(
+        "--device-pkgs",
+        type=Path,
+        default=None,
+        help="Path to headless-phone-device-pkgs-<device>-<distro>.tar (or directory) for generic-base rootfs images",
+    )
     parser.add_argument(
         "--distro",
         choices=["auto", *DISTROS],
@@ -1611,8 +2187,10 @@ def main(argv: list[str] | None = None) -> int:
         )
 
     if args.ram_boot:
-        if args.userdata is not None or args.vbmeta is not None:
-            raise SystemExit("ERROR: --ram-boot is non-destructive and cannot be combined with --userdata or --vbmeta")
+        if args.userdata is not None or args.vbmeta is not None or args.device_pkgs is not None:
+            raise SystemExit(
+                "ERROR: --ram-boot is non-destructive and cannot be combined with --userdata, --device-pkgs, or --vbmeta"
+            )
         if args.slot is not None:
             raise SystemExit("ERROR: --ram-boot does not flash a slot; omit --slot")
         multi_vendor = any(p in ("vendor_boot", "vendor_kernel_boot", "init_boot") for p, _ in plan)
@@ -1661,26 +2239,17 @@ def main(argv: list[str] | None = None) -> int:
     )
     if has_seed_opts and args.userdata is None:
         raise SystemExit("ERROR: pre-boot provisioning flags require --userdata <rootfs.ext4>")
+    if args.device_pkgs is not None and args.userdata is None:
+        raise SystemExit("ERROR: --device-pkgs requires --userdata <base-rootfs-<distro>.simg.zst|.simg|.ext4>")
+    if args.device_pkgs is not None and not args.device_pkgs.exists():
+        raise SystemExit(f"ERROR: missing --device-pkgs path: {args.device_pkgs}")
     if args.distro != "auto" and args.userdata is None:
         raise SystemExit("ERROR: --distro requires --userdata <rootfs.ext4>")
-    if args.userdata is not None:
-        ud_meta = validate_userdata_image(args.userdata, require_raw_ext4=has_seed_opts)
-        if args.distro not in ("auto", ud_meta["distro"]):
-            raise SystemExit(
-                f"ERROR: --distro {args.distro} does not match userdata rootfs image {args.userdata}, "
-                f"which is {ud_meta['distro']!r} (/etc/headless-phone/distro)"
-            )
-        expected_codename = (
-            active_profile["codename"]
-            if active_profile is not None
-            else (expected_device.strip().lower() if expected_device else None)
-        )
-        _verify_userdata_device_marker(
-            args.userdata,
-            ud_meta.get("device_marker"),
-            expected_codename,
-            target_desc="flashing plan target",
-        )
+    expected_codename = (
+        active_profile["codename"]
+        if active_profile is not None
+        else (expected_device.strip().lower() if expected_device else None)
+    )
 
     fastboot = find_fastboot() if not args.dry_run else (shutil.which("fastboot") or "fastboot")
     pinned_serial = args.serial
@@ -1710,51 +2279,147 @@ def main(argv: list[str] | None = None) -> int:
     with tempfile.TemporaryDirectory(prefix="headless-flash-") as tmp:
         tmp_dir = Path(tmp)
         userdata_to_flash = args.userdata
+        ud_meta: dict[str, Any] = {}
+        staged_device_files: list[tuple[str, Path, str, int]] = []
 
-        if has_seed_opts and args.userdata is not None:
-            cfg = load_yaml_config(args.config) if args.config else {}
-            if args.hostname:
-                cfg["hostname"] = args.hostname
-            if args.user:
-                cfg["user"] = args.user
-            if args.password is not None:
-                cfg["password"] = args.password
-            if args.disable_password_auth:
-                cfg["disable_password_auth"] = True
-            if args.wifi_mode:
-                cfg["wifi_mode"] = args.wifi_mode
-            if args.wifi_ssid:
-                cfg["wifi_ssid"] = args.wifi_ssid
-            if args.wifi_security:
-                cfg["wifi_security"] = args.wifi_security
-            if args.wifi_psk is not None:
-                cfg["wifi_psk"] = args.wifi_psk
-            if args.wifi_country:
-                cfg["wifi_country"] = args.wifi_country
-            if args.wifi_ap_band:
-                cfg["wifi_ap_band"] = args.wifi_ap_band
-            if args.wifi_ap_ip:
-                cfg["wifi_ap_ip"] = args.wifi_ap_ip
-            if args.static_ip:
-                cfg["static_ip"] = args.static_ip
-            if args.gateway:
-                cfg["gateway"] = args.gateway
-            if args.dns:
-                cfg["dns"] = list(cfg.get("dns") or []) + list(args.dns)
-            keys = list(cfg.get("ssh_authorized_keys") or [])
-            for item in args.ssh_key:
-                p = Path(item)
-                keys.append(p.read_text(encoding="utf-8").strip() if p.is_file() else item.strip())
-            if keys:
-                cfg["ssh_authorized_keys"] = keys
-
-            files = build_seed(cfg, image_factory_user=ud_meta.get("factory_user"), distro=ud_meta["distro"])
-            write_seed_dir(tmp_dir, files)
-
-            if not args.dry_run:
-                userdata_to_flash = inject_seed_into_ext4(args.userdata, tmp_dir, files)
+        if args.userdata is not None:
+            if args.device_pkgs is None and args.userdata.name.startswith("base-rootfs-") and args.userdata.suffix.lower() == ".zst":
+                raise SystemExit(
+                    f"ERROR: {args.userdata} looks like a compressed generic-base rootfs image; "
+                    "pass --device-pkgs <headless-phone-device-pkgs-<device>-<distro>.tar>"
+                )
+            inspect_userdata = (
+                _unpack_zstd_if_needed(args.userdata, tmp_dir) if args.device_pkgs is not None else args.userdata
+            )
+            ud_meta = validate_userdata_image(
+                inspect_userdata,
+                require_raw_ext4=(has_seed_opts and args.device_pkgs is None),
+            )
+            if args.distro not in ("auto", ud_meta["distro"]):
+                raise SystemExit(
+                    f"ERROR: --distro {args.distro} does not match userdata rootfs image {args.userdata}, "
+                    f"which is {ud_meta['distro']!r} (/etc/headless-phone/distro)"
+                )
+            image_kind = ud_meta.get("image_kind")
+            ud_dev = ud_meta.get("device_marker")
+            if image_kind == "generic-base":
+                if ud_dev:
+                    raise SystemExit(
+                        f"ERROR: generic-base userdata image {args.userdata} unexpectedly contains "
+                        f"/etc/headless-phone/device ({ud_dev!r})"
+                    )
+                if args.device_pkgs is None:
+                    raise SystemExit(
+                        f"ERROR: userdata image {args.userdata} is a generic-base rootfs "
+                        "(/etc/headless-phone/image-kind == 'generic-base'); "
+                        "pass --device-pkgs <headless-phone-device-pkgs-<device>-<distro>.tar>"
+                    )
+                _, staged_device_files = validate_device_pkgs_bundle(
+                    args.device_pkgs,
+                    tmp_dir / "device-pkgs-src",
+                    expected_device=expected_codename,
+                    expected_distro=ud_meta["distro"],
+                    expected_system_version=ud_meta.get("system_version"),
+                    expected_kernel_release=boot_meta.get("kernel_release"),
+                    require_kernel_release=True,
+                    require_signed=bool(ud_meta.get("requires_signed_device_pkgs")),
+                )
             else:
-                print(f"[dry-run] would inject NoCloud seed ({', '.join(files)}) into {args.userdata}")
+                if args.device_pkgs is not None:
+                    raise SystemExit(
+                        f"ERROR: --device-pkgs can only be used with a generic-base rootfs image "
+                        f"(/etc/headless-phone/image-kind == 'generic-base'), not {args.userdata}"
+                    )
+                if expected_codename:
+                    if not ud_dev:
+                        raise SystemExit(
+                            f"ERROR: userdata rootfs image {args.userdata} is missing readable "
+                            f"/etc/headless-phone/device (expected {expected_codename!r}); "
+                            "refusing to flash unverified rootfs image"
+                        )
+                    if ud_dev != expected_codename:
+                        raise SystemExit(
+                            f"ERROR: userdata rootfs image {args.userdata} targets device {ud_dev!r}, "
+                            f"but flashing plan targets {expected_codename!r} (refusing mismatched rootfs)"
+                        )
+
+            needs_mutation = bool(staged_device_files) or has_seed_opts
+            if needs_mutation:
+                seed_files: dict[str, str] = {}
+                if has_seed_opts:
+                    if args.device_pkgs is None and inspect_userdata.suffix == ".simg":
+                        raise SystemExit(
+                            "ERROR: pass the raw .ext4 rootfs image (not .simg) when injecting pre-boot config"
+                        )
+                    cfg = load_yaml_config(args.config) if args.config else {}
+                    if args.hostname:
+                        cfg["hostname"] = args.hostname
+                    if args.user:
+                        cfg["user"] = args.user
+                    if args.password is not None:
+                        cfg["password"] = args.password
+                    if args.disable_password_auth:
+                        cfg["disable_password_auth"] = True
+                    if args.wifi_mode:
+                        cfg["wifi_mode"] = args.wifi_mode
+                    if args.wifi_ssid:
+                        cfg["wifi_ssid"] = args.wifi_ssid
+                    if args.wifi_security:
+                        cfg["wifi_security"] = args.wifi_security
+                    if args.wifi_psk is not None:
+                        cfg["wifi_psk"] = args.wifi_psk
+                    if args.wifi_country:
+                        cfg["wifi_country"] = args.wifi_country
+                    if args.wifi_ap_band:
+                        cfg["wifi_ap_band"] = args.wifi_ap_band
+                    if args.wifi_ap_ip:
+                        cfg["wifi_ap_ip"] = args.wifi_ap_ip
+                    if args.static_ip:
+                        cfg["static_ip"] = args.static_ip
+                    if args.gateway:
+                        cfg["gateway"] = args.gateway
+                    if args.dns:
+                        cfg["dns"] = list(cfg.get("dns") or []) + list(args.dns)
+                    keys = list(cfg.get("ssh_authorized_keys") or [])
+                    for item in args.ssh_key:
+                        p = Path(item)
+                        keys.append(p.read_text(encoding="utf-8").strip() if p.is_file() else item.strip())
+                    if keys:
+                        cfg["ssh_authorized_keys"] = keys
+
+                    seed_files = build_seed(
+                        cfg,
+                        image_factory_user=ud_meta.get("factory_user"),
+                        distro=ud_meta["distro"],
+                    )
+                    write_seed_dir(tmp_dir, seed_files)
+
+                if not args.dry_run:
+                    work_ext4 = tmp_dir / "userdata-provisioned.ext4"
+                    if ud_meta["format"] == "sparse":
+                        _convert_simg_to_raw_ext4(inspect_userdata, work_ext4)
+                    else:
+                        shutil.copy2(inspect_userdata, work_ext4)
+
+                    if staged_device_files:
+                        inject_device_pkgs_into_ext4(work_ext4, staged_device_files, tmp_dir)
+                    if seed_files:
+                        inject_seed_into_ext4(
+                            work_ext4,
+                            tmp_dir,
+                            seed_files,
+                            convert_to_sparse=False,
+                            in_place=True,
+                        )
+                    userdata_to_flash = _repack_ext4_to_sparse(work_ext4, tmp_dir)
+                else:
+                    if staged_device_files:
+                        print(
+                            f"[dry-run] would stage {len(staged_device_files)} device-pkgs files "
+                            f"from {args.device_pkgs} into {args.userdata}"
+                        )
+                    if seed_files:
+                        print(f"[dry-run] would inject NoCloud seed ({', '.join(seed_files)}) into {args.userdata}")
 
         flash_targets: list[tuple[str, Path]] = []
         if args.vbmeta is not None:

@@ -10,7 +10,7 @@ import { buildBootBundleWantedFiles, finalizeBootBundle } from "../archive/boot-
 import { StreamingTarExtractor } from "../archive/tar";
 import { checkFrigatePinCompatibility, LEGACY_FACTORY_USER } from "../config/schema";
 import { isTensorFrigateSoc } from "../types/devices";
-import { assertSha256Match, StreamingSha256 } from "../crypto/sha256";
+import { assertSha256Match, parseSha256Sums, StreamingSha256 } from "../crypto/sha256";
 import {
   OpfsSyncBackingStore,
   RawExt4BlockWriter,
@@ -24,6 +24,7 @@ import ext4WasmUrl from "../wasm/ext4-seed.wasm?url";
 import zstdWasmUrl from "../wasm/zstd-stream.wasm?url";
 import type {
   BootBundleResult,
+  DevicePkgsSource,
   UserdataPrepareResult,
   WorkerProgressEvent,
   WorkerRequest,
@@ -227,6 +228,352 @@ async function handlePrepareBootBundle(
   });
 }
 
+const STAGE_BASENAME_RE = /^[A-Za-z0-9][A-Za-z0-9._+~@-]{0,199}$/;
+const MANIFEST_DEVICE_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
+const MANIFEST_KVER_RE = /^[A-Za-z0-9][A-Za-z0-9._+-]{0,127}$/;
+const MANIFEST_UNIT_RE = /^[A-Za-z0-9_.@-]+\.(?:service|socket|timer|target)$/;
+const ALLOWED_DEVICE_PKG_ROLES = new Set(["device", "kernel-versioned", "kernel-meta", "extra"]);
+const MAX_DEVICE_PKG_ENTRY_BYTES = 256 * 1024 * 1024;
+
+interface DevicePkgsManifest {
+  schema_version: number;
+  device: string;
+  distro: string;
+  package_format: string;
+  version: string;
+  required_system_version: string;
+  kernel_release: string;
+  signed?: boolean;
+  enable_services?: unknown;
+  disable_services?: unknown;
+  capabilities?: {
+    has_wave6_vpu_worker?: boolean;
+    runtimes?: string[];
+  };
+  packages: Array<{
+    filename: string;
+    role: string;
+    size: number;
+    sha256: string;
+  }>;
+}
+
+async function stageDevicePkgsIntoExt4(
+  reqId: number,
+  ext4: Ext4SeedWasm,
+  store: SparseBlockStore,
+  source: DevicePkgsSource,
+  constraints: {
+    expectedDevice?: string;
+    expectedDistro: string;
+    expectedSystemVersion: string | null;
+    expectedKernelRelease?: string;
+    requiresSignedDevicePkgs?: boolean;
+  }
+): Promise<DevicePkgsManifest> {
+  const session = ext4.openFirstbootStageSession(store);
+  const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+  const outerHasher = new StreamingSha256();
+  const stagedFiles: Array<{ name: string; size: number; sha256: string; mode: number }> = [];
+  const stagedByName = new Map<string, { size: number; sha256: string }>();
+  const smallMetaBuffers = new Map<string, Uint8Array>();
+
+  let activeFileName: string | null = null;
+  let activeHasher: StreamingSha256 | null = null;
+  let activeSize = 0;
+  let activeSmallChunks: Uint8Array[] | null = null;
+
+  const tar = new StreamingTarExtractor({
+    maxEntries: 64,
+    strictFlatFiles: true,
+    streamSink: {
+      onEntryStart(name, size) {
+        if (!name || name.includes("/") || !STAGE_BASENAME_RE.test(name)) {
+          throw new Error(`Device package archive contains unsafe entry name '${name}'.`);
+        }
+        if (size > MAX_DEVICE_PKG_ENTRY_BYTES) {
+          throw new Error(`Device package entry '${name}' (${size} B) exceeds safety cap.`);
+        }
+        if (stagedByName.has(name)) {
+          throw new Error(`Device package archive contains duplicate entry '${name}'.`);
+        }
+        session.openFile(name, 0o644);
+        activeFileName = name;
+        activeHasher = new StreamingSha256();
+        activeSize = 0;
+        activeSmallChunks = (name === "manifest.json" || name === "SHA256SUMS.txt") && size <= 256 * 1024 ? [] : null;
+        return true;
+      },
+      onEntryChunk(name, chunk) {
+        if (activeFileName !== name || !activeHasher) {
+          throw new Error(`Unexpected streaming tar chunk for '${name}'.`);
+        }
+        session.writeChunk(chunk);
+        activeHasher.update(chunk);
+        activeSize += chunk.byteLength;
+        if (activeSmallChunks) {
+          activeSmallChunks.push(chunk.slice());
+        }
+      },
+      onEntryEnd(name) {
+        if (activeFileName !== name || !activeHasher) {
+          throw new Error(`Unexpected streaming tar end for '${name}'.`);
+        }
+        session.closeFile();
+        const sha = activeHasher.digestHex();
+        stagedFiles.push({ name, size: activeSize, sha256: sha, mode: 0o644 });
+        stagedByName.set(name, { size: activeSize, sha256: sha });
+        if (activeSmallChunks) {
+          const merged = new Uint8Array(activeSize);
+          let off = 0;
+          for (const c of activeSmallChunks) {
+            merged.set(c, off);
+            off += c.byteLength;
+          }
+          smallMetaBuffers.set(name, merged);
+        }
+        activeFileName = null;
+        activeHasher = null;
+        activeSize = 0;
+        activeSmallChunks = null;
+      },
+    },
+  });
+
+  let reader: ReadableStreamDefaultReader<Uint8Array> | null = null;
+  let readerDone = false;
+  try {
+    const opened = await openInputStream(source);
+    reader = opened.reader;
+    const totalBytes = opened.totalBytes;
+    let loaded = 0;
+    let lastProgressAt = 0;
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) {
+        readerDone = true;
+        break;
+      }
+      if (!value || value.byteLength === 0) continue;
+      outerHasher.update(value);
+      tar.push(value);
+      loaded += value.byteLength;
+      const now = performance.now();
+      if (now - lastProgressAt >= 80 || (totalBytes > 0 && loaded >= totalBytes)) {
+        lastProgressAt = now;
+        postProgress({
+          requestId: reqId,
+          stage: "injecting",
+          loadedBytes: loaded,
+          totalBytes,
+          detail: "Streaming device & kernel packages into ext4",
+        });
+      }
+    }
+    tar.finish();
+
+    const outerSha = outerHasher.digestHex();
+    if (source.expectedSha256) {
+      assertSha256Match("device packages archive", outerSha, source.expectedSha256);
+    }
+
+    const manifestRaw = smallMetaBuffers.get("manifest.json");
+    if (!manifestRaw) {
+      throw new Error("Device packages archive is missing manifest.json.");
+    }
+    const manifestText = decoder.decode(manifestRaw);
+    if (/"size"\s*:\s*[0-9]+(?:\.|[eE])/.test(manifestText)) {
+      throw new Error("Device packages manifest.json 'size' values must be canonical integers (no decimals or exponents).");
+    }
+    const manifest = JSON.parse(manifestText) as Partial<DevicePkgsManifest>;
+    if (!manifest || typeof manifest !== "object" || Array.isArray(manifest)) {
+      throw new Error("Device packages manifest.json must be a JSON object.");
+    }
+    if (manifest.schema_version !== 1) {
+      throw new Error(`Unsupported device packages manifest schema_version: ${String(manifest.schema_version)}`);
+    }
+    const reqStr = (field: keyof DevicePkgsManifest): string => {
+      const val = manifest[field];
+      if (typeof val !== "string" || val.includes("\ufeff") || val !== val.trim()) {
+        throw new Error(`Device packages manifest.json field '${String(field)}' must be a canonical trimmed string.`);
+      }
+      return val;
+    };
+    const mDev = reqStr("device");
+    const mDistro = reqStr("distro");
+    const mFmt = reqStr("package_format");
+    const mReqSys = reqStr("required_system_version");
+    const mKver = reqStr("kernel_release");
+    const wantFmt = constraints.expectedDistro === "debian" ? "deb" : "arch";
+
+    if (!MANIFEST_DEVICE_RE.test(mDev)) {
+      throw new Error(`Device packages manifest.json has invalid or non-canonical device '${mDev}'.`);
+    }
+    if (constraints.expectedDevice && mDev !== constraints.expectedDevice) {
+      throw new Error(
+        `Device packages mismatch: archive targets '${mDev}', but selected device is '${constraints.expectedDevice}'.`
+      );
+    }
+    if (mDistro !== constraints.expectedDistro) {
+      throw new Error(
+        `Device packages OS mismatch: archive targets '${mDistro}', but selected OS is '${constraints.expectedDistro}'.`
+      );
+    }
+    if (mFmt !== wantFmt) {
+      throw new Error(
+        `Device packages format mismatch: manifest declares '${mFmt}', expected '${wantFmt}'.`
+      );
+    }
+    if (!constraints.expectedSystemVersion) {
+      throw new Error(
+        "Generic base rootfs is missing /etc/headless-phone/system-version; refusing unversioned base image."
+      );
+    }
+    if (!mReqSys) {
+      throw new Error("Device packages manifest.json is missing 'required_system_version'.");
+    }
+    if (mReqSys !== constraints.expectedSystemVersion) {
+      throw new Error(
+        `Base rootfs version mismatch: device packages require headless-phone-system '${mReqSys}', ` +
+          `but base rootfs has '${constraints.expectedSystemVersion}'. Use matching assets from the same release.`
+      );
+    }
+    if (!MANIFEST_KVER_RE.test(mKver)) {
+      throw new Error(`Device packages manifest.json has invalid 'kernel_release' '${mKver}'.`);
+    }
+    if (!constraints.expectedKernelRelease) {
+      throw new Error(
+        "Boot bundle is missing kernel_release metadata in boot-manifest.json; " +
+          "generic base rootfs requires a boot bundle (.tar.zst) with matching kernel_release."
+      );
+    }
+    if (mKver !== constraints.expectedKernelRelease) {
+      throw new Error(
+        `Kernel version mismatch: boot bundle has kernel '${constraints.expectedKernelRelease}', ` +
+          `but device packages contain modules for '${mKver}'. Use matching assets from the same release.`
+      );
+    }
+    for (const svcKey of ["enable_services", "disable_services"] as const) {
+      const rawSvcs = manifest[svcKey];
+      if (rawSvcs === undefined || rawSvcs === null) continue;
+      if (!Array.isArray(rawSvcs)) {
+        throw new Error(`Device packages manifest.json '${svcKey}' must be a list.`);
+      }
+      for (const unit of rawSvcs) {
+        if (typeof unit !== "string" || !MANIFEST_UNIT_RE.test(unit.trim())) {
+          throw new Error(`Device packages manifest.json has invalid unit '${String(unit)}' in '${svcKey}'.`);
+        }
+      }
+    }
+
+    const sumsRaw = smallMetaBuffers.get("SHA256SUMS.txt");
+    if (!sumsRaw) {
+      throw new Error("Device packages archive is missing SHA256SUMS.txt.");
+    }
+    const sumsMap = parseSha256Sums(decoder.decode(sumsRaw));
+    for (const [fname, info] of stagedByName.entries()) {
+      if (fname === "SHA256SUMS.txt") continue;
+      const expected = sumsMap.get(fname);
+      if (!expected) {
+        throw new Error(`Device packages SHA256SUMS.txt is missing entry for '${fname}'.`);
+      }
+      assertSha256Match(`device package '${fname}'`, info.sha256, expected);
+    }
+    for (const fname of sumsMap.keys()) {
+      if (!stagedByName.has(fname)) {
+        throw new Error(`Device packages SHA256SUMS.txt references missing file '${fname}'.`);
+      }
+    }
+
+    const pkgEntries = Array.isArray(manifest.packages) ? manifest.packages : [];
+    const isSigned = Boolean(manifest.signed);
+    const anySigPresent = Array.from(stagedByName.keys()).some((k) => k.endsWith(".sig"));
+    const mustHaveSigs = isSigned || Boolean(constraints.requiresSignedDevicePkgs) || anySigPresent;
+    if (constraints.requiresSignedDevicePkgs && !isSigned) {
+      throw new Error(
+        "Selected base rootfs requires GPG-signed device packages (/etc/headless-phone/require-signed-firstboot-pkgs), " +
+          "but the selected bundle is unsigned."
+      );
+    }
+    const roles = new Set<string>();
+    const seenPkgNames = new Set<string>();
+    const declaredFiles = new Set<string>(["manifest.json", "SHA256SUMS.txt"]);
+    if (stagedByName.has("manifest.json.sig")) {
+      declaredFiles.add("manifest.json.sig");
+    } else if (mustHaveSigs) {
+      throw new Error("Signed device packages archive is missing manifest.json.sig.");
+    }
+    for (const p of pkgEntries) {
+      if (
+        !p ||
+        typeof p !== "object" ||
+        typeof p.role !== "string" ||
+        typeof p.filename !== "string" ||
+        typeof p.sha256 !== "string"
+      ) {
+        throw new Error("Device packages manifest contains malformed package entry.");
+      }
+      if (!ALLOWED_DEVICE_PKG_ROLES.has(p.role)) {
+        throw new Error(`Device packages manifest contains unsupported package role '${String(p.role)}'.`);
+      }
+      if (seenPkgNames.has(p.filename)) {
+        throw new Error(`Device packages manifest contains duplicate package entry '${p.filename}'.`);
+      }
+      seenPkgNames.add(p.filename);
+      const staged = stagedByName.get(p.filename);
+      if (!staged) {
+        throw new Error(`Device packages archive is missing declared package '${p.filename}'.`);
+      }
+      if (!Number.isInteger(p.size) || p.size <= 0 || staged.size !== p.size) {
+        throw new Error(`Size mismatch or empty package '${p.filename}': got ${staged.size}, manifest says ${p.size}.`);
+      }
+      assertSha256Match(`manifest package '${p.filename}'`, staged.sha256, p.sha256);
+      roles.add(p.role);
+      declaredFiles.add(p.filename);
+      const sigName = `${p.filename}.sig`;
+      if (stagedByName.has(sigName)) {
+        declaredFiles.add(sigName);
+      } else if (mustHaveSigs) {
+        throw new Error(`Signed device packages archive is missing detached signature '${sigName}'.`);
+      }
+    }
+    for (const reqRole of ["device", "kernel-versioned", "kernel-meta"]) {
+      if (!roles.has(reqRole)) {
+        throw new Error(`Device packages manifest is missing required package role '${reqRole}'.`);
+      }
+    }
+    for (const fname of stagedByName.keys()) {
+      if (!declaredFiles.has(fname)) {
+        throw new Error(`Device packages archive contains undeclared file '${fname}'.`);
+      }
+    }
+
+    postProgress({
+      requestId: reqId,
+      stage: "verifying",
+      loadedBytes: 1,
+      totalBytes: 2,
+      detail: "Read-back verifying staged device & kernel packages inside ext4",
+    });
+    session.commitAndVerify(stagedFiles);
+    return manifest as DevicePkgsManifest;
+  } catch (err) {
+    session.abort();
+    throw err;
+  } finally {
+    if (reader) {
+      if (!readerDone) {
+        await reader.cancel().catch(() => undefined);
+      }
+      try {
+        reader.releaseLock();
+      } catch {
+        // Ignore if stream was already released.
+      }
+    }
+  }
+}
+
 async function handlePrepareUserdata(
   req: Extract<WorkerRequest, { type: "prepare_userdata" }>
 ): Promise<UserdataPrepareResult> {
@@ -332,22 +679,62 @@ async function handlePrepareUserdata(
     }
 
     const ext4 = await getExt4();
-    const capabilities = ext4.probeCapabilities(store);
+    let capabilities = ext4.probeCapabilities(store);
     assertRootfsDistro(capabilities.distro, req.expectedDistro);
 
     const expectedDevice = req.expectedDevice?.trim().toLowerCase();
-    if (expectedDevice) {
-      if (!capabilities.deviceCodename) {
+    let devicePkgsInjected = false;
+
+    if (capabilities.imageKind === "generic-base") {
+      if (capabilities.deviceCodename) {
         throw new Error(
-          `Rootfs device verification failed: image is missing readable /etc/headless-phone/device (expected '${expectedDevice}'). ` +
-            `Select a valid headless-phone rootfs image built for '${expectedDevice}'.`
+          `Generic base rootfs image unexpectedly contains /etc/headless-phone/device ('${capabilities.deviceCodename}'). ` +
+            "Refusing ambiguous rootfs image."
         );
       }
-      if (capabilities.deviceCodename !== expectedDevice) {
+      if (!req.devicePkgsSource) {
         throw new Error(
-          `Rootfs device mismatch: image /etc/headless-phone/device is '${capabilities.deviceCodename}', ` +
-            `but target device is '${expectedDevice}'. Select the rootfs image built for '${expectedDevice}'.`
+          `Selected rootfs is a generic '${capabilities.distro}' base image and requires a matching ` +
+            `headless-phone-device-pkgs-${expectedDevice ?? "<device>"}-${capabilities.distro}.tar bundle.`
         );
+      }
+      const stagedManifest = await stageDevicePkgsIntoExt4(req.id, ext4, store, req.devicePkgsSource, {
+        expectedDevice,
+        expectedDistro: req.expectedDistro,
+        expectedSystemVersion: capabilities.systemVersion,
+        expectedKernelRelease: req.expectedKernelRelease,
+        requiresSignedDevicePkgs: capabilities.requiresSignedDevicePkgs,
+      });
+      devicePkgsInjected = true;
+      const hasWave6 = stagedManifest.capabilities?.has_wave6_vpu_worker === true;
+      capabilities = {
+        ...capabilities,
+        deviceCodename: stagedManifest.device.toLowerCase(),
+        hasWave6VpuWorker: capabilities.hasWave6VpuWorker || hasWave6,
+        supportsRangoFrigateInternalCamera:
+          capabilities.supportsFrigateInternalCamera &&
+          capabilities.cliLayout === "descriptive" &&
+          (capabilities.hasWave6VpuWorker || hasWave6),
+      };
+    } else {
+      if (req.devicePkgsSource) {
+        throw new Error(
+          "Selected rootfs is already a pre-composed per-device image; omit device packages (.tar) when flashing legacy images."
+        );
+      }
+      if (expectedDevice) {
+        if (!capabilities.deviceCodename) {
+          throw new Error(
+            `Rootfs device verification failed: image is missing readable /etc/headless-phone/device (expected '${expectedDevice}'). ` +
+              `Select a valid headless-phone rootfs image built for '${expectedDevice}'.`
+          );
+        }
+        if (capabilities.deviceCodename !== expectedDevice) {
+          throw new Error(
+            `Rootfs device mismatch: image /etc/headless-phone/device is '${capabilities.deviceCodename}', ` +
+              `but target device is '${expectedDevice}'. Select the rootfs image built for '${expectedDevice}'.`
+          );
+        }
       }
     }
 
@@ -384,7 +771,7 @@ async function handlePrepareUserdata(
         }
         if (isLga && req.requireFrigateCaps.internalCamera && !capabilities.supportsRangoFrigateInternalCamera) {
           throw new Error(
-            "Selected rootfs image does not include /usr/local/lib/headless-vpu/headless-vpu-worker required for Tensor G5 (rango) internal-camera Frigate support."
+            "Selected rootfs/device-pkgs image does not include the WAVE6 VPU worker required for Tensor G5 (rango) internal-camera Frigate support."
           );
         }
       }
@@ -440,6 +827,7 @@ async function handlePrepareUserdata(
       outerSha256,
       outerVerified,
       seedInjected,
+      devicePkgsInjected,
       pieces: activePieces.map((p) => ({
         index: p.index,
         totalPieces: p.totalPieces,

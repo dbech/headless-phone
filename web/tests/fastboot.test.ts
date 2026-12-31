@@ -2582,6 +2582,7 @@ describe("5-partition Header v4 (rango) & dynamic partition support", () => {
       vendorKernelBootImgFile: null,
       dtboImgFile: null,
       userdataFile: null,
+      devicePkgsFile: null,
     });
     expect(state.selection.vbmeta.mode).toBe("custom");
     expect(state.selection.vbmeta.file).toBeNull();

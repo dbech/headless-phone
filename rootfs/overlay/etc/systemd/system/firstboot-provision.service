@@ -1,0 +1,16 @@
+[Unit]
+Description=Install staged offline device and kernel packages on first boot
+DefaultDependencies=no
+ConditionPathExists=|/var/lib/headless-phone/firstboot-pkgs/manifest.json
+ConditionPathExists=|/var/lib/headless-phone/firstboot-pkgs.removing
+After=systemd-remount-fs.service
+Before=tmp.mount systemd-udevd.service systemd-udev-trigger.service systemd-modules-load.service systemd-sysctl.service systemd-tmpfiles-setup.service systemd-sysusers.service mount-vendor.service firstboot-setup.service cloud-init-local.service sysinit.target
+
+[Service]
+Type=oneshot
+TimeoutStartSec=300
+ExecStart=/usr/local/sbin/firstboot-provision
+RemainAfterExit=yes
+
+[Install]
+WantedBy=sysinit.target

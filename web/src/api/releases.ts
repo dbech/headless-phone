@@ -14,7 +14,42 @@ import { DEFAULT_DISTRO, type Distro } from "../types/devices";
 
 export type { DeviceReleaseBundle, ReleaseAssetInfo, ReleaseSummary };
 
-export function rootfsForDistro(bundle: DeviceReleaseBundle | null, distro: Distro): ReleaseAssetInfo | null {
+export type ReleaseRootfsPlan =
+  | { mode: "decoupled"; baseRootfs: ReleaseAssetInfo; devicePkgs: ReleaseAssetInfo }
+  | { mode: "legacy"; rootfs: ReleaseAssetInfo };
+
+export function resolveReleaseRootfsPlan(
+  release: ReleaseSummary | null,
+  codename: string,
+  distro: Distro
+): ReleaseRootfsPlan | null {
+  if (!release) return null;
+  const bundle = release.devices[codename] ?? null;
+  if (!bundle) return null;
+  const baseRootfs = release.baseRootfs?.[distro] ?? null;
+  const devicePkgs = bundle.devicePkgs?.[distro] ?? null;
+  if (baseRootfs && devicePkgs) {
+    return { mode: "decoupled", baseRootfs, devicePkgs };
+  }
+  const legacy = rootfsForDistro(bundle, distro);
+  if (legacy) {
+    return { mode: "legacy", rootfs: legacy };
+  }
+  return null;
+}
+
+export function rootfsForDistro(
+  bundle: DeviceReleaseBundle | null,
+  distro: Distro,
+  release?: ReleaseSummary | null
+): ReleaseAssetInfo | null {
+  if (release && bundle) {
+    const baseRootfs = release.baseRootfs?.[distro] ?? null;
+    const devicePkgs = bundle.devicePkgs?.[distro] ?? null;
+    if (baseRootfs && devicePkgs) {
+      return baseRootfs;
+    }
+  }
   if (!bundle) return null;
   if (bundle.rootfsByDistro && distro in bundle.rootfsByDistro) {
     return bundle.rootfsByDistro[distro] ?? null;

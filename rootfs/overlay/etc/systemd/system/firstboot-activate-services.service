@@ -1,0 +1,12 @@
+[Unit]
+Description=Activate newly enabled headless-phone device services on first boot
+After=sysinit.target firstboot-provision.service mount-vendor.service
+ConditionPathExists=/run/headless-phone/firstboot-start-units
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/firstboot-provision --activate-services
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

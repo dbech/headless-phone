@@ -6,8 +6,8 @@
 # fragile fakechroot/LD_PRELOAD cross-arch emulation.
 #
 # Usage:
-#   rootfs/debian/build.sh <device>
-#   rootfs/build.sh [--distro debian] <device>
+#   rootfs/debian/build.sh [--base | <device>]
+#   rootfs/build.sh [--distro debian] [--base | <device>]
 #
 # Environment variables:
 #   OUT_DIR        Directory containing boot/modules-*.tar.zst (default: <repo>/out/<device>)
@@ -26,8 +26,8 @@ source "${REPO_ROOT}/rootfs/build.sh"
 source "${REPO_ROOT}/packages/_pkg_common.sh"
 
 usage() {
-  echo "Usage: rootfs/debian/build.sh <device>"
-  echo "Defaults to device raven."
+  echo "Usage: rootfs/debian/build.sh [--base | <device>]"
+  echo "Defaults to device raven. Use --base for a shared generic Debian base rootfs."
 }
 
 case "${1:-}" in
@@ -38,12 +38,28 @@ if (( $# > 1 )); then
   exit 1
 fi
 
-DEVICE="${1:-raven}"
 DISTRO="debian"
-load_device_profile
-
-OUT_DIR="${OUT_DIR:-${REPO_ROOT}/out/${DEVICE}}"
-ROOTFS_OUT="${OUT_DIR}/rootfs"
+BASE_MODE="0"
+DEVICE=""
+if [[ "${1:-}" == "--base" ]]; then
+  BASE_MODE="1"
+  # shellcheck source=/dev/null
+  source "${REPO_ROOT}/kernel/VERSIONS.env"
+  # shellcheck source=/dev/null
+  source "${REPO_ROOT}/packages/VERSIONS.env"
+  # shellcheck source=/dev/null
+  source "${REPO_ROOT}/packages/btop/VERSIONS.env"
+  ROOTFS_LABEL="${ROOTFS_LABEL:-headless-root}"
+  ROOTFS_SIZE="${ROOTFS_SIZE:-3072M}"
+  OUT_DIR="${OUT_DIR:-${REPO_ROOT}/out/base}"
+  ROOTFS_OUT="${OUT_DIR}/rootfs-debian"
+else
+  DEVICE="${1:-raven}"
+  load_device_profile
+  OUT_DIR="${OUT_DIR:-${REPO_ROOT}/out/${DEVICE}}"
+  ROOTFS_OUT="${OUT_DIR}/rootfs"
+fi
+TARGET_TAG="${DEVICE:-base}"
 STAGE_DIR=""
 CONF_STAGE=""
 DEB_STAGE=""
@@ -100,7 +116,7 @@ if [[ "${HOST_ARCH}" != "aarch64" ]]; then
   fi
 fi
 
-if [[ -z "${KERNEL_DEB_DIR}" ]]; then
+if [[ "${BASE_MODE}" == "0" && -z "${KERNEL_DEB_DIR}" ]]; then
   if [[ -z "$(find "${OUT_DIR}/boot" -maxdepth 1 -name 'modules-*.tar.zst' -print -quit 2>/dev/null || true)" ]]; then
     echo "ERROR: modules archive not found under ${OUT_DIR}/boot (run initramfs/build.sh first)" >&2
     exit 1
@@ -109,11 +125,11 @@ fi
 
 rm -rf "${ROOTFS_OUT}"
 mkdir -p "${ROOTFS_OUT}/debs"
-STAGE_DIR="$(mktemp -d "/tmp/headless-rootfs-${DEVICE}-XXXXXX")"
-CONF_STAGE="$(mktemp -d "/tmp/headless-conf-${DEVICE}-XXXXXX")"
-DEB_STAGE="$(mktemp -d "/tmp/headless-debs-${DEVICE}-XXXXXX")"
+STAGE_DIR="$(mktemp -d "/tmp/headless-rootfs-${TARGET_TAG}-XXXXXX")"
+CONF_STAGE="$(mktemp -d "/tmp/headless-conf-${TARGET_TAG}-XXXXXX")"
+DEB_STAGE="$(mktemp -d "/tmp/headless-debs-${TARGET_TAG}-XXXXXX")"
 chmod 0755 "${CONF_STAGE}" "${DEB_STAGE}"
-TMP_RAW_IMG="${ROOTFS_OUT}/.rootfs-${DEVICE}.ext4.tmp"
+TMP_RAW_IMG="${ROOTFS_OUT}/.rootfs-${TARGET_TAG}.ext4.tmp"
 TMP_DOCKER_KEY=""
 trap 'rm -rf "${STAGE_DIR}" "${CONF_STAGE}" "${DEB_STAGE}" "${TMP_RAW_IMG}" "${TMP_DOCKER_KEY}"' EXIT
 
@@ -162,7 +178,23 @@ PACKAGES=(
   less
   vim-tiny
 )
-if [[ -n "${EXTRA_ROOTFS_PACKAGES:-}" ]]; then
+if [[ "${BASE_MODE}" == "1" ]]; then
+  # Shared Qualcomm userspace + redistributable non-free firmware (uniform base image;
+  # Qualcomm services stay disabled by default and are enabled per-device by headless-phone-device-<dev>).
+  PACKAGES+=(
+    firmware-qcom-soc
+    firmware-atheros
+    firmware-mediatek
+    wireless-regdb
+    protection-domain-mapper
+    qrtr-tools
+    bluez
+    rmtfs
+    tqftpserv
+    libqmi-utils
+    i2c-tools
+  )
+elif [[ -n "${EXTRA_ROOTFS_PACKAGES:-}" ]]; then
   for extra_pkg in ${EXTRA_ROOTFS_PACKAGES}; do
     PACKAGES+=("${extra_pkg}")
   done
@@ -171,12 +203,19 @@ fi
 EXTRA_MIRRORS=()
 DOCKER_HOOKS=()
 BTOP_VERIFY_HOOKS=()
-TPLG_HOOKS=()
 USER_GROUPS="sudo,dialout,plugdev,kvm,audio,video,render"
 ENABLE_SERVICES="systemd-networkd.service systemd-resolved.service systemd-timesyncd.service ssh.service avahi-daemon.service"
 DISABLE_SERVICES="${DISABLE_SERVICES:-}"
+if [[ "${BASE_MODE}" == "1" ]]; then
+  DISABLE_SERVICES="rmtfs.service tqftpserv.service pd-mapper.service qrtr-ns.service"
+fi
 DISABLE_SERVICE_HOOKS=()
 if [[ -n "${DISABLE_SERVICES}" ]]; then
+  if [[ "${BASE_MODE}" == "1" ]]; then
+    DISABLE_SERVICE_HOOKS+=(
+      --customize-hook="chroot \"\$1\" sh -c 'for s in ${DISABLE_SERVICES}; do systemctl disable \"\$s\" >/dev/null 2>&1 || true; done'"
+    )
+  fi
   for dsvc in ${DISABLE_SERVICES}; do
     DISABLE_SERVICE_HOOKS+=(
       --customize-hook="test ! -e \"\$1/etc/systemd/system/multi-user.target.wants/${dsvc}\" && test ! -L \"\$1/etc/systemd/system/multi-user.target.wants/${dsvc}\""
@@ -188,6 +227,13 @@ fi
 printf '%s\n' "${DISTRO}" > "${CONF_STAGE}/distro"
 printf '%s\n' "${DEFAULT_USER}" > "${CONF_STAGE}/factory-user"
 chmod 0644 "${CONF_STAGE}/distro" "${CONF_STAGE}/factory-user"
+IDENTITY_HOOK_CMD="install -d -m 0755 \"\$1/etc/headless-phone\" && install -m 0644 '${CONF_STAGE}/distro' \"\$1/etc/headless-phone/distro\" && install -m 0644 '${CONF_STAGE}/factory-user' \"\$1/etc/headless-phone/factory-user\""
+if [[ "${BASE_MODE}" == "1" ]]; then
+  printf 'generic-base\n' > "${CONF_STAGE}/image-kind"
+  printf '%s\n' "${DEB_VERSION}" > "${CONF_STAGE}/system-version"
+  chmod 0644 "${CONF_STAGE}/image-kind" "${CONF_STAGE}/system-version"
+  IDENTITY_HOOK_CMD="${IDENTITY_HOOK_CMD} && install -m 0644 '${CONF_STAGE}/image-kind' \"\$1/etc/headless-phone/image-kind\" && install -m 0644 '${CONF_STAGE}/system-version' \"\$1/etc/headless-phone/system-version\" && install -d -m 0700 -o 0 -g 0 \"\$1/var/lib/headless-phone/firstboot-pkgs\""
+fi
 
 if [[ "${INSTALL_DOCKER}" == "1" ]]; then
   # Keep public GPG key outside 0700 STAGE_DIR so mmdebstrap's unshared apt/hooks can read it.
@@ -217,9 +263,8 @@ if [[ "${INSTALL_DOCKER}" == "1" ]]; then
   )
 fi
 
-# Build (or reuse prebuilt) native Debian .deb packages:
-#   headless-phone-system, headless-phone-device-<device>, headless-phone-kernel-<device>{,-<kver>}, and btop.
-echo "=== Building headless-phone Debian packages (version=${DEB_VERSION}, device=${DEVICE}) ==="
+# Build (or reuse prebuilt) native Debian .deb packages.
+echo "=== Building headless-phone Debian packages (version=${DEB_VERSION}, target=${TARGET_TAG}) ==="
 if [[ -n "${SYSTEM_DEB_PATH}" ]]; then
   test -f "${SYSTEM_DEB_PATH}" || { echo "ERROR: SYSTEM_DEB_PATH does not exist: ${SYSTEM_DEB_PATH}" >&2; exit 1; }
   install -m 0644 "${SYSTEM_DEB_PATH}" "${DEB_STAGE}/$(basename "${SYSTEM_DEB_PATH}")"
@@ -231,25 +276,37 @@ else
     "${DEB_STAGE}"
 fi
 
-if [[ -n "${DEVICE_DEB_PATH}" ]]; then
-  test -f "${DEVICE_DEB_PATH}" || { echo "ERROR: DEVICE_DEB_PATH does not exist: ${DEVICE_DEB_PATH}" >&2; exit 1; }
-  install -m 0644 "${DEVICE_DEB_PATH}" "${DEB_STAGE}/$(basename "${DEVICE_DEB_PATH}")"
-else
-  bash "${REPO_ROOT}/packages/device/build-deb.sh" \
-    --device "${DEVICE}" \
-    --version "${DEB_VERSION}" \
-    "${DEB_STAGE}"
-fi
+DEVICE_VERIFY_HOOKS=()
+if [[ "${BASE_MODE}" == "0" ]]; then
+  if [[ -n "${DEVICE_DEB_PATH}" ]]; then
+    test -f "${DEVICE_DEB_PATH}" || { echo "ERROR: DEVICE_DEB_PATH does not exist: ${DEVICE_DEB_PATH}" >&2; exit 1; }
+    install -m 0644 "${DEVICE_DEB_PATH}" "${DEB_STAGE}/$(basename "${DEVICE_DEB_PATH}")"
+  else
+    bash "${REPO_ROOT}/packages/device/build-deb.sh" \
+      --device "${DEVICE}" \
+      --version "${DEB_VERSION}" \
+      "${DEB_STAGE}"
+  fi
 
-if [[ -n "${KERNEL_DEB_DIR}" ]]; then
-  test -d "${KERNEL_DEB_DIR}" || { echo "ERROR: KERNEL_DEB_DIR does not exist: ${KERNEL_DEB_DIR}" >&2; exit 1; }
-  cp -a "${KERNEL_DEB_DIR}/headless-phone-kernel-${DEVICE}"*.deb "${DEB_STAGE}/"
+  if [[ -n "${KERNEL_DEB_DIR}" ]]; then
+    test -d "${KERNEL_DEB_DIR}" || { echo "ERROR: KERNEL_DEB_DIR does not exist: ${KERNEL_DEB_DIR}" >&2; exit 1; }
+    cp -a "${KERNEL_DEB_DIR}/headless-phone-kernel-${DEVICE}"*.deb "${DEB_STAGE}/"
+  else
+    bash "${REPO_ROOT}/packages/kernel/build-deb.sh" \
+      --device "${DEVICE}" \
+      --boot-dir "${OUT_DIR}/boot" \
+      --version "${DEB_VERSION}" \
+      "${DEB_STAGE}"
+  fi
+  DEVICE_VERIFY_HOOKS+=(
+    --customize-hook="test \"\$(chroot \"\$1\" dpkg-query -W -f='\${Version}' headless-phone-device-${DEVICE})\" = '${DEB_VERSION}'"
+    --customize-hook="test \"\$(chroot \"\$1\" dpkg-query -W -f='\${Version}' headless-phone-kernel-${DEVICE})\" = '${DEB_VERSION}'"
+    --customize-hook="chroot \"\$1\" sh -c 'ls /lib/modules/*/modules.dep >/dev/null'"
+  )
 else
-  bash "${REPO_ROOT}/packages/kernel/build-deb.sh" \
-    --device "${DEVICE}" \
-    --boot-dir "${OUT_DIR}/boot" \
-    --version "${DEB_VERSION}" \
-    "${DEB_STAGE}"
+  DEVICE_VERIFY_HOOKS+=(
+    --customize-hook="test ! -e \"\$1/etc/headless-phone/device\""
+  )
 fi
 
 if [[ "${INSTALL_BTOP}" == "1" ]]; then
@@ -271,24 +328,6 @@ if [[ "${INSTALL_BTOP}" == "1" ]]; then
   )
 fi
 
-# AudioReach sound card topology: expand the m4 macros here, compile with Debian's alsatplg.
-if [[ -n "${AUDIOREACH_TPLG_BUILD:-}" ]]; then
-  command -v m4 >/dev/null || { echo "ERROR: m4 is needed to build the sound card topology" >&2; exit 1; }
-  TPLG_DST="/usr/lib/firmware/${AUDIOREACH_TPLG_BUILD%%=*}"
-  git init -q "${CONF_STAGE}/audioreach-topology"
-  git -C "${CONF_STAGE}/audioreach-topology" fetch -q --depth=1 "${AUDIOREACH_TPLG_REPO}" "${AUDIOREACH_TPLG_COMMIT}"
-  git -C "${CONF_STAGE}/audioreach-topology" checkout -q FETCH_HEAD
-  (
-    cd "${CONF_STAGE}/audioreach-topology"
-    unset M4PATH
-    m4 "${REPO_ROOT}/${AUDIOREACH_TPLG_BUILD#*=}"
-  ) > "${CONF_STAGE}/topology.conf"
-  chmod 0644 "${CONF_STAGE}/topology.conf"
-  TPLG_HOOKS+=(
-    --customize-hook="install -m 0644 '${CONF_STAGE}/topology.conf' \"\$1/tmp/topology.conf\" && install -d -m 0755 \"\$1${TPLG_DST%/*}\" && chroot \"\$1\" alsatplg -c /tmp/topology.conf -o '${TPLG_DST}' && rm -f \"\$1/tmp/topology.conf\" && test -s \"\$1${TPLG_DST}\" && chmod 0644 \"\$1${TPLG_DST}\""
-  )
-fi
-
 chmod 0644 "${DEB_STAGE}/"*.deb
 cp -a "${DEB_STAGE}/"*.deb "${ROOTFS_OUT}/debs/"
 (cd "${ROOTFS_OUT}/debs" && LC_ALL=C sha256sum *.deb > SHA256SUMS.txt)
@@ -296,14 +335,14 @@ chmod 0644 "${ROOTFS_OUT}/debs/SHA256SUMS.txt"
 
 PKG_CSV="$(IFS=,; echo "${PACKAGES[*]}")"
 
-echo "=== Bootstrapping Debian ${DEBIAN_SUITE} (arm64, mode=${BOOTSTRAP_MODE}, docker=${INSTALL_DOCKER}) for ${DEVICE} ==="
+echo "=== Bootstrapping Debian ${DEBIAN_SUITE} (arm64, mode=${BOOTSTRAP_MODE}, docker=${INSTALL_DOCKER}) for ${TARGET_TAG} ==="
 HEADLESS_DEFAULT_PASS="${DEFAULT_PASS}" mmdebstrap \
   --mode="${BOOTSTRAP_MODE}" \
   --architectures=arm64 \
   --variant=minbase \
   --components="main,non-free-firmware" \
   --include="${PKG_CSV}" \
-  --customize-hook="install -d -m 0755 \"\$1/etc/headless-phone\" && install -m 0644 '${CONF_STAGE}/distro' \"\$1/etc/headless-phone/distro\" && install -m 0644 '${CONF_STAGE}/factory-user' \"\$1/etc/headless-phone/factory-user\"" \
+  --customize-hook="${IDENTITY_HOOK_CMD}" \
   --customize-hook="printf '%s\n' 'headless-phone' > \"\$1/etc/hostname\"" \
   --customize-hook="chroot \"\$1\" sh -c 'for g in plugdev kvm audio video render; do getent group \"\$g\" >/dev/null || groupadd -r \"\$g\"; done; useradd -m -s /bin/bash -G ${USER_GROUPS} \"${DEFAULT_USER}\"'" \
   --customize-hook="printf '%s:%s\n' '${DEFAULT_USER}' \"\${HEADLESS_DEFAULT_PASS}\" | chroot \"\$1\" chpasswd" \
@@ -312,8 +351,7 @@ HEADLESS_DEFAULT_PASS="${DEFAULT_PASS}" mmdebstrap \
   --customize-hook="install -d -m 0755 \"\$1/tmp/headless-debs\" && cp '${DEB_STAGE}/'*.deb \"\$1/tmp/headless-debs/\" && chroot \"\$1\" sh -c 'HEADLESS_SKIP_BOOT_FLASH=1 exec dpkg -i /tmp/headless-debs/*.deb' && rm -rf \"\$1/tmp/headless-debs\"" \
   --customize-hook="audit_out=\"\$(chroot \"\$1\" dpkg --audit)\" && test -z \"\${audit_out}\"" \
   --customize-hook="test \"\$(chroot \"\$1\" dpkg-query -W -f='\${Version}' headless-phone-system)\" = '${DEB_VERSION}'" \
-  --customize-hook="test \"\$(chroot \"\$1\" dpkg-query -W -f='\${Version}' headless-phone-device-${DEVICE})\" = '${DEB_VERSION}'" \
-  --customize-hook="test \"\$(chroot \"\$1\" dpkg-query -W -f='\${Version}' headless-phone-kernel-${DEVICE})\" = '${DEB_VERSION}'" \
+  "${DEVICE_VERIFY_HOOKS[@]}" \
   --customize-hook="rm -f \"\$1/etc/ssh/ssh_host_\"*_key \"\$1/etc/ssh/ssh_host_\"*_key.pub" \
   --customize-hook="rm -f \"\$1/etc/machine-id\" \"\$1/var/lib/dbus/machine-id\" && : > \"\$1/etc/machine-id\"" \
   --customize-hook="install -d -m 0700 -o 0 -g 0 \"\$1/var/lib/cloud/seed/nocloud\"" \
@@ -323,8 +361,7 @@ HEADLESS_DEFAULT_PASS="${DEFAULT_PASS}" mmdebstrap \
   --customize-hook="printf 'deb [signed-by=/usr/share/keyrings/debian-archive-keyring.gpg] %s %s main non-free-firmware\ndeb [signed-by=/usr/share/keyrings/debian-archive-keyring.gpg] %s %s-updates main non-free-firmware\ndeb [signed-by=/usr/share/keyrings/debian-archive-keyring.gpg] https://security.debian.org/debian-security %s-security main non-free-firmware\n' '${DEBIAN_MIRROR}' '${DEBIAN_SUITE}' '${DEBIAN_MIRROR}' '${DEBIAN_SUITE}' '${DEBIAN_SUITE}' > \"\$1/etc/apt/sources.list\" && chmod 0644 \"\$1/etc/apt/sources.list\"" \
   "${DOCKER_HOOKS[@]}" \
   "${BTOP_VERIFY_HOOKS[@]}" \
-  "${TPLG_HOOKS[@]}" \
-  --customize-hook="test -L \"\$1/lib\" && chroot \"\$1\" test -e /lib/ld-linux-aarch64.so.1 && chroot \"\$1\" sh -c 'ls /lib/modules/*/modules.dep >/dev/null'" \
+  --customize-hook="test -L \"\$1/lib\" && chroot \"\$1\" test -e /lib/ld-linux-aarch64.so.1" \
   --customize-hook="test ! -s \"\$1/etc/machine-id\"" \
   --customize-hook="test \"\$(readlink \"\$1/etc/resolv.conf\")\" = /run/systemd/resolve/stub-resolv.conf" \
   --customize-hook="test -x \"\$1/usr/lib/systemd/systemd-timesyncd\" && test -f \"\$1/usr/lib/systemd/system/systemd-timesyncd.service\" && test -f \"\$1/etc/systemd/timesyncd.conf\"" \
@@ -332,7 +369,7 @@ HEADLESS_DEFAULT_PASS="${DEFAULT_PASS}" mmdebstrap \
   --customize-hook="test \"\$(readlink \"\$1/etc/systemd/system/dbus-org.freedesktop.timesync1.service\")\" = /usr/lib/systemd/system/systemd-timesyncd.service" \
   --customize-hook="test ! -e \"\$1/etc/systemd/system/sysinit.target.wants/systemd-time-wait-sync.service\" && test ! -L \"\$1/etc/systemd/system/sysinit.target.wants/systemd-time-wait-sync.service\"" \
   --customize-hook="test \"\$(readlink \"\$1/usr/bin/cloud-init\")\" = /usr/sbin/cloud-init-lite" \
-  --customize-hook="test -x \"\$1/usr/sbin/boot-ctl\" && test -x \"\$1/usr/sbin/brownout-guard\"" \
+  --customize-hook="test -x \"\$1/usr/sbin/boot-ctl\" && test -x \"\$1/usr/sbin/brownout-guard\" && test -x \"\$1/usr/sbin/firstboot-provision\"" \
   --customize-hook="test ! -e \"\$1/usr/sbin/os-upgrade\" && test ! -e \"\$1/usr/local/sbin/os-upgrade\"" \
   --customize-hook="test -f \"\$1/usr/share/keyrings/headless-phone.asc\" && test -f \"\$1/etc/apt/sources.list.d/headless-phone.sources\"" \
   "${DEBIAN_SUITE}" \
@@ -341,8 +378,13 @@ HEADLESS_DEFAULT_PASS="${DEFAULT_PASS}" mmdebstrap \
   "${EXTRA_MIRRORS[@]}"
 
 echo "=== Building ext4 + Android sparse userdata images (${ROOTFS_SIZE}) ==="
-RAW_IMG="${ROOTFS_OUT}/rootfs-${DEVICE}.ext4"
-SPARSE_IMG="${ROOTFS_OUT}/userdata-${DEVICE}.simg"
+if [[ "${BASE_MODE}" == "1" ]]; then
+  RAW_IMG="${ROOTFS_OUT}/base-rootfs-debian.ext4"
+  SPARSE_IMG="${ROOTFS_OUT}/base-rootfs-debian.simg"
+else
+  RAW_IMG="${ROOTFS_OUT}/rootfs-${DEVICE}.ext4"
+  SPARSE_IMG="${ROOTFS_OUT}/userdata-${DEVICE}.simg"
+fi
 
 if [[ "${BOOTSTRAP_MODE}" == "root" ]]; then
   mkdir -p "${STAGE_DIR}/tree"

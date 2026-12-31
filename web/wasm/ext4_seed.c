@@ -1129,3 +1129,449 @@ int32_t headless_inject_nocloud_seed(
     ext2fs_close_free(&fs);
     return rc ? -12 : 0;
 }
+
+/* -------------------------------------------------------------------------
+ * Streaming First-Boot Package Staging API (bounded WASM memory: ~512 KiB)
+ *
+ * Streams arbitrarily large device/kernel packages (.deb / .pkg.tar.zst / .sig)
+ * directly into /var/lib/headless-phone/firstboot-pkgs/ (0700, root:root)
+ * without allocating full-file buffers in the 64 MiB WASM linear heap.
+ * ------------------------------------------------------------------------- */
+
+static ext2_filsys g_stage_fs = NULL;
+static ext2_ino_t g_stage_dir_ino = 0;
+static ext2_ino_t g_stage_file_ino = 0;
+static ext2_file_t g_stage_file = NULL;
+static uint64_t g_stage_file_bytes = 0;
+static uint16_t g_stage_file_mode = 0644;
+static char g_stage_file_name[204];
+
+static ext2_filsys g_verify_fs = NULL;
+static ext2_file_t g_verify_file = NULL;
+
+static int is_valid_stage_basename(const char *name, uint32_t len) {
+    if (!name || len == 0 || len > 200u) return 0;
+    unsigned char c0 = (unsigned char)name[0];
+    if (!((c0 >= 'A' && c0 <= 'Z') || (c0 >= 'a' && c0 <= 'z') || (c0 >= '0' && c0 <= '9'))) {
+        return 0;
+    }
+    for (uint32_t i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)name[i];
+        int ok =
+            (c >= 'A' && c <= 'Z') ||
+            (c >= 'a' && c <= 'z') ||
+            (c >= '0' && c <= '9') ||
+            c == '.' || c == '_' || c == '+' || c == '~' || c == '@' || c == '-';
+        if (!ok) return 0;
+    }
+    return 1;
+}
+
+#define MAX_CLEAR_NAMES 64
+struct clear_dir_ctx {
+    char names[MAX_CLEAR_NAMES][204];
+    int count;
+    int error;
+};
+
+static int collect_stale_entry_cb(
+    ext2_ino_t dir,
+    int entry,
+    struct ext2_dir_entry *dirent,
+    int offset,
+    int blocksize,
+    char *buf,
+    void *priv_data
+) {
+    (void)dir;
+    (void)entry;
+    (void)offset;
+    (void)blocksize;
+    (void)buf;
+    struct clear_dir_ctx *ctx = (struct clear_dir_ctx *)priv_data;
+    if (!dirent || dirent->inode == 0) return 0;
+    unsigned int nlen = ext2fs_dirent_name_len(dirent);
+    if (nlen == 1 && dirent->name[0] == '.') return 0;
+    if (nlen == 2 && dirent->name[0] == '.' && dirent->name[1] == '.') return 0;
+    if (nlen >= sizeof(ctx->names[0]) || ctx->count >= MAX_CLEAR_NAMES) {
+        ctx->error = E2BIG;
+        return DIRENT_ABORT;
+    }
+    memcpy(ctx->names[ctx->count], dirent->name, nlen);
+    ctx->names[ctx->count][nlen] = '\0';
+    ctx->count++;
+    return 0;
+}
+
+void headless_stage_abort(void) {
+    if (g_stage_file) {
+        (void)ext2fs_file_close(g_stage_file);
+        g_stage_file = NULL;
+    }
+    if (g_stage_fs && g_stage_file_ino != 0 && g_stage_file_name[0] != '\0') {
+        (void)ext2fs_unlink(g_stage_fs, g_stage_dir_ino, g_stage_file_name, g_stage_file_ino, 0);
+        (void)reclaim_inode(g_stage_fs, g_stage_file_ino);
+    }
+    g_stage_file_ino = 0;
+    g_stage_file_bytes = 0;
+    g_stage_file_name[0] = '\0';
+    g_stage_dir_ino = 0;
+    if (g_stage_fs) {
+        ext2fs_free(g_stage_fs);
+        g_stage_fs = NULL;
+    }
+}
+
+int32_t headless_stage_begin(void) {
+    clear_err();
+    initialize_ext2_error_table();
+    headless_stage_abort();
+
+    errcode_t rc = ext2fs_open("/userdata.ext4", EXT2_FLAG_RW | EXT2_FLAG_64BITS, 0, 0, opfs_io_manager, &g_stage_fs);
+    if (rc) {
+        set_err("stage_begin: ext2fs_open(RW) failed: %ld", (long)rc);
+        g_stage_fs = NULL;
+        return -1;
+    }
+    rc = validate_fs_clean(g_stage_fs);
+    if (rc) {
+        headless_stage_abort();
+        return -2;
+    }
+    rc = ext2fs_read_bitmaps(g_stage_fs);
+    if (rc) {
+        set_err("stage_begin: ext2fs_read_bitmaps failed: %ld", (long)rc);
+        headless_stage_abort();
+        return -3;
+    }
+
+    ext2_ino_t var_ino = 0, lib_ino = 0, hp_ino = 0, pkgs_ino = 0;
+    rc = ensure_dir(g_stage_fs, EXT2_ROOT_INO, "var", 0, &var_ino);
+    if (!rc) rc = ensure_dir(g_stage_fs, var_ino, "lib", 0, &lib_ino);
+    if (!rc) rc = ensure_dir(g_stage_fs, lib_ino, "headless-phone", 0755, &hp_ino);
+    if (!rc) rc = ensure_dir(g_stage_fs, hp_ino, "firstboot-pkgs", 0700, &pkgs_ino);
+    if (rc) {
+        headless_stage_abort();
+        return -4;
+    }
+
+    /* Clear any stale files in firstboot-pkgs so re-staging is clean. */
+    struct clear_dir_ctx ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    rc = ext2fs_dir_iterate2(g_stage_fs, pkgs_ino, 0, NULL, collect_stale_entry_cb, &ctx);
+    if (rc || ctx.error) {
+        set_err("stage_begin: failed to list existing firstboot-pkgs entries (rc=%ld, err=%d)", (long)rc, ctx.error);
+        headless_stage_abort();
+        return -5;
+    }
+    for (int i = 0; i < ctx.count; i++) {
+        rc = unlink_and_reclaim(g_stage_fs, pkgs_ino, ctx.names[i]);
+        if (rc) {
+            headless_stage_abort();
+            return -6;
+        }
+    }
+
+    g_stage_dir_ino = pkgs_ino;
+    return 0;
+}
+
+int32_t headless_stage_file_open(const char *name_ptr, uint32_t name_len, uint32_t mode_perm) {
+    clear_err();
+    if (!g_stage_fs || g_stage_dir_ino == 0) {
+        set_err("stage_file_open: no active staging session");
+        return -1;
+    }
+    if (g_stage_file != NULL || g_stage_file_ino != 0) {
+        set_err("stage_file_open: previous staged file is still open");
+        return -2;
+    }
+    if (!is_valid_stage_basename(name_ptr, name_len)) {
+        set_err("stage_file_open: invalid staged filename");
+        return -3;
+    }
+
+    char name[204];
+    memcpy(name, name_ptr, name_len);
+    name[name_len] = '\0';
+
+    errcode_t rc = unlink_and_reclaim(g_stage_fs, g_stage_dir_ino, name);
+    if (rc) return -4;
+
+    uint16_t perm = (uint16_t)(mode_perm & 07777u);
+    if (perm == 0) perm = 0644;
+
+    ext2_ino_t new_ino = 0;
+    rc = ext2fs_new_inode(g_stage_fs, g_stage_dir_ino, (mode_t)(LINUX_S_IFREG | perm), 0, &new_ino);
+    if (rc) {
+        set_err("stage_file_open: ext2fs_new_inode(%s) failed: %ld", name, (long)rc);
+        return -5;
+    }
+
+    rc = ext2fs_link(g_stage_fs, g_stage_dir_ino, name, new_ino, EXT2_FT_REG_FILE);
+    if (rc == EXT2_ET_DIR_NO_SPACE) {
+        rc = ext2fs_expand_dir(g_stage_fs, g_stage_dir_ino);
+        if (!rc) rc = ext2fs_link(g_stage_fs, g_stage_dir_ino, name, new_ino, EXT2_FT_REG_FILE);
+    }
+    if (rc) {
+        set_err("stage_file_open: ext2fs_link(%s) failed: %ld", name, (long)rc);
+        return -6;
+    }
+
+    ext2fs_inode_alloc_stats2(g_stage_fs, new_ino, +1, 0);
+
+    struct ext2_inode inode;
+    memset(&inode, 0, sizeof(inode));
+    inode.i_mode = (uint16_t)(LINUX_S_IFREG | perm);
+    inode.i_uid = 0;
+    inode.i_gid = 0;
+    ext2fs_set_i_uid_high(inode, 0);
+    ext2fs_set_i_gid_high(inode, 0);
+    inode.i_links_count = 1;
+    time_t now = g_stage_fs->now ? g_stage_fs->now : 1764800000;
+    ext2fs_inode_xtime_set(&inode, i_atime, now);
+    ext2fs_inode_xtime_set(&inode, i_ctime, now);
+    ext2fs_inode_xtime_set(&inode, i_mtime, now);
+
+    rc = ext2fs_inode_size_set(g_stage_fs, &inode, 0);
+    if (!rc) {
+        if (ext2fs_has_feature_extents(g_stage_fs->super)) {
+            ext2_extent_handle_t handle = NULL;
+            inode.i_flags &= ~EXT4_EXTENTS_FL;
+            rc = ext2fs_extent_open2(g_stage_fs, new_ino, &inode, &handle);
+            if (!rc) ext2fs_extent_free(handle);
+        }
+    }
+    if (!rc) rc = ext2fs_write_new_inode(g_stage_fs, new_ino, &inode);
+    if (rc) {
+        set_err("stage_file_open: inode init(%s) failed: %ld", name, (long)rc);
+        (void)ext2fs_unlink(g_stage_fs, g_stage_dir_ino, name, new_ino, 0);
+        (void)reclaim_inode(g_stage_fs, new_ino);
+        return -7;
+    }
+
+    rc = ext2fs_file_open(g_stage_fs, new_ino, EXT2_FILE_WRITE, &g_stage_file);
+    if (rc) {
+        set_err("stage_file_open: ext2fs_file_open(%s) failed: %ld", name, (long)rc);
+        g_stage_file = NULL;
+        (void)ext2fs_unlink(g_stage_fs, g_stage_dir_ino, name, new_ino, 0);
+        (void)reclaim_inode(g_stage_fs, new_ino);
+        return -8;
+    }
+
+    g_stage_file_ino = new_ino;
+    g_stage_file_bytes = 0;
+    g_stage_file_mode = perm;
+    memcpy(g_stage_file_name, name, name_len + 1);
+    return 0;
+}
+
+int32_t headless_stage_file_write(const uint8_t *chunk_ptr, uint32_t chunk_len) {
+    clear_err();
+    if (!g_stage_fs || !g_stage_file) {
+        set_err("stage_file_write: no open staged file");
+        return -1;
+    }
+    if (chunk_len == 0) return 0;
+    if (!chunk_ptr) {
+        set_err("stage_file_write: null chunk pointer");
+        return -2;
+    }
+
+    uint32_t offset = 0;
+    while (offset < chunk_len) {
+        unsigned int written = 0;
+        errcode_t rc = ext2fs_file_write(g_stage_file, chunk_ptr + offset, chunk_len - offset, &written);
+        if (rc || written == 0) {
+            set_err(
+                "stage_file_write(%s) failed (rc=%ld, wrote=%u/%u)",
+                g_stage_file_name,
+                (long)rc,
+                offset,
+                chunk_len
+            );
+            return -3;
+        }
+        offset += written;
+        g_stage_file_bytes += written;
+    }
+    return 0;
+}
+
+int32_t headless_stage_file_close(void) {
+    clear_err();
+    if (!g_stage_fs || !g_stage_file || g_stage_file_ino == 0) {
+        set_err("stage_file_close: no open staged file");
+        return -1;
+    }
+
+    errcode_t rc = ext2fs_file_close(g_stage_file);
+    g_stage_file = NULL;
+    if (rc) {
+        set_err("stage_file_close(%s): ext2fs_file_close failed: %ld", g_stage_file_name, (long)rc);
+        return -2;
+    }
+
+    struct ext2_inode inode;
+    rc = ext2fs_read_inode(g_stage_fs, g_stage_file_ino, &inode);
+    if (!rc) {
+        inode.i_mode = (uint16_t)(LINUX_S_IFREG | (g_stage_file_mode & 07777u));
+        inode.i_uid = 0;
+        inode.i_gid = 0;
+        ext2fs_set_i_uid_high(inode, 0);
+        ext2fs_set_i_gid_high(inode, 0);
+        rc = ext2fs_inode_size_set(g_stage_fs, &inode, (ext2_off64_t)g_stage_file_bytes);
+        if (!rc) rc = ext2fs_write_inode(g_stage_fs, g_stage_file_ino, &inode);
+    }
+    if (rc) {
+        set_err("stage_file_close(%s): finalize inode failed: %ld", g_stage_file_name, (long)rc);
+        return -3;
+    }
+
+    g_stage_file_ino = 0;
+    g_stage_file_bytes = 0;
+    g_stage_file_name[0] = '\0';
+    return 0;
+}
+
+int32_t headless_stage_finish(void) {
+    clear_err();
+    if (!g_stage_fs) {
+        set_err("stage_finish: no active staging session");
+        return -1;
+    }
+    if (g_stage_file != NULL || g_stage_file_ino != 0) {
+        set_err("stage_finish: staged file still open");
+        return -2;
+    }
+    errcode_t rc = ext2fs_close_free(&g_stage_fs);
+    g_stage_fs = NULL;
+    g_stage_dir_ino = 0;
+    if (rc) {
+        set_err("stage_finish: ext2fs_close_free(RW) failed: %ld", (long)rc);
+        return -3;
+    }
+    return 0;
+}
+
+void headless_stage_verify_close(void) {
+    if (g_verify_file) {
+        (void)ext2fs_file_close(g_verify_file);
+        g_verify_file = NULL;
+    }
+    if (g_verify_fs) {
+        (void)ext2fs_close_free(&g_verify_fs);
+        g_verify_fs = NULL;
+    }
+}
+
+int32_t headless_stage_verify_open(
+    const char *name_ptr,
+    uint32_t name_len,
+    uint32_t expected_size_lo,
+    uint32_t expected_size_hi,
+    uint32_t expected_mode_perm
+) {
+    clear_err();
+    initialize_ext2_error_table();
+    headless_stage_verify_close();
+
+    if (!is_valid_stage_basename(name_ptr, name_len)) {
+        set_err("stage_verify_open: invalid filename");
+        return -1;
+    }
+    char name[204];
+    memcpy(name, name_ptr, name_len);
+    name[name_len] = '\0';
+
+    errcode_t rc = ext2fs_open("/userdata.ext4", EXT2_FLAG_64BITS, 0, 0, opfs_io_manager, &g_verify_fs);
+    if (rc) {
+        set_err("stage_verify_open: ext2fs_open(RO) failed: %ld", (long)rc);
+        g_verify_fs = NULL;
+        return -2;
+    }
+
+    ext2_ino_t dir_ino = 0;
+    rc = ext2fs_namei(g_verify_fs, EXT2_ROOT_INO, EXT2_ROOT_INO, "/var/lib/headless-phone/firstboot-pkgs", &dir_ino);
+    if (rc) {
+        set_err("stage_verify_open: /var/lib/headless-phone/firstboot-pkgs missing (%ld)", (long)rc);
+        headless_stage_verify_close();
+        return -3;
+    }
+    struct ext2_inode dir_inode;
+    rc = ext2fs_read_inode(g_verify_fs, dir_ino, &dir_inode);
+    if (rc) {
+        set_err("stage_verify_open: failed to read firstboot-pkgs inode (%ld)", (long)rc);
+        headless_stage_verify_close();
+        return -4;
+    }
+    if (dir_inode.i_mode != (uint16_t)(LINUX_S_IFDIR | 0700u) || inode_uid(dir_inode) != 0 || inode_gid(dir_inode) != 0) {
+        set_err("stage_verify_open: firstboot-pkgs mode/owner invalid (0%o %u:%u)",
+                (unsigned)dir_inode.i_mode, (unsigned)inode_uid(dir_inode), (unsigned)inode_gid(dir_inode));
+        headless_stage_verify_close();
+        return -4;
+    }
+
+    ext2_ino_t file_ino = 0;
+    rc = ext2fs_lookup(g_verify_fs, dir_ino, name, (int)name_len, NULL, &file_ino);
+    if (rc) {
+        set_err("stage_verify_open: '%s' not found (%ld)", name, (long)rc);
+        headless_stage_verify_close();
+        return -5;
+    }
+
+    struct ext2_inode finode;
+    rc = ext2fs_read_inode(g_verify_fs, file_ino, &finode);
+    if (rc) {
+        set_err("stage_verify_open: cannot stat '%s' (%ld)", name, (long)rc);
+        headless_stage_verify_close();
+        return -6;
+    }
+
+    uint16_t want_mode = (uint16_t)(LINUX_S_IFREG | (expected_mode_perm & 07777u));
+    uint64_t expected_size = ((uint64_t)expected_size_hi << 32) | (uint64_t)expected_size_lo;
+    if (finode.i_mode != want_mode) {
+        set_err("stage_verify_open: mode mismatch for '%s' (got 0%o, want 0%o)", name, (unsigned)finode.i_mode, (unsigned)want_mode);
+        headless_stage_verify_close();
+        return -7;
+    }
+    if (inode_uid(finode) != 0 || inode_gid(finode) != 0) {
+        set_err("stage_verify_open: owner mismatch for '%s' (%u:%u)", name, (unsigned)inode_uid(finode), (unsigned)inode_gid(finode));
+        headless_stage_verify_close();
+        return -8;
+    }
+    if (EXT2_I_SIZE(&finode) != expected_size) {
+        set_err("stage_verify_open: size mismatch for '%s' (got %llu, want %llu)",
+                name, (unsigned long long)EXT2_I_SIZE(&finode), (unsigned long long)expected_size);
+        headless_stage_verify_close();
+        return -9;
+    }
+
+    rc = ext2fs_file_open(g_verify_fs, file_ino, 0, &g_verify_file);
+    if (rc) {
+        set_err("stage_verify_open: ext2fs_file_open(%s, RO) failed: %ld", name, (long)rc);
+        g_verify_file = NULL;
+        headless_stage_verify_close();
+        return -10;
+    }
+    return 0;
+}
+
+int32_t headless_stage_verify_read(uint8_t *dst_ptr, uint32_t max_len) {
+    clear_err();
+    if (!g_verify_fs || !g_verify_file) {
+        set_err("stage_verify_read: no active verify file");
+        return -1;
+    }
+    if (!dst_ptr || max_len == 0 || max_len > 0x7fffffffu) {
+        set_err("stage_verify_read: invalid buffer");
+        return -2;
+    }
+    unsigned int got = 0;
+    errcode_t rc = ext2fs_file_read(g_verify_file, dst_ptr, max_len, &got);
+    if (rc) {
+        set_err("stage_verify_read: ext2fs_file_read failed: %ld", (long)rc);
+        return -3;
+    }
+    return (int32_t)got;
+}
