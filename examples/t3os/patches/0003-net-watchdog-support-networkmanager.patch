@@ -6,14 +6,16 @@ Subject: [PATCH 3/4] net-watchdog: support NetworkManager and skip AP/offline ph
   netplan (such as Arch Linux ARM), and guard against missing tailscale binary.
 - Short-circuit cleanly before logging or restarting network/tailscale when
   Wi-Fi AP mode is active (Debian headless-wifi-ap.service or Arch NetworkManager
-  headless-wifi-ap profile) or when no DHCP/gateway uplink is configured, while
-  still recovering configured uplinks that lose their DHCP default route.
+  headless-wifi-ap profile) or when no applicable DHCP/gateway uplink is
+  configured (ignoring unused wired stanzas on Wi-Fi-only phones and static
+  IPv4 LAN-only profiles with IPv6 auto), while still recovering configured
+  uplinks that lose their DHCP default route.
 
 diff --git a/stick/root/usr/local/sbin/net-watchdog b/stick/root/usr/local/sbin/net-watchdog
-index 7485dc6..fe0f3cb 100755
+index 7485dc6..1d9097f 100755
 --- a/stick/root/usr/local/sbin/net-watchdog
 +++ b/stick/root/usr/local/sbin/net-watchdog
-@@ -1,9 +1,54 @@
+@@ -1,9 +1,72 @@
  #!/bin/sh
 -# Runs every 2 minutes from net-watchdog.timer. Counts failed checks in /run.
 -# It leaves Tailscale alone when somebody turned it off with `systemctl disable`.
@@ -32,23 +34,41 @@ index 7485dc6..fe0f3cb 100755
 +  fi
 +  return 1
 +}
++has_wired_nic() {
++  for d in /sys/class/net/en* /sys/class/net/eth*; do
++    [ -e "$d" ] && return 0
++  done
++  return 1
++}
 +has_configured_uplink() {
 +  if [ -n "$(ip route show default 2>/dev/null)" ] ||
 +     [ -n "$(ip -6 route show default 2>/dev/null)" ]; then
 +    return 0
 +  fi
++  wired=0
++  has_wired_nic && wired=1
 +  if ls /etc/netplan/*.yaml >/dev/null 2>&1 &&
-+     grep -Eq '^[[:space:]]*(dhcp[46]:[[:space:]]*true|gateway[46]:|via:)' /etc/netplan/*.yaml 2>/dev/null; then
++     awk -v wired="$wired" '
++       /^[[:space:]]*ethernets:/ { sec="eth"; next }
++       /^[[:space:]]*wifis:/     { sec="wifi"; next }
++       /^[[:space:]]*(bridges|bonds|vlans|tunnels|modems):/ { sec="other"; next }
++       (sec == "wifi" || (wired == 1 && sec == "eth")) &&
++         /^[[:space:]]*(dhcp[46]:[[:space:]]*true|gateway[46]:|via:)/ { found=1; exit 0 }
++       END { exit(found ? 0 : 1) }
++     ' /etc/netplan/*.yaml 2>/dev/null; then
 +    return 0
 +  fi
 +  if command -v nmcli >/dev/null 2>&1; then
-+    for conn in $(nmcli -t -f UUID,NAME,AUTOCONNECT connection show 2>/dev/null |
-+                  awk -F: '$2 != "headless-wifi-ap" && $3 == "yes" {print $1}'); do
++    for conn in $(nmcli -t -f UUID,AUTOCONNECT,TYPE,NAME connection show 2>/dev/null |
++                  awk -F: -v wired="$wired" '
++                    $2 == "yes" && $4 != "headless-wifi-ap" &&
++                    ($3 == "802-11-wireless" || (wired == 1 && $3 == "802-3-ethernet")) { print $1 }
++                  '); do
 +      m4=$(nmcli -g ipv4.method connection show "$conn" 2>/dev/null)
 +      m6=$(nmcli -g ipv6.method connection show "$conn" 2>/dev/null)
 +      g4=$(nmcli -g ipv4.gateway connection show "$conn" 2>/dev/null)
 +      g6=$(nmcli -g ipv6.gateway connection show "$conn" 2>/dev/null)
-+      if [ "$m4" = auto ] || [ "$m6" = auto ] || [ -n "$g4" ] || [ -n "$g6" ]; then
++      if [ "$m4" = auto ] || [ -n "$g4" ] || [ -n "$g6" ] || { [ "$m4" = disabled ] && [ "$m6" = auto ]; }; then
 +        return 0
 +      fi
 +    done
@@ -70,7 +90,7 @@ index 7485dc6..fe0f3cb 100755
  gw=$(ip route show default | awk '{print $3; exit}')
  if { [ -n "$gw" ] && ping -c1 -W3 "$gw" >/dev/null 2>&1; } ||
     ping -c1 -W3 1.1.1.1 >/dev/null 2>&1 ||
-@@ -11,15 +56,17 @@ if { [ -n "$gw" ] && ping -c1 -W3 "$gw" >/dev/null 2>&1; } ||
+@@ -11,15 +74,17 @@ if { [ -n "$gw" ] && ping -c1 -W3 "$gw" >/dev/null 2>&1; } ||
    echo 0 >"$count_file"
    # NeedsLogin is a box built without a Tailscale key. NeedsMachineAuth waits for an
    # admin of the tailnet, and Stopped is `tailscale down`. A restart helps none of them.

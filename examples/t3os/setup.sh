@@ -515,13 +515,16 @@ if codex_cfg.is_file():
         updated = "".join(out_lines)
         updated = re.sub(r"\n{3,}", "\n\n", updated).lstrip("\n")
         parsed = tomllib.loads(updated) if updated.strip() else {}
+        norm_parsed = copy.deepcopy(parsed)
+        if norm_parsed.get("mcp_servers") == {}:
+            norm_parsed.pop("mcp_servers", None)
         expected = copy.deepcopy(doc)
         exp_servers = expected.get("mcp_servers")
         if isinstance(exp_servers, dict):
             exp_servers.pop("desktop", None)
             if not exp_servers:
                 expected.pop("mcp_servers", None)
-        if parsed != expected:
+        if norm_parsed != expected:
             raise RuntimeError("Codex config removal would alter unrelated keys; refusing to overwrite")
         atomic_write(codex_cfg, updated)
 PY
