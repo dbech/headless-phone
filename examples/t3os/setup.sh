@@ -256,17 +256,21 @@ install_tracked_file() {
 validate_ssh_key_only_prereqs() {
   [[ "${KEY_ONLY}" == "1" ]] || return 0
   [[ "${DRY_RUN}" == "0" ]] || return 0
-  local ak="${TARGET_HOME}/.ssh/authorized_keys"
+  local ssh_dir="${TARGET_HOME}/.ssh"
+  local ak="${ssh_dir}/authorized_keys"
   [[ -s "${ak}" ]] || die "--key-only requested, but ${ak} is missing or empty (refusing to lock out SSH)"
-  local owner mode
-  owner="$(stat -c '%U' "${ak}" 2>/dev/null || true)"
-  if [[ "${owner}" != "${TARGET_USER}" && "${owner}" != "root" ]]; then
-    die "--key-only requested, but ${ak} is owned by '${owner}' instead of '${TARGET_USER}' or root"
-  fi
-  mode="$(stat -c '%a' "${ak}" 2>/dev/null || echo '777')"
-  if (( (8#${mode} & 022) != 0 )); then
-    die "--key-only requested, but ${ak} is group/world-writable (mode ${mode}; run chmod 600 ${ak})"
-  fi
+  local check_path owner mode
+  for check_path in "${TARGET_HOME}" "${ssh_dir}" "${ak}"; do
+    [[ -e "${check_path}" ]] || die "--key-only requested, but ${check_path} does not exist"
+    owner="$(stat -c '%U' "${check_path}" 2>/dev/null || true)"
+    if [[ "${owner}" != "${TARGET_USER}" && "${owner}" != "root" ]]; then
+      die "--key-only requested, but ${check_path} is owned by '${owner}' instead of '${TARGET_USER}' or root (OpenSSH StrictModes would reject keys)"
+    fi
+    mode="$(stat -c '%a' "${check_path}" 2>/dev/null || echo '777')"
+    if (( (8#${mode} & 022) != 0 )); then
+      die "--key-only requested, but ${check_path} is group/world-writable (mode ${mode}; OpenSSH StrictModes would reject keys)"
+    fi
+  done
   command -v ssh-keygen >/dev/null 2>&1 || die "--key-only requires ssh-keygen to validate ${ak}"
   if ! ssh-keygen -lf "${ak}" >/dev/null 2>&1; then
     die "--key-only requested, but ${ak} contains no valid parseable SSH public key (ssh-keygen -lf failed)"
@@ -432,6 +436,88 @@ if failed:
 PY
 }
 
+unregister_t3os_desktop_mcp() {
+  local user="$1" desktop_owned="$2"
+  if [[ "${DRY_RUN}" == "1" ]]; then
+    printf '[dry-run] unregister recipe-owned desktop MCP entries from %s Claude/Codex configs\n' "${user}"
+    return 0
+  fi
+  [[ "${desktop_owned}" == "1" ]] || return 0
+  id "${user}" >/dev/null 2>&1 || return 0
+  local uhome
+  uhome="$(getent passwd "${user}" | cut -d: -f6 || true)"
+  [[ -n "${uhome}" && -d "${uhome}" ]] || return 0
+
+  env -i HOME="${uhome}" USER="${user}" LOGNAME="${user}" \
+    PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
+    runuser -u "${user}" -- python3 - <<'PY' || warn "Could not clean recipe desktop MCP registrations for ${user}"
+import json, os, re, tempfile, tomllib
+from pathlib import Path
+
+CMD = "/usr/bin/python3"
+ARGS = ["/usr/local/lib/t3os/desktop_mcp.py"]
+
+def atomic_write(path: Path, text: str) -> None:
+    mode = path.stat().st_mode & 0o777 if path.exists() else 0o600
+    fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.")
+    try:
+        os.fchmod(fd, mode)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+claude_cfg = Path.home() / ".claude.json"
+if claude_cfg.is_file():
+    try:
+        data = json.loads(claude_cfg.read_text(encoding="utf-8"))
+    except Exception:
+        data = None
+    if isinstance(data, dict):
+        servers = data.get("mcpServers")
+        if isinstance(servers, dict):
+            entry = servers.get("desktop")
+            if isinstance(entry, dict) and entry.get("command") == CMD and entry.get("args") == ARGS:
+                del servers["desktop"]
+                atomic_write(claude_cfg, json.dumps(data, indent=2) + "\n")
+
+codex_cfg = Path.home() / ".codex/config.toml"
+if codex_cfg.is_file():
+    raw = codex_cfg.read_text(encoding="utf-8")
+    try:
+        doc = tomllib.loads(raw) if raw.strip() else {}
+    except Exception:
+        doc = {}
+    desktop = (doc.get("mcp_servers") or {}).get("desktop") if isinstance(doc, dict) else None
+    if isinstance(desktop, dict) and desktop.get("command") == CMD and desktop.get("args") == ARGS:
+        header_re = re.compile(
+            r"""^[ \t]*\[[ \t]*(["']?)mcp_servers\1[ \t]*\.[ \t]*(["']?)desktop\2[ \t]*\][ \t]*(#.*)?$"""
+        )
+        any_table_re = re.compile(r"^[ \t]*\[")
+        out_lines = []
+        skipping = False
+        for line in raw.splitlines(keepends=True):
+            if skipping:
+                if any_table_re.match(line):
+                    skipping = False
+                    out_lines.append(line)
+                continue
+            if header_re.match(line.rstrip("\r\n")):
+                skipping = True
+                continue
+            out_lines.append(line)
+        updated = "".join(out_lines)
+        updated = re.sub(r"\n{3,}", "\n\n", updated).lstrip("\n")
+        tomllib.loads(updated) if updated.strip() else {}
+        atomic_write(codex_cfg, updated)
+PY
+}
+
 uninstall_t3os() {
   log "Removing unofficial t3os recipe (leaving headless-phone core, packages, and home data intact)"
 
@@ -478,6 +564,7 @@ uninstall_t3os() {
   # 1. Stop & disable user services, agent screens, and recipe Tailscale forwards FIRST (while firewall is still up!)
   stop_user_units_for_uninstall "${recorded_user}" "${stop_t3code}"
   clear_t3os_tailscale_forwards "${desktop_owned}"
+  unregister_t3os_desktop_mcp "${recorded_user}" "${desktop_owned}"
   # Clean any legacy global symlinks from earlier installs without erroring
   run systemctl --global disable \
     t3os-display.service t3os-wm.service t3os-panel.service t3os-spaced.service \
