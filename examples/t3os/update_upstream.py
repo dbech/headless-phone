@@ -278,8 +278,8 @@ def _safe_extract_tarball(tarball: pathlib.Path, dest: pathlib.Path) -> pathlib.
     return dest_resolved / next(iter(top_dirs))
 
 
-# Source paths required by examples/t3os/setup.sh inside the patched upstream tree.
-REQUIRED_UPSTREAM_PATHS: tuple[str, ...] = (
+# Source files and directories required by examples/t3os/setup.sh inside the patched upstream tree.
+REQUIRED_UPSTREAM_FILES: tuple[str, ...] = (
     "stick/install-linux-user.sh",
     "stick/root/usr/local/bin/t3os",
     "stick/root/usr/local/bin/t3os-space",
@@ -304,9 +304,6 @@ REQUIRED_UPSTREAM_PATHS: tuple[str, ...] = (
     "stick/root/etc/systemd/user/t3os-spaced.service",
     "stick/root/etc/systemd/user/t3os-update-agents.service",
     "stick/root/etc/systemd/user/t3os-update-agents.timer",
-    "stick/root/usr/local/share/t3os",
-    "stick/root/usr/local/share/fonts/t3os",
-    "stick/root/usr/local/share/themes/t3os",
     "stick/root/usr/local/share/applications/com.google.Chrome.desktop",
     "stick/root/usr/local/share/applications/t3os-chrome.desktop",
     "stick/root/etc/xdg/t3os/Xresources",
@@ -315,6 +312,11 @@ REQUIRED_UPSTREAM_PATHS: tuple[str, ...] = (
     "stick/root/etc/gtk-3.0/settings.ini",
     "stick/root/etc/gtk-4.0/settings.ini",
     "stick/root/usr/share/glib-2.0/schemas/90_t3os.gschema.override",
+)
+REQUIRED_UPSTREAM_DIRS: tuple[str, ...] = (
+    "stick/root/usr/local/share/t3os",
+    "stick/root/usr/local/share/fonts/t3os",
+    "stick/root/usr/local/share/themes/t3os",
 )
 
 
@@ -337,10 +339,12 @@ def verify_patches_against_tarball(tarball: pathlib.Path, patch_dir: pathlib.Pat
             if proc.returncode != 0:
                 msg = (proc.stderr or proc.stdout).decode("utf-8", errors="replace").strip()
                 return False, f"patch {p.name} failed (--fuzz=0):\n{msg[:_MAX_ERROR_CHARS]}"
-        missing = [rel for rel in REQUIRED_UPSTREAM_PATHS if not (src_dir / rel).exists()]
+        missing = [rel for rel in REQUIRED_UPSTREAM_FILES if not (src_dir / rel).is_file()]
+        missing += [rel for rel in REQUIRED_UPSTREAM_DIRS if not (src_dir / rel).is_dir()]
         if missing:
             return False, f"patched upstream tree missing required path(s): {', '.join(missing[:10])}"
-    return True, f"all {len(patches)} patches applied cleanly (--fuzz=0) and all {len(REQUIRED_UPSTREAM_PATHS)} required paths present"
+    total = len(REQUIRED_UPSTREAM_FILES) + len(REQUIRED_UPSTREAM_DIRS)
+    return True, f"all {len(patches)} patches applied cleanly (--fuzz=0) and all {total} required paths present"
 
 
 def _write_github_output(path: pathlib.Path, items: dict[str, str]) -> None:

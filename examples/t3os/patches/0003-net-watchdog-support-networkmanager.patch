@@ -1,40 +1,76 @@
 SPDX-License-Identifier: MIT
 From: headless-phone contributors
-Subject: [PATCH 3/4] net-watchdog: support NetworkManager and skip offline/AP phones
+Subject: [PATCH 3/4] net-watchdog: support NetworkManager and skip AP/offline phones
 
 - Fall back to NetworkManager (nmcli / systemctl) on distributions without
   netplan (such as Arch Linux ARM), and guard against missing tailscale binary.
-- Skip network restarts when headless-wifi-ap.service is active or no default
-  route exists (offline / LAN-only / AP-mode phones) so live SSH/AP sessions
-  are not dropped.
+- Short-circuit cleanly before logging or restarting network/tailscale when
+  Wi-Fi AP mode is active (Debian headless-wifi-ap.service or Arch NetworkManager
+  headless-wifi-ap profile) or when no DHCP/gateway uplink is configured, while
+  still recovering configured uplinks that lose their DHCP default route.
 
 diff --git a/stick/root/usr/local/sbin/net-watchdog b/stick/root/usr/local/sbin/net-watchdog
-index 7485dc6..5ffe192 100755
+index 7485dc6..fe0f3cb 100755
 --- a/stick/root/usr/local/sbin/net-watchdog
 +++ b/stick/root/usr/local/sbin/net-watchdog
-@@ -4,6 +4,21 @@
+@@ -1,9 +1,54 @@
+ #!/bin/sh
+-# Runs every 2 minutes from net-watchdog.timer. Counts failed checks in /run.
+-# It leaves Tailscale alone when somebody turned it off with `systemctl disable`.
++# Runs every two minutes from net-watchdog.timer. Restarts netplan/NetworkManager
++# and tailscaled when both the local network and the internet fail to answer.
  # Try HTTPS when the network filters ping. Never reboot on a network outage.
  count_file=/run/net-watchdog.count
  restart_tailscale() { ! systemctl -q is-enabled tailscaled || systemctl restart tailscaled; }
-+recover_network() {
-+  # Offline / LAN-island / Wi-Fi AP phones intentionally have no internet default route;
-+  # do not disrupt live SSH or AP clients when no default route or AP mode is active.
++is_ap_mode() {
 +  if systemctl -q is-active headless-wifi-ap.service 2>/dev/null; then
 +    return 0
 +  fi
-+  if [ -z "$(ip route show default 2>/dev/null)" ]; then
++  if command -v nmcli >/dev/null 2>&1 &&
++     nmcli -t -f NAME connection show --active 2>/dev/null | grep -Fxq headless-wifi-ap; then
 +    return 0
 +  fi
++  return 1
++}
++has_configured_uplink() {
++  if [ -n "$(ip route show default 2>/dev/null)" ] ||
++     [ -n "$(ip -6 route show default 2>/dev/null)" ]; then
++    return 0
++  fi
++  if ls /etc/netplan/*.yaml >/dev/null 2>&1 &&
++     grep -Eq '^[[:space:]]*(dhcp[46]:[[:space:]]*true|gateway[46]:|via:)' /etc/netplan/*.yaml 2>/dev/null; then
++    return 0
++  fi
++  if command -v nmcli >/dev/null 2>&1; then
++    for conn in $(nmcli -t -f UUID,NAME,AUTOCONNECT connection show 2>/dev/null |
++                  awk -F: '$2 != "headless-wifi-ap" && $3 == "yes" {print $1}'); do
++      m4=$(nmcli -g ipv4.method connection show "$conn" 2>/dev/null)
++      m6=$(nmcli -g ipv6.method connection show "$conn" 2>/dev/null)
++      g4=$(nmcli -g ipv4.gateway connection show "$conn" 2>/dev/null)
++      g6=$(nmcli -g ipv6.gateway connection show "$conn" 2>/dev/null)
++      if [ "$m4" = auto ] || [ "$m6" = auto ] || [ -n "$g4" ] || [ -n "$g6" ]; then
++        return 0
++      fi
++    done
++  fi
++  return 1
++}
++recover_network() {
 +  if command -v netplan >/dev/null 2>&1 && ls /etc/netplan/*.yaml >/dev/null 2>&1; then
 +    netplan apply
 +  elif command -v nmcli >/dev/null 2>&1 && systemctl -q is-enabled NetworkManager; then
 +    systemctl try-restart NetworkManager
 +  fi
 +}
++# Skip AP-mode or intentionally offline/LAN-island phones before logging or restarting services.
++if is_ap_mode || ! has_configured_uplink; then
++  echo 0 >"$count_file"
++  exit 0
++fi
  gw=$(ip route show default | awk '{print $3; exit}')
  if { [ -n "$gw" ] && ping -c1 -W3 "$gw" >/dev/null 2>&1; } ||
     ping -c1 -W3 1.1.1.1 >/dev/null 2>&1 ||
-@@ -11,6 +26,7 @@ if { [ -n "$gw" ] && ping -c1 -W3 "$gw" >/dev/null 2>&1; } ||
+@@ -11,15 +56,17 @@ if { [ -n "$gw" ] && ping -c1 -W3 "$gw" >/dev/null 2>&1; } ||
    echo 0 >"$count_file"
    # NeedsLogin is a box built without a Tailscale key. NeedsMachineAuth waits for an
    # admin of the tailnet, and Stopped is `tailscale down`. A restart helps none of them.
@@ -42,7 +78,11 @@ index 7485dc6..5ffe192 100755
    tailscale status --json 2>/dev/null | grep -Eq '"BackendState": "(Running|NeedsLogin|NeedsMachineAuth|Stopped)"' ||
      restart_tailscale
    exit 0
-@@ -20,6 +36,6 @@ echo "$n" >"$count_file"
+ fi
+-n=$(($(cat "$count_file" 2>/dev/null || echo 0) + 1))
++n=$(cat "$count_file" 2>/dev/null)
++n=$(( ${n:-0} + 1 ))
+ echo "$n" >"$count_file"
  logger -t net-watchdog "network check failed ($n)"
  # Repeat the repairs during a long outage.
  case $((n % 8)) in

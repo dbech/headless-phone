@@ -206,6 +206,21 @@ class TestT3osSetup(unittest.TestCase):
                 "/usr/bin/mine",
             )
 
+            # Multiline string containing a table-like line must fail closed without corrupting config.toml
+            tricky = (
+                'developer_instructions = """\n'
+                "[mcp_servers.desktop.tools.screenshot]\n"
+                'keep this line\n'
+                '"""\n\n'
+                "[mcp_servers.desktop]\n"
+                'command = "/usr/bin/python3"\n'
+                'args = ["/usr/local/lib/t3os/desktop_mcp.py"]\n'
+            )
+            (home / ".codex/config.toml").write_text(tricky, encoding="utf-8")
+            res = subprocess.run(["python3", "-c", py_code], env={**os.environ, "HOME": str(home)}, capture_output=True)
+            self.assertNotEqual(res.returncode, 0)
+            self.assertEqual((home / ".codex/config.toml").read_text(encoding="utf-8"), tricky)
+
 
 class TestT3osUpdateUpstream(unittest.TestCase):
     def test_semver_and_versions_update(self) -> None:

@@ -451,7 +451,7 @@ unregister_t3os_desktop_mcp() {
   env -i HOME="${uhome}" USER="${user}" LOGNAME="${user}" \
     PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
     runuser -u "${user}" -- python3 - <<'PY' || warn "Could not clean recipe desktop MCP registrations for ${user}"
-import json, os, re, tempfile, tomllib
+import copy, json, os, re, tempfile, tomllib
 from pathlib import Path
 
 CMD = "/usr/bin/python3"
@@ -496,7 +496,7 @@ if codex_cfg.is_file():
     desktop = (doc.get("mcp_servers") or {}).get("desktop") if isinstance(doc, dict) else None
     if isinstance(desktop, dict) and desktop.get("command") == CMD and desktop.get("args") == ARGS:
         desktop_table_re = re.compile(
-            r"""^[ \t]*\[{1,2}[ \t]*(["']?)mcp_servers\1[ \t]*\.[ \t]*(["']?)desktop\2(?:\[|\s*\.|\s*\])"""
+            r"""^[ \t]*\[{1,2}[ \t]*(["']?)mcp_servers\1[ \t]*\.[ \t]*(["']?)desktop\2(?:[ \t]*\.|[ \t]*\])"""
         )
         any_table_re = re.compile(r"^[ \t]*\[")
         out_lines = []
@@ -515,8 +515,14 @@ if codex_cfg.is_file():
         updated = "".join(out_lines)
         updated = re.sub(r"\n{3,}", "\n\n", updated).lstrip("\n")
         parsed = tomllib.loads(updated) if updated.strip() else {}
-        if isinstance(parsed.get("mcp_servers"), dict) and "desktop" in parsed["mcp_servers"]:
-            raise RuntimeError("residual [mcp_servers.desktop] entry remained after removal")
+        expected = copy.deepcopy(doc)
+        exp_servers = expected.get("mcp_servers")
+        if isinstance(exp_servers, dict):
+            exp_servers.pop("desktop", None)
+            if not exp_servers:
+                expected.pop("mcp_servers", None)
+        if parsed != expected:
+            raise RuntimeError("Codex config removal would alter unrelated keys; refusing to overwrite")
         atomic_write(codex_cfg, updated)
 PY
 }
