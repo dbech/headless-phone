@@ -52,6 +52,21 @@ export interface KismetPresetConfig {
   manualPin?: boolean;
 }
 
+export interface T3osPresetConfig {
+  enabled: boolean;
+  /** Install isolated Xvnc/Openbox virtual agent screens + Chrome/Chromium + desktop MCP server. */
+  includeDesktop: boolean;
+  /** Enable the t3os nftables firewall (preserving LAN, tailnet, SSH, and USB gadget usb0). */
+  enableFirewall: boolean;
+  /** Install Tailscale and configure the operator user for `tailscale serve`. */
+  installTailscale: boolean;
+  /** Pinned GitHub release tag or 40-char commit SHA + SHA-256 of its source archive. */
+  pinnedRef: string;
+  pinnedArchiveSha256: string;
+  /** True once the user edits the tag/SHA fields manually (disables automatic release-tag tracking). */
+  manualPin?: boolean;
+}
+
 export interface HeadlessConfig {
   /** If false, flashes stock userdata with zero ext4 edits (wired DHCP + default factory account / headless). */
   customize: boolean;
@@ -88,6 +103,7 @@ export interface HeadlessConfig {
 
   frigate: FrigatePresetConfig;
   kismet: KismetPresetConfig;
+  t3os: T3osPresetConfig;
   kdeDesktop: {
     enabled: boolean;
     autologin: boolean;
@@ -151,6 +167,14 @@ export function createDefaultConfig(): HeadlessConfig {
       webAccess: "loopback",
       wifiScan: true,
       enableBluetooth: true,
+      pinnedRef: "",
+      pinnedArchiveSha256: "",
+    },
+    t3os: {
+      enabled: false,
+      includeDesktop: true,
+      enableFirewall: true,
+      installTailscale: true,
       pinnedRef: "",
       pinnedArchiveSha256: "",
     },
@@ -300,6 +324,22 @@ export function isKnownKismetIncompatibleRef(ref: string): boolean {
   return minor < 4 || (minor === 4 && patch === 0);
 }
 
+/**
+ * Return true if a release tag is known to predate examples/t3os/ (v0.1.0 through v0.8.0).
+ * Tags >= v0.8.1 (such as v0.9.0) and 40-char commit SHAs are allowed; on-device bootstrap also
+ * verifies examples/t3os/setup.sh exists inside the SHA-256-verified archive.
+ */
+export function isKnownT3osIncompatibleRef(ref: string): boolean {
+  const trimmed = ref.trim();
+  const m = /^v(\d+)\.(\d+)(?:\.(\d+))?(?:[-+].*)?$/.exec(trimmed);
+  if (!m) return false;
+  const major = Number.parseInt(m[1]!, 10);
+  const minor = Number.parseInt(m[2]!, 10);
+  const patch = m[3] !== undefined ? Number.parseInt(m[3], 10) : 0;
+  if (major !== 0) return false;
+  return minor < 8 || (minor === 8 && patch === 0);
+}
+
 const AUTO_BOOTCTRL_MIN_RELEASE: Partial<Record<string, { minor: number; label: string }>> = {
   pdx223: { minor: 7, label: "v0.7.0+" },
   oriole: { minor: 8, label: "v0.8.0+" },
@@ -429,7 +469,7 @@ export function validateHeadlessConfig(
   const { validKeys, errors: sshKeyErrors } = parseSshKeysBlock(cfg.sshKeysText);
   const parsedDns: string[] = [];
 
-  if (!cfg.customize && !cfg.kdeDesktop.enabled) {
+  if (!cfg.customize && !cfg.kdeDesktop.enabled && !cfg.t3os.enabled) {
     return { valid: true, errors: [], warnings: [], parsedSshKeys: [], parsedDns: [] };
   }
 
@@ -759,6 +799,29 @@ export function validateHeadlessConfig(
     if (cfg.kismet.webAccess === "lan") {
       warnings.push(
         "Kismet LAN access serves its Web UI and login over plaintext HTTP on port 2501; only enable this on trusted networks, or use Localhost only with an SSH tunnel."
+      );
+    }
+  }
+
+  if (cfg.t3os.enabled) {
+    const pinnedRef = cfg.t3os.pinnedRef.trim();
+    if (!PINNED_REF_RE.test(pinnedRef)) {
+      errors.push("t3os recipe bootstrap requires a pinned release tag or 40-char commit SHA.");
+    } else if (isKnownT3osIncompatibleRef(pinnedRef)) {
+      errors.push(
+        `Pinned t3os archive '${pinnedRef}' predates examples/t3os/ (added after v0.8.0). Pin a release tag >= v0.9.0 or a 40-char commit SHA containing examples/t3os/setup.sh.`
+      );
+    }
+    if (!SHA256_HEX_RE.test(cfg.t3os.pinnedArchiveSha256.trim())) {
+      errors.push("t3os recipe bootstrap requires a verified SHA-256 digest for the pinned repository archive.");
+    }
+    const keepsFactoryPassword =
+      isPossibleFactoryUser(user, knownFactoryUser) &&
+      !cfg.password.trim() &&
+      !(cfg.disablePasswordAuth && cfg.lockFactoryPassword);
+    if (keepsFactoryPassword) {
+      warnings.push(
+        "The factory default password is still active with t3os enabled; set a strong password or SSH keys with password authentication disabled before connecting to untrusted networks."
       );
     }
   }

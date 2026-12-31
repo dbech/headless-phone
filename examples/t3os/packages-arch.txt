@@ -1,0 +1,68 @@
+# SPDX-License-Identifier: MIT
+# Arch Linux ARM (aarch64) packages for the unofficial t3os agent-host recipe.
+# Base dev tools & firewall (always installed):
+# [base]
+git
+github-cli
+git-lfs
+curl
+wget
+jq
+ripgrep
+fd
+tmux
+base-devel
+python
+python-pip
+python-pillow
+unzip
+rsync
+bc
+file
+util-linux
+bind
+time
+hyperfine
+imagemagick
+sqlite
+go
+iw
+ffmpeg
+nftables
+git-delta
+lazygit
+tig
+just
+tokei
+yt-dlp
+pkgconf
+libsecret
+rust
+patch
+ca-certificates
+
+# Agent screen & virtual X11 desktop (skipped with --skip-desktop):
+# [desktop]
+xorg-server-xvfb
+xorg-xauth
+tigervnc
+openbox
+tint2
+feh
+xterm
+xdotool
+xorg-xprop
+xorg-xwininfo
+xorg-xdpyinfo
+xorg-xmodmap
+xorg-xrandr
+xorg-xrdb
+dbus
+at-spi2-core
+python-atspi
+noto-fonts
+ttf-liberation
+ttf-dejavu
+mesa-utils
+vulkan-tools
+chromium

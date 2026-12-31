@@ -151,6 +151,7 @@ SYSTEM_DENYLIST_PREFIXES: tuple[str, ...] = (
     "/etc/NetworkManager/system-connections/",
     "/etc/sddm.conf.d/",
     "/etc/systemd/system/kde-desktop-",
+    "/etc/systemd/system/t3os-",
     "/etc/ssh/ssh_host_",
     "/etc/systemd/system/frigate-",
     "/etc/systemd/system/headless-frigate-",

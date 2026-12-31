@@ -32,7 +32,7 @@ import { Aside, Steps } from '@astrojs/starlight/components';
 ## Deployment
 
 <Aside type="tip" title="Zero-touch install via the WebUSB Installer">
-  You can also enable **Set up Kismet RF Observer &amp; WIDS** directly under **More options → Workloads** in the [WebUSB Installer](/getting-started/web-installer/) on any supported device (`raven`, `flame`, `pdx223`, `rango`). On first boot, the phone joins your configured Wi-Fi or Ethernet network and installs upstream Kismet in the background (`tail -f /var/log/kismet-bootstrap.log`) with internal `wlan0` AP scanning (`--wifi-scan`), onboard Bluetooth (`hci0`), onboard GNSS when ready (`kismet-gnss.service`), and loopback-only Web UI (`127.0.0.1:2501` over SSH forwarding, or opt-in LAN HTTP on trusted networks with pre-provisioned credentials in `/etc/headless-kismet/admin.creds`) — no hotspot AP mode required.
+  You can also enable **Set up Kismet RF Observer &amp; WIDS** directly under **More options → Recipes** in the [WebUSB Installer](/getting-started/web-installer/) on any supported device (`raven`, `flame`, `pdx223`, `rango`). On first boot, the phone joins your configured Wi-Fi or Ethernet network and installs upstream Kismet in the background (`tail -f /var/log/kismet-bootstrap.log`) with internal `wlan0` AP scanning (`--wifi-scan`), onboard Bluetooth (`hci0`), onboard GNSS when ready (`kismet-gnss.service`), and loopback-only Web UI (`127.0.0.1:2501` over SSH forwarding, or opt-in LAN HTTP on trusted networks with pre-provisioned credentials in `/etc/headless-kismet/admin.creds`) — no hotspot AP mode required.
 </Aside>
 
 <Steps>

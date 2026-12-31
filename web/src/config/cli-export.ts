@@ -91,7 +91,7 @@ export function getNodeYamlUnsupportedSettings(
   cfg: HeadlessConfig,
   options?: CliExportDeviceOptions
 ): string[] {
-  if (!cfg.customize) return [];
+  if (!cfg.customize && !cfg.kdeDesktop.enabled && !cfg.t3os.enabled) return [];
   const gaps: string[] = [];
   if (cfg.staticIpTarget === "wifi") {
     gaps.push("Static IPv4 on Wi-Fi wlan0 (tools/mkconfig.py applies static_ip to wired Ethernet only)");
@@ -132,6 +132,9 @@ export function getNodeYamlUnsupportedSettings(
   }
   if (cfg.kdeDesktop.enabled) {
     gaps.push("KDE Plasma desktop bootstrap (use the exported user-data directly or run examples/kde-desktop/setup.sh after boot)");
+  }
+  if (cfg.t3os.enabled) {
+    gaps.push("Unofficial t3os Agent Host recipe bootstrap (use the exported user-data directly or run examples/t3os/setup.sh after boot)");
   }
   if (cfg.kismet.enabled) {
     const dev = options?.device;

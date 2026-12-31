@@ -1,0 +1,197 @@
+SPDX-License-Identifier: MIT
+From: headless-phone contributors
+Subject: [PATCH 1/4] install-linux-user.sh: support arm64 (aarch64) Linux
+
+Extend stick/install-linux-user.sh so it runs on both x86_64 and aarch64
+Linux hosts by mapping per-project release asset architecture names and
+handling tools without upstream static arm64 binaries (tokei) gracefully.
+
+diff --git a/stick/install-linux-user.sh b/stick/install-linux-user.sh
+index 8e7ecc5..b9c7663 100755
+--- a/stick/install-linux-user.sh
++++ b/stick/install-linux-user.sh
+@@ -2,7 +2,7 @@
+ # The dev tools that Ubuntu lacks or ships too old. First boot runs this from
+ # the ISO, after the apt packages. It installs what is missing into ~/.local/bin,
+ # from static release binaries and each project's own installer. No sudo.
+-# x86_64 only. Safe to run again. Claude Code and Codex have their own steps in
++# x86_64 and arm64 (aarch64) Linux. Safe to run again. Claude Code and Codex have their own steps in
+ # first boot.
+ # No -e: one blocked website must not stop the other tools. The check at the end
+ # lists what is missing.
+@@ -16,11 +16,34 @@ log() { printf '\n==> %s\n' "$*"; }
+ warn() { printf 'WARN: %s\n' "$*" >&2; }
+ have() { command -v "$1" >/dev/null 2>&1; }
+ 
+-if [[ "$(uname -s)" != "Linux" || "$(uname -m)" != "x86_64" ]]; then
+-  printf 'This installer is for x86_64 Linux only.\n' >&2
++if [[ "$(uname -s)" != "Linux" ]]; then
++  printf 'This installer is for Linux only.\n' >&2
+   exit 1
+ fi
+ 
++case "$(uname -m)" in
++  x86_64|amd64)
++    ARCH_DEB="amd64"
++    ARCH_MUSL="x86_64"
++    ARCH_LAZYGIT="x86_64"
++    ARCH_YTDLP="yt-dlp_linux"
++    ARCH_FFMPEG="linux64"
++    ARCH_GO="amd64"
++    ;;
++  aarch64|arm64)
++    ARCH_DEB="arm64"
++    ARCH_MUSL="aarch64"
++    ARCH_LAZYGIT="arm64"
++    ARCH_YTDLP="yt-dlp_linux_aarch64"
++    ARCH_FFMPEG="linuxarm64"
++    ARCH_GO="arm64"
++    ;;
++  *)
++    printf 'This installer supports x86_64 and aarch64 Linux only (got %s).\n' "$(uname -m)" >&2
++    exit 1
++    ;;
++esac
++
+ TMP="$(mktemp -d)"
+ trap 'rm -rf "$TMP"' EXIT
+ 
+@@ -48,60 +71,72 @@ install_file() {
+ 
+ if ! have jq; then
+   log "Installing jq (needed to resolve GitHub releases)"
+-  install_file jq "https://github.com/jqlang/jq/releases/latest/download/jq-linux-amd64"
++  install_file jq "https://github.com/jqlang/jq/releases/latest/download/jq-linux-${ARCH_DEB}"
+ fi
+ 
+ if ! have delta; then
+   log "Installing git-delta"
+-  v="$(latest_tag dandavison/delta)"
+-  install_tarball delta \
+-    "https://github.com/dandavison/delta/releases/download/${v}/delta-${v}-x86_64-unknown-linux-musl.tar.gz" \
+-    "delta-${v}-x86_64-unknown-linux-musl/delta"
++  if v="$(latest_tag dandavison/delta)" && [[ -n "$v" ]]; then
++    install_tarball delta \
++      "https://github.com/dandavison/delta/releases/download/${v}/delta-${v}-${ARCH_MUSL}-unknown-linux-gnu.tar.gz" \
++      "delta-${v}-${ARCH_MUSL}-unknown-linux-gnu/delta" || \
++      install_tarball delta \
++        "https://github.com/dandavison/delta/releases/download/${v}/delta-${v}-${ARCH_MUSL}-unknown-linux-musl.tar.gz" \
++        "delta-${v}-${ARCH_MUSL}-unknown-linux-musl/delta"
++  fi
+ fi
+ 
+ if ! have lazygit; then
+   log "Installing lazygit"
+-  v="$(latest_tag jesseduffield/lazygit)"
++  v="$(latest_tag jesseduffield/lazygit)" &&
+   install_tarball lazygit \
+-    "https://github.com/jesseduffield/lazygit/releases/download/${v}/lazygit_${v#v}_Linux_x86_64.tar.gz" \
++    "https://github.com/jesseduffield/lazygit/releases/download/${v}/lazygit_${v#v}_Linux_${ARCH_LAZYGIT}.tar.gz" \
+     "lazygit"
+ fi
+ 
+ if ! have fd; then
+   log "Installing fd"
+-  v="$(latest_tag sharkdp/fd)"
++  v="$(latest_tag sharkdp/fd)" &&
+   install_tarball fd \
+-    "https://github.com/sharkdp/fd/releases/download/${v}/fd-${v}-x86_64-unknown-linux-musl.tar.gz" \
+-    "fd-${v}-x86_64-unknown-linux-musl/fd"
++    "https://github.com/sharkdp/fd/releases/download/${v}/fd-${v}-${ARCH_MUSL}-unknown-linux-musl.tar.gz" \
++    "fd-${v}-${ARCH_MUSL}-unknown-linux-musl/fd"
+ fi
+ 
+ if ! have rg; then
+   log "Installing ripgrep"
+-  v="$(latest_tag BurntSushi/ripgrep)"
+-  install_tarball rg \
+-    "https://github.com/BurntSushi/ripgrep/releases/download/${v}/ripgrep-${v}-x86_64-unknown-linux-musl.tar.gz" \
+-    "ripgrep-${v}-x86_64-unknown-linux-musl/rg"
++  if v="$(latest_tag BurntSushi/ripgrep)" && [[ -n "$v" ]]; then
++    install_tarball rg \
++      "https://github.com/BurntSushi/ripgrep/releases/download/${v}/ripgrep-${v}-${ARCH_MUSL}-unknown-linux-musl.tar.gz" \
++      "ripgrep-${v}-${ARCH_MUSL}-unknown-linux-musl/rg" || \
++      install_tarball rg \
++        "https://github.com/BurntSushi/ripgrep/releases/download/${v}/ripgrep-${v}-${ARCH_MUSL}-unknown-linux-gnu.tar.gz" \
++        "ripgrep-${v}-${ARCH_MUSL}-unknown-linux-gnu/rg"
++  fi
+ fi
+ 
+ if ! have just; then
+   log "Installing just"
+-  v="$(latest_tag casey/just)"
++  v="$(latest_tag casey/just)" &&
+   install_tarball just \
+-    "https://github.com/casey/just/releases/download/${v}/just-${v}-x86_64-unknown-linux-musl.tar.gz" \
++    "https://github.com/casey/just/releases/download/${v}/just-${v}-${ARCH_MUSL}-unknown-linux-musl.tar.gz" \
+     "just"
+ fi
+ 
+ # Pinned: newer tokei releases (v13+) ship no prebuilt Linux binaries.
+ if ! have tokei; then
+-  log "Installing tokei"
+-  install_tarball tokei \
+-    "https://github.com/XAMPPRocky/tokei/releases/download/v12.1.2/tokei-x86_64-unknown-linux-gnu.tar.gz" \
+-    "tokei"
++  if [[ "$ARCH_MUSL" == "x86_64" ]]; then
++    log "Installing tokei"
++    install_tarball tokei \
++      "https://github.com/XAMPPRocky/tokei/releases/download/v12.1.2/tokei-x86_64-unknown-linux-gnu.tar.gz" \
++      "tokei"
++  else
++    warn "no prebuilt tokei release for ${ARCH_MUSL}; install via distro package or cargo if needed"
++  fi
+ fi
+ 
+ if ! have yt-dlp; then
+   log "Installing yt-dlp"
+-  install_file yt-dlp "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_linux"
++  install_file yt-dlp "https://github.com/yt-dlp/yt-dlp/releases/latest/download/${ARCH_YTDLP}"
+ fi
+ 
+ if ! have cloc; then
+@@ -115,24 +150,28 @@ if ! have ffmpeg; then
+   dir="$TMP/ffmpeg"
+   mkdir -p "$dir"
+   curl -fsSL -o "$dir/pkg.tar.xz" \
+-    "https://github.com/BtbN/FFmpeg-Builds/releases/latest/download/ffmpeg-master-latest-linux64-gpl.tar.xz" &&
++    "https://github.com/BtbN/FFmpeg-Builds/releases/latest/download/ffmpeg-master-latest-${ARCH_FFMPEG}-gpl.tar.xz" &&
+     tar -xJf "$dir/pkg.tar.xz" -C "$dir" &&
+-    install -m 0755 "$dir"/ffmpeg-master-latest-linux64-gpl/bin/{ffmpeg,ffprobe} "$BIN/"
++    install -m 0755 "$dir"/ffmpeg-master-latest-"${ARCH_FFMPEG}"-gpl/bin/{ffmpeg,ffprobe} "$BIN/"
+ fi
+ 
+ if ! have hyperfine; then
+   log "Installing hyperfine"
+-  v="$(latest_tag sharkdp/hyperfine)"
+-  install_tarball hyperfine \
+-    "https://github.com/sharkdp/hyperfine/releases/download/${v}/hyperfine-${v}-x86_64-unknown-linux-musl.tar.gz" \
+-    "hyperfine-${v}-x86_64-unknown-linux-musl/hyperfine"
++  if v="$(latest_tag sharkdp/hyperfine)" && [[ -n "$v" ]]; then
++    install_tarball hyperfine \
++      "https://github.com/sharkdp/hyperfine/releases/download/${v}/hyperfine-${v}-${ARCH_MUSL}-unknown-linux-gnu.tar.gz" \
++      "hyperfine-${v}-${ARCH_MUSL}-unknown-linux-gnu/hyperfine" || \
++      install_tarball hyperfine \
++        "https://github.com/sharkdp/hyperfine/releases/download/${v}/hyperfine-${v}-${ARCH_MUSL}-unknown-linux-musl.tar.gz" \
++        "hyperfine-${v}-${ARCH_MUSL}-unknown-linux-musl/hyperfine"
++  fi
+ fi
+ 
+ # Go lives in ~/.local/go, with go and gofmt linked into ~/.local/bin.
+ if ! have go; then
+   log "Installing Go"
+   v="$(curl -fsSL 'https://go.dev/VERSION?m=text' | head -1)"
+-  curl -fsSL "https://go.dev/dl/${v}.linux-amd64.tar.gz" | tar -xz -C "$TMP" &&
++  curl -fsSL "https://go.dev/dl/${v}.linux-${ARCH_GO}.tar.gz" | tar -xz -C "$TMP" &&
+     rm -rf "$HOME/.local/go" && mv "$TMP/go" "$HOME/.local/go" &&
+     ln -sf "$HOME/.local/go/bin/go" "$HOME/.local/go/bin/gofmt" "$BIN/"
+ fi
+@@ -206,7 +245,7 @@ fi
+ 
+ log "Verifying"
+ failures=0
+-for tool in git gh delta lazygit tig rg fd jq btop tmux fnm ffmpeg yt-dlp cloc tokei just curl hyperfine go bun vp pnpm opencode ccusage; do
++for tool in git gh delta lazygit tig rg fd jq btop tmux fnm ffmpeg yt-dlp cloc just curl hyperfine go bun vp pnpm opencode ccusage; do
+   if have "$tool"; then
+     printf '  ok   %s\n' "$tool"
+   else

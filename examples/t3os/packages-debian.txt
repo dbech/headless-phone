@@ -1,0 +1,68 @@
+# SPDX-License-Identifier: MIT
+# Debian 13 (trixie) arm64 packages for the unofficial t3os agent-host recipe.
+# Base dev tools & firewall (always installed):
+# [base]
+git
+gh
+git-lfs
+curl
+wget
+jq
+ripgrep
+fd-find
+tmux
+build-essential
+python3
+python3-venv
+python3-pip
+python-is-python3
+python3-pil
+unzip
+rsync
+bc
+file
+bsdextrautils
+dnsutils
+time
+hyperfine
+imagemagick
+sqlite3
+golang-go
+iw
+ffmpeg
+nftables
+git-delta
+tig
+pkg-config
+libsecret-1-dev
+patch
+ca-certificates
+gnupg
+libpam-systemd
+dbus-user-session
+
+# Agent screen & virtual X11 desktop (skipped with --skip-desktop):
+# [desktop]
+xvfb
+xauth
+tigervnc-standalone-server
+tigervnc-tools
+tigervnc-viewer
+openbox
+tint2
+feh
+xterm
+xdotool
+x11-utils
+x11-xserver-utils
+dbus-x11
+at-spi2-core
+python3-pyatspi
+fonts-noto-core
+fonts-noto-mono
+fonts-liberation2
+fonts-dejavu-core
+fonts-dejavu-mono
+mesa-utils
+vulkan-tools
+libglib2.0-bin

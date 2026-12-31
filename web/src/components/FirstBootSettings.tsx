@@ -13,6 +13,7 @@ import {
   SHA256_HEX_RE,
   WIFI_AP_BAND_CONFIG,
   isKnownKismetIncompatibleRef,
+  isKnownT3osIncompatibleRef,
   resolveChargeThresholds,
   resolveTargetUsername,
   supportsFlameFrigateForRef,
@@ -59,6 +60,7 @@ export function withDerivedCustomize(
     cfg.chargePreset !== defaults.chargePreset ||
     cfg.frigate.enabled ||
     cfg.kismet.enabled ||
+    cfg.t3os.enabled ||
     cfg.kdeDesktop.enabled;
   return cfg.customize === customize ? cfg : { ...cfg, customize };
 }
@@ -104,9 +106,18 @@ export function FirstBootSettings({
     onChange((cur) => ({ ...cur, kismet: { ...cur.kismet, ...patch } }));
   const setKde = (patch: Partial<HeadlessConfig["kdeDesktop"]>) =>
     onChangeRef.current((cur) => ({ ...cur, kdeDesktop: { ...cur.kdeDesktop, ...patch } }));
+  const setT3os = (patch: Partial<HeadlessConfig["t3os"]>) =>
+    onChangeRef.current((cur) => ({ ...cur, t3os: { ...cur.t3os, ...patch } }));
   const [kdeResolving, setKdeResolving] = useState(false);
+  const [t3osResolving, setT3osResolving] = useState(false);
   const defaultKdeRef = selectedReleaseTag ??
     releases.find((r) => rootfsForDistro(r.devices[device.codename] ?? null, distro) && PINNED_REF_RE.test(r.tag))?.tag ?? "";
+  const defaultT3osRef =
+    selectedReleaseTag && PINNED_REF_RE.test(selectedReleaseTag) && !isKnownT3osIncompatibleRef(selectedReleaseTag)
+      ? selectedReleaseTag
+      : (releases.find((r) => PINNED_REF_RE.test(r.tag) && !isKnownT3osIncompatibleRef(r.tag))?.tag ?? "");
+  const t3osRefPlaceholder =
+    selectedReleaseTag && !isKnownT3osIncompatibleRef(selectedReleaseTag) ? selectedReleaseTag : "v0.9.0";
   const kismetRefPlaceholder =
     selectedReleaseTag && !isKnownKismetIncompatibleRef(selectedReleaseTag) ? selectedReleaseTag : "v0.5.0";
 
@@ -129,6 +140,7 @@ export function FirstBootSettings({
         if (e.startsWith("SSH key error")) return false;
         if (frigateResolving && e.startsWith("Frigate example bootstrap requires a verified SHA-256")) return false;
         if (kdeResolving && e.startsWith("KDE Plasma requires a verified SHA-256")) return false;
+        if (t3osResolving && e.startsWith("t3os recipe bootstrap requires a verified SHA-256")) return false;
         if (kismetResolving && e.startsWith("Kismet example bootstrap requires a verified SHA-256")) return false;
         return true;
       })
@@ -561,8 +573,8 @@ export function FirstBootSettings({
               </Group>
             )}
 
-            <Group title="Workloads">
-              <p className="text-sm text-muted">Docker is preinstalled.</p>
+            <Group title="Recipes">
+              <p className="text-sm text-muted">Docker is preinstalled. Pick an optional recipe to deploy on first boot.</p>
               {kdeDesktopAvailable && (
                 <>
                   <Switch
@@ -789,6 +801,56 @@ export function FirstBootSettings({
                         onChangeRef.current((cur) => ({ ...cur, kismet: { ...cur.kismet, ...patch } }));
                       }}
                       onResolvingChange={setKismetResolving}
+                    />
+                  </div>
+                )}
+              </div>
+
+              <div className="space-y-4 border-t border-line pt-4">
+                <Switch
+                  checked={config.t3os.enabled}
+                  onChange={(enabled) => setT3os({ enabled })}
+                  description="Installs isolated virtual X11 agent screens (Xvnc/Openbox + desktop MCP), nftables firewall, Tailscale, and native arm64 T3 Code, Claude Code, and Codex on first boot (Debian 13 & Arch Linux ARM)."
+                >
+                  Set up t3os Agent Host (unofficial arm64 port)
+                </Switch>
+                <p className="text-[13px] text-faint">
+                  Unofficial community arm64 port of pingdotgg/t3os (MIT), not affiliated with or endorsed by T3 Tools
+                  Inc. Agent binaries are downloaded directly from their makers on first boot.
+                </p>
+                {config.t3os.enabled && (
+                  <div className="space-y-4">
+                    <Check
+                      checked={config.t3os.includeDesktop}
+                      onChange={(includeDesktop) => setT3os({ includeDesktop })}
+                      description="Per-session Xvnc + Openbox displays, Chrome/Chromium, and desktop MCP server (RAM-capped for phone hardware)."
+                    >
+                      Install isolated virtual agent screens
+                    </Check>
+                    <Check
+                      checked={config.t3os.enableFirewall}
+                      onChange={(enableFirewall) => setT3os({ enableFirewall })}
+                      description="Blocks unsolicited internet traffic while allowing LAN, tailnet, and usb0 (when USB gadget networking is configured)."
+                    >
+                      Enable nftables firewall (<code>t3os-firewall</code>)
+                    </Check>
+                    <Check
+                      checked={config.t3os.installTailscale}
+                      onChange={(installTailscale) => setT3os({ installTailscale })}
+                      description="Installs Tailscale and grants the operator user access to tailscale serve."
+                    >
+                      Install Tailscale
+                    </Check>
+                    <WorkloadArchivePin
+                      idPrefix="cfg-t3os"
+                      pinnedRef={config.t3os.pinnedRef}
+                      pinnedArchiveSha256={config.t3os.pinnedArchiveSha256}
+                      manualPin={Boolean(config.t3os.manualPin)}
+                      defaultRef={defaultT3osRef}
+                      refPlaceholder={t3osRefPlaceholder}
+                      refHint="Release tag (>= v0.9.0) or 40-char commit SHA containing examples/t3os/setup.sh."
+                      onUpdate={setT3os}
+                      onResolvingChange={setT3osResolving}
                     />
                   </div>
                 )}
