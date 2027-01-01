@@ -1,30 +1,78 @@
-<img src="assets/icon.svg" width="64" height="64" alt="headless-phone">
+<div align="center">
+
+<img src="assets/icon.svg" width="76" height="76" alt="headless-phone">
 
 # headless-phone
 
-**Bare-metal Linux + Docker directly on repurposed smartphones** — no VM, no emulation, no Android userspace.
+**🚀 Bare-metal Linux + Docker directly on repurposed smartphones**
 
-Debian is the default on every device. Devices can also support **Arch Linux ARM** on the same kernel and boot images — verified live on **Pixel 6 Pro (`raven`)** and **Pixel 4 (`flame`)**, and experimental on Redmi Pad SE (`xun`).
+*No VM. No emulation. No Android userspace. Pure Debian 13 or Arch Linux ARM on flagship pocket silicon.*
 
-Turn cracked-screen or retired phones into silent, low-power Linux servers that behave like a Raspberry Pi and plug cleanly into USB-C docks or USB-C to Ethernet adaptors.
+[![WebUSB Installer](https://img.shields.io/badge/WebUSB_Installer-headless--phone.funnyhat.club-65a30d?style=for-the-badge&labelColor=182514)](https://headless-phone.funnyhat.club/)
+[![Docs](https://img.shields.io/badge/Docs-docs.headless--phone.funnyhat.club-182514?style=for-the-badge&labelColor=27272a)](https://docs.headless-phone.funnyhat.club/)
+[![License: AGPL v3](https://img.shields.io/badge/License-AGPL--3.0--only-4d7c0f?style=for-the-badge&labelColor=182514)](LICENSE)
 
-- **Documentation:** [docs.headless-phone.funnyhat.club](https://docs.headless-phone.funnyhat.club/) ([`docs-site/`](docs-site/README.md))
-- **WebUSB Installer:** [headless-phone.funnyhat.club](https://headless-phone.funnyhat.club/) ([`web/`](web/README.md))
+[Why?](#-the-problem-flagship-silicon-collecting-dust) · [Use Cases](#-whatever-you-need-your-old-phone-can-do-it) · [What We Offer](#-what-we-offer) · [Recipes](#-ready-to-run-recipes) · [Supported Devices](#-supported-devices) · [Hardware Matrix](#-feature--hardware-tables) · [Technical Docs](#-technical-reference-setup--contributor-docs)
 
-## Highlights *(verified live on Pixel 6 Pro `raven`, Pixel 6 `oriole`, Pixel 10 Pro Fold `rango`, Pixel 4 `flame`, & Xperia 1 IV `pdx223`)*
+</div>
 
-- **14.7 s cold boot** to full `systemd`, Docker Engine, SSH, and Wi-Fi 6 on `raven` (10.7 s on wired USB-C dock), plus full **Debian 13 + Docker 29.10.1 + Linux 6.18.66 LTS** live bring-up on Pixel 10 Pro Fold (`rango` / Tensor G5)
-- **0.22 W idle** on `raven` with OLED CRTC shut off via DRM KMS (`VSYS_PWR_DISPLAY = 0.00 mW`, 5× lower than ABL splash); **dual inner+outer OLED panels** shut off automatically via DRM KMS (`display-off@card1`) on `rango`
-- **936 Mbps wired Gigabit Ethernet** over USB-C docks (`r8152`, USB 3.0 hubs, simultaneous PD power sink), **Wi-Fi 6** (`bcmdhd4389`, `raven`), and **Wi-Fi 7** (`bcmdhd4390`, `rango`) over standard `nl80211` / `wpa_supplicant`
-- **First-class Docker** — `docker-ce`, `containerd`, `buildx`, and `compose` on cgroups v2, OverlayFS, and `iptables-nft`
-- **Zero proprietary Android blobs redistributed** — stock `/vendor` firmware and bionic runtime libraries remain on the device's own `super` partition and are accessed strictly read-only (`dm-linear` with AOSP `liblp` SHA-256 verification) at runtime (the Debian rootfs includes Debian's redistributable `non-free-firmware` `firmware-realtek` package for USB-C Ethernet NICs)
-- **Full onboard hardware unlocked on pure Linux:**
-  - **Pixel 6 Pro (`raven` / GS101 — 22/22 subsystems verified live via `hw-status`):** 16-rail `s2mpg10/11-odpm` power telemetry (`power-metrics`), **4K hardware H.264/HEVC/VP8/VP9/AV1 video decode & encode** (`mfc-decode` up to 464.7 FPS 1080p H.264 / 156.6 FPS 4K HEVC; `mfc-encode` up to 84.8 FPS 4K HEVC at 0.67 W SoC), **hardware JPEG codec** (`hw-jpeg`, 720p in 3.7 ms / 4K in 28.5 ms), **Mali-G78 MP20 OpenCL 3.0 GPU compute** (`gpu-ctl`, 20 CUs @ 848 MHz, **549.7 GFLOPS** FP32 / **21.5 GB/s** SAXPY), **Google Tensor Edge TPU** (`tpu-ctl`, ~300 FPS MobileDet COCO at 0.31 W TPU rail), **internal 4-lens camera ISP capture** (`camera-ctl`), **38 AoC Context Hub sensors** (`sensors-ctl`: IMU, barometer, magnetometer, light, proximity, temperatures), **stereo CS35L41 speakers + 3× MEMS mics** (`audio-ctl`), **CS40L25A precision haptics** (`haptics-ctl`), **Bluetooth 5.2/BLE** (`bt-ctl`), **NFC NCI 2.0** (`nfc-ctl`), **8 GHz UWB 6LoWPAN + FiRa** (`uwb-ctl`), **dual-frequency L1+L5 GNSS + 1PPS** (`gnss-ctl`), **VL53L3 laser ToF** (`tof-range`), **LM3644TT dual-LED torch** (`flashlight`), **Qi wireless RX & reverse Battery Share TX** (`wireless-power`), **`/dev/kvm` EL2 hypervisor**, physical buttons (`hw-buttons`), and a **turnkey Frigate NVR example** ([examples/frigate/](examples/frigate/))
-  - **Pixel 4 (`flame` / Snapdragon 855 `sm8150` — mainline Linux `v7.3.8` + Debian 13 + Docker CE):** Header v2 `boot` + 2-entry `dtbo` with AVB v1.0 hash footers, `gpt-ab` active-slot `mark-boot-ok` (`c2f2-0.5-8906123`) + verified same-slot OTA apply/rollback, early OLED shutoff (`panel-reset-hog` `GPIO_67`, ~1.3 W drop yielding positive PC USB charging), `qcom_wdt`, zero-blob read-only `super/vendor` + `modem_<slot>` staging, Wi-Fi 5 (`ath10k_snoc` with deterministic MAC), Bluetooth 5.0/BLE (`hci0`), Adreno 640 headless DRM GPU (`gpu-ctl`), **Qualcomm Venus 5.4 VPU** (`mfc-decode` H.264 1080p ~240 FPS / HEVC 480p ~1000 FPS / VP9 480p ~890 FPS / VP8 720p ~510 FPS; `mfc-encode` VP8 480p ~360 FPS / 720p ~169 FPS; automatic Frigate `h264_v4l2m2m` hardware decode), dual CS35L36 stereo speakers (`audio-ctl`), ST54J NCI 2.0 NFC (`nfc-ctl`), QMI LOC GNSS (`gnss-ctl`), PM8150L dual-tone torch (`flashlight`), physical buttons (`hw-buttons`), USB-C OTG + PD 3.0 + `ttyGS0`, `max1720x` fuel gauge + SM8150 `btop`, live Chromium WebUSB install, and cold-boot-verified Kismet + Frigate examples ([guide](devices/flame/README.md))
+---
 
-## Supported Devices
+## ♻️ The Problem: Flagship Silicon Collecting Dust
 
-`headless-phone` separates a **device-agnostic arm64 rootfs** (Debian, or Arch currently) from small declarative per-device profiles under `devices/<codename>/`.
+Almost all of us have a drawer full of retired smartphones — a spider-webbed screen, a cracked back glass, a worn-out display, or a flagship the OEM stopped updating years ago. Too damaged to carry every day, too good to throw in e-waste.
+
+Crack past the broken glass and look at what is still sitting inside that slab:
+
+- 🧠 **8-core ARM64 CPUs** with **6–16 GB of fast LPDDR5** and **UFS 2.1–4.0 flash**
+- ⚡ **Dedicated Edge TPUs / NPUs, OpenCL 3.0 GPUs, and 4K hardware video codecs**
+- 📷 **Multi-lens ISP cameras, 30–50+ onboard sensors, laser ToF, speakers & MEMS mics**
+- 📡 **Wi-Fi 6 / 6E / 7, Bluetooth 5.x, NFC, 8 GHz UWB, dual-frequency GNSS & USB-C PD**
+- 🔋 **A built-in lithium battery UPS** — all in a silent, pocket-sized package
+
+`headless-phone` gives the world a way to keep using that silicon. Wipe out Android's userspace, shut off the screen at the kernel level, and boot real bare-metal Linux straight onto the metal.
+
+---
+
+## 🛠️ Whatever You Need, Your Old Phone Can Do It
+
+| Use Case | What It Looks Like on `headless-phone` |
+|---|---|
+| 🍓 **DIY Like a Raspberry Pi (Only Faster)** | Silent, sub-watt Linux box (**0.22 W idle** on Pixel 6 Pro!) with a built-in battery UPS, USB-C PD + **936 Mbps Gigabit Ethernet** dock support, native Docker Engine, `/dev/kvm`, and clean CLIs for every sensor, camera, speaker, torch, and laser rangefinder. |
+| 🤖 **Run `t3os` & Spread Your Coding Agents** | Stop bottlenecking your laptop or paying for cloud VMs. Deploy **[t3os](examples/t3os/README.md)** on spare phones to run **T3 Code**, **AGY**, **Claude Code**, **Codex**, isolated per-session virtual X11 displays + browser MCP, `nftables`, and Tailscale — on Debian 13 & Arch Linux ARM. |
+| 📡 **Drop Box, RF Observer & Security Testing** | Turn a pocketable handset into a wireless drop box, RF recon node, or defensive WIDS with **[Kismet](examples/kismet/README.md)** — self-contained `--portable` hotspot + internal Wi-Fi/BLE scanning, or zero-transmit USB-C OTG monitor/injection adapters, RTL-SDR dongles, onboard GNSS geo-tagging, button triggers, and RGB status LEDs. |
+| 🎥 **~1 W Self-Contained AI Camera & NVR** | Point a cracked Pixel at your driveway as a turnkey **[Frigate NVR](examples/frigate/README.md)** using up to 2 simultaneous internal ISP cameras, hardware H.264/HEVC encoding, and the Google Tensor Edge TPU (~300–411 FPS MobileDet) — or run LAN RTSP streams with Qualcomm Venus hardware decode on Pixel 4. |
+| 🧠 **On-Device AI, GPU & Media Crunch** | Compile & run Edge TPU models (`tpu-ctl`), chat with local LLMs directly on the Tensor G5 NPU (`lm-ctl` + LiteRT-LM), push **550–831 GFLOPS** of OpenCL 3.0 GPU compute (`gpu-ctl`), or encode/decode 4K H.264/HEVC/AV1 in hardware (`mfc-encode` / `mfc-decode`). |
+| 🖥️ **Optional Linux Tablet / Desktop** | Headless by default on every device — and if your screen still works on Arch Linux ARM, an opt-in **[KDE Plasma Desktop](examples/kde-desktop/README.md)** recipe turns it into a touch desktop (with a clean `--uninstall` back to headless). |
+
+---
+
+## ✨ What We Offer
+
+- 🌐 **Browser WebUSB Installer (`web/`)** — Flash directly from Chrome, Edge, or Brave at [headless-phone.funnyhat.club](https://headless-phone.funnyhat.club/) with Raspberry Pi Imager-style Wi-Fi & SSH `cloud-init` seeding, client-side SHA-256 verification, and WASM `libext2fs` injection. Zero host tools required.
+- 🐧 **Real Bare-Metal Linux — Your Choice of OS** — **Debian 13 (`trixie`)** by default on every device, plus **Arch Linux ARM** sharing the exact same kernel, boot images, hardware CLIs, and Docker stack (verified live on Pixel 6 Pro `raven` & Pixel 4 `flame`; experimental on Redmi Pad SE `xun`).
+- ⚡ **Fast Cold Boots & Sub-Watt Idle** — **14.7 s** cold boot to full `systemd`, Docker, SSH, and Wi-Fi 6 on `raven` (**10.7 s** wired), sipping **0.22 W idle** with OLED panels shut off via DRM KMS (`0.00 mW` display draw).
+- 🐳 **First-Class Docker & Virtualization** — Native `docker-ce`, `containerd`, `buildx`, and `compose` on cgroups v2, OverlayFS, and `iptables-nft`, plus ARM64 `/dev/kvm` EL2 hypervisor support where firmware allows.
+- 🔄 **Native `apt` & `pacman` Updates + A/B Rollback** — Signed APT and Pacman repos update the OS, hardware CLIs, Pixel/Qualcomm-aware `btop`, and versioned Linux kernels with `boot-ctl` voltage gates and A/B rollback protection.
+- 🛡️ **Engineered for 24/7 Unattended Operation** — Automatic **55–70% battery charge cap** (no spicy pillows), hardware watchdog auto-reboot, `brownout-guard`, foldable lid-ignore, and an always-ready USB-C serial recovery console (`ttyGS0`).
+- 🔒 **Zero Proprietary Android Blobs Redistributed** — Stock `/vendor` firmware and bionic runtimes stay untouched on the phone's own partitions and are accessed strictly read-only at runtime. Every published image ships with complete GPL/AGPL corresponding source archives.
+
+---
+
+## 🧰 Ready-to-Run Recipes
+
+| Recipe | Workload | Highlights |
+|---|---|---|
+| 🎥 **[Frigate NVR](examples/frigate/README.md)** | ~1 W AI Security Camera / NVR | Stock unprivileged Frigate container + Tensor Edge TPU ZMQ detector (`raven`/`oriole`/`rango`), 1–2 simultaneous internal ISP cameras + HW H.264 encode, or external RTSP + Venus HW decode (`flame`) / CPU & ONNX (`pdx223`). |
+| 🤖 **[t3os](examples/t3os/README.md)** | Coding-Agent Host on Phone Silicon | Debian 13 & Arch Linux ARM port of [`pingdotgg/t3os`](https://github.com/pingdotgg/t3os). Isolated per-session virtual X11 displays (`t3os-space` + `desktop_mcp.py`), `nftables` firewall, Tailscale, and native arm64 T3 Code, AGY, Claude Code, Codex, and Chrome/Chromium. |
+| 📡 **[Kismet RF Observer & WIDS](examples/kismet/README.md)** | Wireless Drop Box & Defensive WIDS | Official upstream Kismet with self-contained `--portable` hotspot + internal Wi-Fi/BLE scanning, or passive USB-C OTG external Wi-Fi (`mt76`/`ath9k_htc`/`rtw88`) + RTL-SDR + onboard GNSS geo-tagging + LED/button TUI companion. |
+| 🖥️ **[KDE Plasma Desktop](examples/kde-desktop/README.md)** | Optional Tablet / Desktop on Arch | Opt-in KDE Plasma on Arch Linux ARM for devices with working screens (verified on 8 GB `xun`), with `--uninstall` to return cleanly to headless mode. |
+
+---
+
+## 📱 Supported Devices
+
+`headless-phone` separates a **device-agnostic arm64 rootfs** (Debian 13 or Arch Linux ARM) from small declarative per-device profiles under `devices/<codename>/`.
 
 | Device | Codename | SoC / Kernel Backend | Status | Notes |
 |---|---|---|---|---|
@@ -38,7 +86,7 @@ Turn cracked-screen or retired phones into silent, low-power Linux servers that 
 | **Other Pixel 10 series** | `mustang`, `blazer`, `frankel` | Tensor G5 / `grapheneos-6.18` | Planned | Shares `grapheneos-6.18` Kleaf backend & 5-partition Header v4 layout with `rango` |
 | **Other mainline Linux phones** | e.g. future mainline `gs101` and Snapdragon targets | Upstream Linux (`mainline`) | Planned | Standard `Image`/`Image.gz` + DTBs sharing the same Debian rootfs and flasher |
 
-### Operating Systems
+### 🐧 Operating Systems
 
 | OS | Devices | Build |
 |---|---|---|
@@ -47,9 +95,65 @@ Turn cracked-screen or retired phones into silent, low-power Linux servers that 
 
 Both systems boot the same kernel and provide the same hardware commands, `admin` account, Docker, and native package-managed OS & kernel updates (`apt` on Debian, `pacman` on Arch) backed by `boot-ctl` for A/B flashing and rollback. Arch uses `pacman` and NetworkManager. Each OS must pass its own hardware checks before entering default CI and GitHub Releases (complete GPL/copyleft corresponding source archives are built and published alongside every verified Arch image). See [`devices/flame/README.md`](devices/flame/README.md#build-and-flash) or [`devices/xun/README.md`](devices/xun/README.md#arch-linux-arm).
 
-Both are headless by default. On an Arch device with a working screen, the optional [KDE Plasma example](examples/kde-desktop/README.md) turns it into a tablet or desktop.
+> 🤝 **Want to port a new device or promote an experimental port to `verified`?** See [CONTRIBUTING.md](CONTRIBUTING.md).
 
-Want to contribute a new `experimental` device profile or promote a device / Arch Linux ARM port to `verified`? See [CONTRIBUTING.md](CONTRIBUTING.md).
+---
+
+## ⚡ Feature & Hardware Tables
+
+### 📊 Verified Platform Matrix at a Glance
+
+| Capability | Pixel 6 Pro (`raven`) | Pixel 6 (`oriole`) | Pixel 10 Pro Fold (`rango`) | Pixel 4 (`flame`) | Xperia 1 IV (`pdx223`) |
+|---|---|---|---|---|---|
+| **OS Verified Live** | Debian 13 + Arch | Debian 13 | Debian 13 | Debian 13 + Arch | Debian 13 |
+| **Kernel** | GrapheneOS 6.1 | GrapheneOS 6.1 | GrapheneOS 6.18 LTS | Mainline `7.3.8` | Mainline `7.3.8` |
+| **Docker + A/B OTA (`boot-ctl`)** | ✅ Cross-slot + Same-slot | ✅ Same-slot | ✅ Active-slot `devinfo` | ✅ Same-slot `gpt-ab` | ✅ Same-slot `gpt-ab` |
+| **OLED Auto-Off + Watchdog** | ✅ DRM KMS (0.22 W idle) | ✅ DRM KMS | ✅ Dual OLED KMS + Hinge | ✅ Early `GPIO_67` + `qcom_wdt` | ✅ Panel off + `softdog` |
+| **Wi-Fi / BT / USB-C** | Wi-Fi 6 / BT 5.2 / GigE PD | Wi-Fi 6E / BT 5.2 / USB-C | Wi-Fi 7 / BT / USB-C | Wi-Fi 5 / BT 5.0 / OTG PD | Wi-Fi 6E / BT 5.2 / OTG + microSD |
+| **NPU / Edge TPU & LLM** | ✅ Abrolhos (~300 FPS) | ✅ Abrolhos (298 FPS) | ✅ Buenos (411 FPS) + `lm-ctl` LLM | — | — *(ADSP/CDSP/SLPI FastRPC)* |
+| **GPU Compute** | ✅ Mali-G78 (549.7 GFLOPS) | ✅ Mali-G78 (555 GFLOPS) | ✅ PowerVR DXT (831.4 GFLOPS) | ✅ Adreno 640 DRM | ✅ Adreno 730 DRM |
+| **HW Video Codec (`mfc-*`)** | ✅ 4K H.264/HEVC/VP9/AV1 | ✅ 4K H.264/HEVC/VP9/AV1 | ✅ WAVE6 H.264/HEVC/VP9/AV1 | ✅ Venus 5.4 Dec + VP8 Enc | — |
+| **Internal ISP Cameras** | ✅ 4 lenses (2× concurrent) | ✅ 3 lenses (2× concurrent) | ✅ All 5 lenses (2× concurrent) | — | — |
+| **Audio / NFC / GNSS / Torch** | ✅ All + UWB + ToF + Qi RX/RTX | ✅ Audio / NFC / GNSS / Torch / ToF; Qi telemetry only (pad untested) | ✅ Audio / NFC / Torch / ToF / UWB / GXP / Qi2 RX; GNSS via opt-in modem | ✅ Stereo + NFC + GNSS + Torch | ✅ Stereo + NFC + Torch/RGB; GNSS via opt-in MPSS |
+
+### 🔧 Onboard Hardware CLIs & Verified Live Results
+
+Every hardware CLI below is preinstalled and redistributes **zero proprietary Android `/vendor` or `super` binaries** (stock `/vendor` firmware and bionic runtime libraries remain on the phone's own read-only `super` partition and are extracted ephemerally at runtime into `/run/headless-*`; the base Debian rootfs includes Debian's redistributable `non-free-firmware` `firmware-realtek` package for USB-C Ethernet NICs).
+
+Run **`sudo hw-status`** (or `--json`) for a single-command health dashboard across all **22** GS101 subsystems (`raven`), **26** Tensor G5 subsystems (`rango`), or portable mainline targets (`flame`, `pdx223`):
+
+| Subsystem | Hardware / Kernel Node | CLI Tool | Verified Live Result (`raven` baseline; see notes below for `rango`/`flame`/`pdx223`) |
+|---|---|---|---|
+| 🧠 **Edge TPU (NPU)** | Google Tensor Abrolhos (`/dev/abrolhos`) | `tpu-ctl` | On-device TFLite → DGC compiler; MobileDet COCO 1.24 ms TPU / 3.3 ms pipe (~300 FPS, 0.31 W); **411.2 FPS** on `rango` Buenos (`/dev/edgetpu-soc`) |
+| 💬 **On-Device NPU LLM** | Tensor G5 Buenos (`/dev/edgetpu-soc`) | `lm-ctl` | Open-source LiteRT-LM on `rango` NPU: **Gemma 3 1B-IT** INT8 AOT at **209.8 tok/s prefill / 10.7 tok/s decode** (449 mW TPU rail) |
+| 🎮 **GPU Compute** | ARM Mali-G78 MP20 (`/dev/mali0`) | `gpu-ctl` | OpenCL 3.0, 20 CUs @ 848 MHz, 11.5 GiB mem, **549.7 GFLOPS** FP32, **21.5 GB/s** SAXPY (**831.36 GFLOPS** PowerVR on `rango`; Adreno DRM on `flame`/`pdx223`) |
+| 🔬 **Vision / Compute DSP** | Tensor G5 GXP Ganymede (`/dev/gxp`) | `gxp-ctl` | 3 DSP cores on `rango`; MCU boot, DVFS scaling to `230.4 MHz`, clean suspend back to `0.0 MHz` |
+| 🎬 **Video Decode** | Exynos MFC (`/dev/video6`) | `mfc-decode` | Zero-copy DMA-BUF H.264/HEVC/VP8/VP9/AV1: **464.7 FPS** 1080p H.264, **156.6 FPS** 4K HEVC (also WAVE6 on `rango`, Venus 5.4 ~240 FPS 1080p on `flame`) |
+| 🎞️ **Video Encode** | Exynos MFC (`/dev/video7`) | `mfc-encode` | Zero-copy DMA-BUF H.264/HEVC/VP8/VP9: **251 FPS** 1080p H.264, **84.8 FPS** 4K HEVC at 0.67 W (also WAVE6 H.264/HEVC/AV1 on `rango`, Venus VP8 on `flame`) |
+| 🖼️ **JPEG Codec** | Exynos SMFC (`/dev/video12`) | `hw-jpeg` | V4L2 USERPTR hardware JPEG encode/decode: 720p **3.7 ms** enc / **4.6 ms** dec, 4K **28.5 ms** enc |
+| 📷 **Cameras (ISP)** | 4 sensors (`/dev/lwis-*`, APEX) | `camera-ctl` | Rear Wide (`0.2`), Ultrawide (`0.3`), 4× Tele (`0.4`), Front (`1`); 2-camera simultaneous `stream-multi` (all 5 lenses on `rango`) |
+| 🧭 **AoC Sensors** | AoC Context Hub (`/dev/acd-com.google.usf`) | `sensors-ctl` | **38 sensors** (`raven`) / **58 sensors** (`rango`): IMU, barometer, magnetometer, light, proximity, hinge angle, temperatures |
+| 🔊 **Stereo Audio** | Dual CS35L41 + 3× MEMS mics (ALSA) | `audio-ctl` | `google,aoc-snd-card` MMAP playback & capture; 880 Hz acoustic loopback **498.2× SNR** (`raven`) / **1071.39× SNR** (`rango`); stereo ALSA on `flame` & `pdx223` |
+| 📳 **Haptics (LRA)** | Cirrus CS40L25A / CS40L26 | `haptics-ctl` | Firmware 10.7.9, 11 ROM waveforms + timed buzz with fail-safe `activate=0` teardown (`EV_FF` on `rango`) |
+| 📶 **Bluetooth 5.x / BLE** | Broadcom UART / native `hci0` | `bt-ctl` | 3 Mbps FastDownload (`BCM.hcd` in 1.69 s), native Linux `hci0` (`bt-init.service`) + BLE scan (`raven`, `oriole`, `rango`, `flame`, `pdx223`) |
+| 🏷️ **NFC Reader** | ST21NFC / ST54J / Linux `nfc0` | `nfc-ctl` | Zero-blob NCI 2.0 controller init & NFC-A/B/F/V RF discovery (`raven`, `oriole`, `rango`, `flame`, `pdx223`) |
+| 📡 **UWB (8 GHz)** | Qorvo DW3000 (`wpan0`) / SLSI U100 (`/dev/uci`) | `uwb-ctl` | 6LoWPAN IPv6 mesh (2.13 ms RTT on ch 9 @ 7.99 GHz), FiRa region status, 136 calibration keys (`raven`); UCI `probe` on `rango` |
+| 🛰️ **Dual-Freq GNSS** | BCM47765 / SLSI `gnssd` / QMI LOC | `gnss-ctl` | L1+L5 GPS/GLONASS/Galileo/BeiDou/QZSS/NavIC NMEA + hardware `bbd_pps` 1PPS (`raven`/`oriole`); QMI LOC on `flame` & `pdx223` (opt-in MPSS); SLSI `gnssd` on `rango` (requires opt-in cellular modem) |
+| 📏 **Laser ToF** | ST VL53L3 / VL53L8CX | `tof-range` | 30 Hz multi-object millimeter laser ranging (`raven`/`oriole`) & 8×8 / 4×4 multi-zone ranging (`rango`) |
+| 🔦 **Torch & Status LEDs** | TI LM3644TT / PM8150L / `rgb:status` | `flashlight` | Independent dual-tone LED1/LED2 brightness control, blink, fail-safe auto-off on close (+ RGB LED on `pdx223`) |
+| 🔋 **Qi Wireless Power** | Renesas P9412 (`p9221`) / `google_wlc` | `wireless-power` | Qi RX telemetry + Reverse Battery Share TX (`rtx on/off` with SOC guard on `raven`; telemetry verified / pad untested on `oriole`; Qi2 RX on `rango`; RX telemetry on `pdx223`) |
+| 🖥️ **Virtualization** | ARM64 EL2 KVM (`/dev/kvm`) | `90-headless-hw-access.rules` | `KVM_API_VERSION=12` (`kvm` group `0660`), DRM-secure MFC nodes locked `0600 root` |
+| 🎛️ **Buttons & Telemetry** | `gpio_keys`, ODPM / fuel gauges | `hw-buttons`, `power-metrics`, `btop` | Power/Vol/Shutter press triggers; 16-rail (`raven`) & 32-rail (`rango`) ODPM mW + Prometheus exporter; Pixel/Qualcomm-aware `btop` |
+
+---
+
+<br>
+
+## 📖 Technical Reference, Setup & Contributor Docs
+
+> *Everything below covers CLI flashing, local builds, OS & firmware updates, hardware CLI usage, per-device technical notes, safety & recovery, repository layout, contributor/agent workflows, and GPL/AGPL licensing.*
+
+---
 
 ## Quick Start
 
@@ -57,7 +161,7 @@ Want to contribute a new `experimental` device profile or promote a device / Arc
 
 ### 1. Prerequisites
 
-- A supported Pixel with an **unlocked bootloader** and stock GrapheneOS / factory firmware installed across **both** A/B slots (so `super`/`vendor` firmware blobs and matched bootloaders are present).
+- A supported device with an **unlocked bootloader** and stock GrapheneOS / factory firmware installed across **both** A/B slots (so `super`/`vendor` firmware blobs and matched bootloaders are present).
 - Host machine (Linux or Windows) with:
   - Android Platform Tools (`fastboot` ≥ 35.0.1)
   - Python 3.10+
@@ -107,7 +211,7 @@ initramfs/build.sh raven
 rootfs/build.sh raven
 
 # On devices that support it: Arch Linux ARM instead of Debian
-# rootfs/build.sh --distro arch xun
+# rootfs/build.sh --distro arch raven
 ```
 
 *(Substitute `oriole` for Pixel 6, `rango` for Pixel 10 Pro Fold, `flame` for Pixel 4 mainline Header v2, or `pdx223` for Sony Xperia 1 IV mainline Header v4. Local build outputs land in `out/<device>/boot/` and `out/<device>/rootfs/` — or `out/<device>/rootfs-arch/` with the `-arch` filename suffix for Arch Linux ARM.)*
@@ -188,8 +292,8 @@ You can also pass `--config node.yaml` (or generate standalone seed files with `
   sudo boot-ctl rollback           # revert to the prior boot backup if needed
   sudo apt autoremove              # prune older unused kernel packages after rebooting
   ```
-  > **Migrating an existing `<= v0.6.0` Debian phone off `os-upgrade`:** Run the one-time `headless-migrate-apt` transition helper (see [Updates & Rollback](https://headless-phone.funnyhat.club/operations/ota-updates/)) to switch to `https://repo.headless-phone.funnyhat.club/apt`, install the native `.deb` packages, and cleanly retire legacy unmanaged `/usr/local/*` duplicates while preserving local edits.
-- **Arch Linux ARM (`sudo pacman -Syu`):** Fresh Arch Linux ARM images deliver the same unified package-native update model via the GPG-signed Cloudflare R2 Pacman repository at `https://repo.headless-phone.funnyhat.club/pacman/$arch` (`SigLevel = Required DatabaseRequired`, hosting `headless-phone-system`, `headless-phone-device-<codename>`, `headless-phone-kernel-<codename>`, and Pixel/Qualcomm-aware `headless-btop`). The device kernel metapackage (`headless-phone-kernel-<codename>`) invokes `boot-ctl` during package install/upgrade to flash its matched versioned kernel package (`headless-phone-kernel-<codename>-<kver>`, recording `pending-flash.json` on failure for `sudo boot-ctl flash --pending`), and a `PreTransaction` ALPM hook (`10-headless-phone-kernel-guard.hook`, `AbortOnFail`) blocks uninstalling any running, pending, or fallback kernel; after rebooting, remove only old kernels approved by `sudo boot-ctl check-removable <kver>` (e.g. `sudo pacman -Rns headless-phone-kernel-<codename>-<old-kver>`). Existing `<= v0.6.0` Arch devices can transition in place with `headless-migrate-pacman` (see [Updates & Rollback](https://headless-phone.funnyhat.club/operations/ota-updates/)).
+  > **Migrating an existing `<= v0.6.0` Debian phone off `os-upgrade`:** Run the one-time `headless-migrate-apt` transition helper (see [Updates & Rollback](https://docs.headless-phone.funnyhat.club/operations/ota-updates/)) to switch to `https://repo.headless-phone.funnyhat.club/apt`, install the native `.deb` packages, and cleanly retire legacy unmanaged `/usr/local/*` duplicates while preserving local edits.
+- **Arch Linux ARM (`sudo pacman -Syu`):** Fresh Arch Linux ARM images deliver the same unified package-native update model via the GPG-signed Cloudflare R2 Pacman repository at `https://repo.headless-phone.funnyhat.club/pacman/$arch` (`SigLevel = Required DatabaseRequired`, hosting `headless-phone-system`, `headless-phone-device-<codename>`, `headless-phone-kernel-<codename>`, and Pixel/Qualcomm-aware `headless-btop`). The device kernel metapackage (`headless-phone-kernel-<codename>`) invokes `boot-ctl` during package install/upgrade to flash its matched versioned kernel package (`headless-phone-kernel-<codename>-<kver>`, recording `pending-flash.json` on failure for `sudo boot-ctl flash --pending`), and a `PreTransaction` ALPM hook (`10-headless-phone-kernel-guard.hook`, `AbortOnFail`) blocks uninstalling any running, pending, or fallback kernel; after rebooting, remove only old kernels approved by `sudo boot-ctl check-removable <kver>` (e.g. `sudo pacman -Rns headless-phone-kernel-<codename>-<old-kver>`). Existing `<= v0.6.0` Arch devices can transition in place with `headless-migrate-pacman` (see [Updates & Rollback](https://docs.headless-phone.funnyhat.club/operations/ota-updates/)).
   *(On older Debian images flashed before `systemd-timesyncd` was baked in, if `apt update` fails OpenPGP/TLS date checks due to clock skew, set the UTC clock once with `sudo date -u -s "YYYY-MM-DD HH:MM:SS"` and run `sudo apt update && sudo apt install -y systemd-timesyncd`.)*
 - **Stock bootloader, radio & `/vendor` firmware blobs:** On GrapheneOS-backed Google Tensor Pixel profiles (`raven`, `oriole`, `rango`), use `tools/update-firmware.py` with an unpacked, signature-verified GrapheneOS or Google factory image directory. It updates `bootloader` across both A/B slots safely (`--slot=other` + `reboot-bootloader`), updates `radio`, and refreshes `super` **without touching `userdata`, `metadata`, `boot`, `vendor_boot`, or `dtbo`** *(EOL Pixel 4 `flame` runs Google's final stock Android 13 `TP1A.221005.002.B2` / `c2f2-0.5-8906123` factory firmware and is outside `tools/update-firmware.py`'s GrapheneOS Pixel scope — note that Google's standard stock factory-image `flash-all` procedure wipes Debian's `userdata` partition; non-Pixel OEMs fail closed and use their vendor's verified firmware update procedure)*:
   ```bash
@@ -207,32 +311,7 @@ You can also pass `--config node.yaml` (or generate standalone seed files with `
     --slot b
   ```
 
-## Hardware Acceleration & Onboard Peripherals
-
-Every hardware CLI below is preinstalled in the Debian rootfs image and redistributes **zero proprietary Android `/vendor` or `super` binaries** (stock `/vendor` firmware and bionic runtime libraries remain on the phone's own read-only `super` partition and are extracted ephemerally at runtime into `/run/headless-*`; the base Debian rootfs includes Debian's redistributable `non-free-firmware` `firmware-realtek` package for USB-C Ethernet NICs).
-
-Run **`sudo hw-status`** (or `--json`) for a single-command health dashboard across all **22** GS101 subsystems (`raven`) or **26** Tensor G5 subsystems (`rango`):
-
-| Subsystem | Hardware / Kernel Node | CLI Tool | Verified Live Result (`raven`) |
-|---|---|---|---|
-| **Edge TPU (NPU)** | Google Tensor Abrolhos (`/dev/abrolhos`) | `tpu-ctl` | On-device TFLite → DGC compiler; MobileDet COCO 1.24 ms TPU / 3.3 ms pipe (~300 FPS, 0.31 W) |
-| **GPU Compute** | ARM Mali-G78 MP20 (`/dev/mali0`) | `gpu-ctl` | OpenCL 3.0, 20 CUs @ 848 MHz, 11.5 GiB global mem, **549.7 GFLOPS** FP32, **21.5 GB/s** SAXPY |
-| **Video Decode** | Exynos MFC (`/dev/video6`) | `mfc-decode` | Zero-copy DMA-BUF H.264/HEVC/VP8/VP9/AV1: **464.7 FPS** 1080p H.264, **156.6 FPS** 4K HEVC |
-| **Video Encode** | Exynos MFC (`/dev/video7`) | `mfc-encode` | Zero-copy DMA-BUF H.264/HEVC/VP8/VP9: **251 FPS** 1080p H.264, **84.8 FPS** 4K HEVC (0.67 W) |
-| **JPEG Codec** | Exynos SMFC (`/dev/video12`) | `hw-jpeg` | V4L2 USERPTR hardware JPEG encode/decode: 720p **3.7 ms** enc / **4.6 ms** dec, 4K **28.5 ms** enc |
-| **Cameras (ISP)** | 4 sensors (`/dev/lwis-*`, APEX) | `camera-ctl` | Rear Wide (`0.2`), Ultrawide (`0.3`), 4× Tele (`0.4`), Front (`1`); 2-camera simultaneous `stream-multi` |
-| **AoC Sensors** | AoC Context Hub (`/dev/acd-com.google.usf`) | `sensors-ctl` | **38 sensors**: LSM6DSR IMU, ICP-10101 baro, MMC56X3X mag, TMD3719 ALS/prox, VD6282 rear ALS, temps |
-| **Stereo Audio** | Dual CS35L41 + 3× MEMS mics (ALSA) | `audio-ctl` | `google,aoc-snd-card` MMAP playback & capture; 880 Hz acoustic loopback **498.2× SNR** |
-| **Haptics (LRA)** | Cirrus CS40L25A (`/sys/class/leds/vibrator`) | `haptics-ctl` | Firmware 10.7.9, 11 ROM waveforms + timed buzz with fail-safe `activate=0` teardown |
-| **Bluetooth 5.2** | Broadcom BCM4389C1 (`/dev/ttySAC16`) | `bt-ctl` | 3 Mbps FastDownload (`BCM.hcd` in 1.69 s), native Linux `hci0` (`bt-init.service`) + BLE scan |
-| **NFC Reader** | ST21NFC (`/dev/st21nfc`) | `nfc-ctl` | Zero-blob pure NCI 2.0 controller init & NFC-A/B/F/V RF discovery |
-| **UWB (8 GHz)** | Qorvo DW3000 (`wpan0` / `phy0`) | `uwb-ctl` | 6LoWPAN IPv6 mesh (2.13 ms RTT on ch 9 @ 7.99 GHz), FiRa region status, 136 calibration keys |
-| **Dual-Freq GNSS** | Broadcom BCM47765 (`/dev/ttyBCM`, 1PPS) | `gnss-ctl` | L1+L5 GPS/GLONASS/Galileo/BeiDou/QZSS/NavIC NMEA streaming + hardware `bbd_pps` 1PPS |
-| **Laser ToF** | ST VL53L3 (`/dev/ispolin_ranging1`) | `tof-range` | 30 Hz multi-object millimeter laser ranging with sigma, SPAD, signal/ambient MCPS |
-| **Dual-LED Torch** | TI LM3644TT (`/dev/lwis-flash-lm3644`) | `flashlight` | Independent dual-tone LED1/LED2 mA brightness control, blink, fail-safe auto-off on close |
-| **Qi Wireless** | Renesas P9412 (`p9221` `8-003c`) | `wireless-power` | Qi RX telemetry + Reverse Battery Share TX (`rtx on/off` with battery SOC guard) |
-| **Virtualization** | ARM64 EL2 KVM (`/dev/kvm`) | `90-headless-hw-access.rules` | `KVM_API_VERSION=12` (`kvm` group `0660`), DRM-secure MFC nodes locked `0600 root` |
-| **Buttons / Power** | `gpio_keys`, `s2mpg10/11-odpm` | `hw-buttons`, `power-metrics`, `btop` | Power/Vol+/Vol- short & long-press triggers; 16-rail ODPM mW + Prometheus exporter; Pixel-aware `btop` (Mali-G78, Edge TPU, ODPM W, cluster temps, USB-PD) |
+## Per-Device Verification Notes & CLI Examples
 
 ### Pixel 10 Pro Fold (`rango` / Tensor G5 `lga` / Linux 6.18.66 LTS)
 
@@ -252,11 +331,18 @@ Live-verified on `rango` (`MP1.0`, Dec 2026 QPR2 `rango-install-2026120600` / `d
   - **No separate JPU/BigOcean block:** Tensor G5 (`lga`) handles all hardware video encode/decode on Chips&Media WAVE6 (`/dev/vpu`) and has no dedicated JPU JPEG silicon (`hw-jpeg` reports this cleanly).
   - **Cellular modem offline by default:** SLSI Kepler GNSS (`K042`) is hosted inside the Exynos 5400 (`cpif`) cellular modem; `headless-phone` keeps the cellular modem offline by default (never touching `modem`/`efs`), so `gnss-ctl nmea`/`fix` cleanly report `modem_state=OFFLINE` unless the modem is explicitly brought online.
 
+### Pixel 4 (`flame` / Snapdragon 855 `sm8150`) & Xperia 1 IV (`pdx223` / Snapdragon 8 Gen 1 `sm8450`)
+
+- **Pixel 4 (`flame`):** Mainline Linux `v7.3.8` + Debian 13 & Arch Linux ARM + Docker CE, Header v2 `boot` + 2-entry `dtbo` with AVB v1.0 hash footers, `gpt-ab` active-slot `mark-boot-ok` (`c2f2-0.5-8906123`) + verified same-slot OTA apply/rollback, early OLED shutoff (`panel-reset-hog` `GPIO_67`, ~1.3 W drop yielding positive PC USB charging), `qcom_wdt`, zero-blob read-only `super/vendor` + `modem_<slot>` staging, Wi-Fi 5 (`ath10k_snoc` with deterministic MAC), Bluetooth 5.0/BLE (`hci0`), Adreno 640 headless DRM GPU (`gpu-ctl`), **Qualcomm Venus 5.4 VPU** (`mfc-decode` H.264 1080p ~240 FPS / HEVC 480p ~1000 FPS / VP9 480p ~890 FPS / VP8 720p ~510 FPS; `mfc-encode` VP8 480p ~360 FPS / 720p ~169 FPS; automatic Frigate `h264_v4l2m2m` hardware decode), dual CS35L36 stereo speakers (`audio-ctl`), ST54J NCI 2.0 NFC (`nfc-ctl`), QMI LOC GNSS (`gnss-ctl`), PM8150L dual-tone torch (`flashlight`), physical buttons (`hw-buttons`), USB-C OTG + PD 3.0 + `ttyGS0`, `max1720x` fuel gauge + SM8150 `btop`, live Chromium WebUSB install, and cold-boot-verified Kismet, Frigate, and `t3os` examples ([guide](devices/flame/README.md)).
+- **Sony Xperia 1 IV (`pdx223`):** Native mainline Linux `v7.3.8` + Debian 13 + Docker 29.10, active-slot `gpt-ab` (`8450-0001_X_Boot_SM8450_LA2.0_U_205` with XBL/ABL boot-chain verification) & same-slot OTA, live-verified WebUSB flasher, UFS 3.1, microSD (`mmc0`), OLED off, Wi-Fi 6E (`ath11k_pci` `wlan0`) + USB-C OTG monitor/injection Wi-Fi modules, Bluetooth 5.2/BLE (`hci0`), NFC (`nfc0`), QMI LOC GNSS, ALSA audio (WCD9385 + CS35L41 amps + AudioReach), Adreno 730 headless GPU (`/dev/dri/renderD128`), torch + RGB status LED (`flashlight rgb`), all 5 buttons (including 2-stage camera shutter), USB-C dual-role + Qi telemetry, ADSP/CDSP/SLPI/FastRPC + opt-in MPSS modem ([guide](devices/pdx223/README.md)).
+
+### Hardware CLI Examples
+
 > **Note:** The `--test-pattern`, container muxing (`.mp4`/`.mkv`), and JPEG/PNG auto-resize examples below use `ffmpeg` (`sudo apt install ffmpeg`). Raw `--raw-nv12` piping, SMFC JPEG, OpenCL GPU compute, AoC sensors, audio, haptics, radios, and raw `.rgb` TPU inference work out of the box.
 
-### 4K Hardware Video Encoding (`mfc-encode`)
+#### 4K Hardware Video Encoding (`mfc-encode`)
 
-Uses zero-copy `DMA-BUF` (`/dev/dma_heap/system` + `V4L2_MEMORY_DMABUF`) on Samsung Exynos MFC (`/dev/video7`):
+Uses zero-copy `DMA-BUF` (`/dev/dma_heap/system` + `V4L2_MEMORY_DMABUF`) on Samsung Exynos MFC (`/dev/video7`), WAVE6 (`/dev/vpu`), or Venus V4L2 M2M:
 
 ```bash
 # Hardware-encode a synthetic 4K HEVC MP4 test clip (or pass -i input.mp4 / rtsp://...)
@@ -267,7 +353,7 @@ ffmpeg -i input.mp4 -pix_fmt nv12 -f rawvideo pipe:1 \
   | sudo mfc-encode --raw-nv12 -i - --width 1920 --height 1080 --codec h264 -o out.h264
 ```
 
-### Google Tensor Edge TPU & On-Device LLM (`tpu-ctl`, `lm-ctl`)
+#### Google Tensor Edge TPU & On-Device LLM (`tpu-ctl`, `lm-ctl`)
 
 Compiles standard INT8 `.tflite` models on-device for Abrolhos (`raven`/`oriole`, `chip_type=5`) or Buenos (`rango` Tensor G5) and runs inference directly over `/dev/abrolhos` or `/dev/edgetpu-soc` without Android Binder or `servicemanager`. On Tensor G5 (`rango`), `lm-ctl` additionally runs open-source **LiteRT-LM** `.litertlm` models directly on the Buenos Edge TPU:
 
@@ -291,9 +377,9 @@ sudo lm-ctl pull gemma3-1b
 sudo lm-ctl chat /var/lib/headless-lm/models/Gemma3-1B-IT_int8_aot_ekv4096_G5.litertlm
 ```
 
-### Internal Camera ISP Capture (`camera-ctl`)
+#### Internal Camera ISP Capture (`camera-ctl`)
 
-Drives the phone's rear (`0`, plus physical lenses `0.2` Wide / `0.3` Ultrawide / `0.4` 4× Telephoto on Pixel 6 Pro) and front (`1`) cameras directly through the GS101 hardware ISP (`/dev/lwis-*`) using in-place read-only loop mounting of the phone's own camera HAL APEX — with zero Android init, zero `servicemanager`, zero proprietary binary redistribution, a cross-process ISP hardware lock (`.hw.lock`), and up to **2 concurrent camera streams** inside a single `CameraProvider` process (`stream-multi`):
+Drives the phone's rear (`0`, plus physical lenses `0.2` Wide / `0.3` Ultrawide / `0.4` 4× Telephoto on Pixel 6 Pro) and front (`1`) cameras directly through the hardware ISP (`/dev/lwis-*`) using in-place read-only loop mounting of the phone's own camera HAL APEX — with zero Android init, zero `servicemanager`, zero proprietary binary redistribution, a cross-process ISP hardware lock (`.hw.lock`), and up to **2 concurrent camera streams** inside a single `CameraProvider` process (`stream-multi`):
 
 ```bash
 # Prepare ephemeral /run/headless-camera runtime + in-place APEX loop mount
@@ -310,58 +396,44 @@ sudo camera-ctl stream --camera 0.3 --width 1280 --height 720 --fps 15 \
   | sudo mfc-encode --raw-nv12 -i - --width 1280 --height 720 --fps 15 --bitrate 2M --codec h264 -o live.h264
 ```
 
-### Mali-G78 MP20 OpenCL 3.0 GPU, AoC Sensors, GNSS, Codecs & Peripherals
+#### OpenCL GPU, AoC Sensors, GNSS, Codecs & Peripherals
 
 ```bash
-# Unified 22-subsystem hardware dashboard
+# Unified hardware dashboard
 sudo hw-status
 
-# Mali-G78 MP20 GPU: info, SAXPY + FP32 FMA GFLOPS benchmark, or custom .cl kernel
+# OpenCL 3.0 GPU: info, SAXPY + FP32 FMA GFLOPS benchmark, or custom .cl kernel
 sudo gpu-ctl info
 sudo gpu-ctl bench
 sudo gpu-ctl run my_kernel.cl --kernel my_fn --size 65536
 
-# AoC Context Hub: list all 38 sensors or sample IMU / barometer / light / temps
+# AoC Context Hub: list all sensors or sample IMU / barometer / light / temps
 sudo sensors-ctl list
 sudo sensors-ctl read --sensors accel,gyro,mag,baro,light,prox,imu_temp,baro_temp
 
-# Exynos MFC hardware video decode & SMFC hardware JPEG
+# Hardware video decode & SMFC hardware JPEG
 sudo mfc-decode clip.mp4 --null
 hw-jpeg encode frame.ppm -o frame.jpg --quality 90
 
 # Radios, audio, optics & power
-sudo bt-ctl scan --duration 6               # Bluetooth 5.2 / BLE passive scan (or `attach` for hci0)
+sudo bt-ctl scan --duration 6               # Bluetooth 5.x / BLE passive scan (or `attach` for hci0)
 sudo nfc-ctl poll --timeout 10              # Zero-blob NCI 2.0 NFC tag polling
 sudo uwb-ctl mesh-up --channel 9 --ipv6 fd00:dead::1/64
-sudo gnss-ctl fix --timeout 15              # Dual-frequency L1+L5 GNSS + 1PPS
-sudo audio-ctl loopback-test --gain 8       # Dual CS35L41 speakers + 3x MEMS mics
-sudo haptics-ctl effect 1 --gain 25         # CS40L25A LRA crisp click
-sudo tof-range read --samples 5               # ST VL53L3 laser distance (mm)
+sudo gnss-ctl fix --timeout 15              # Dual-frequency L1+L5 GNSS + 1PPS (or QMI LOC)
+sudo audio-ctl loopback-test --gain 8       # Dual speakers + built-in mics
+sudo haptics-ctl effect 1 --gain 25         # Precision LRA crisp click
+sudo tof-range read --samples 5             # Laser distance (mm)
 sudo flashlight on --brightness 20 --duration 5
-sudo wireless-power status              # Qi RX & Battery Share RTX
-sudo hw-buttons watch                      # Power / Vol+ / Vol- events
+sudo wireless-power status                  # Qi RX & Battery Share RTX
+sudo hw-buttons watch                       # Power / Vol+ / Vol- / Shutter events
 ```
 
-### Example Project: All-in-One Frigate NVR ([examples/frigate/](examples/frigate/))
+## Example Projects (Deployment Commands)
 
-Turn a single Pixel 6 / 6 Pro into a ~1 W AI NVR running stock, unprivileged `ghcr.io/blakeblackshear/frigate:stable`:
-
-- Uses **Google Tensor Edge TPU (`/dev/abrolhos`)** via Frigate's built-in `type: zmq` IPC detector (`tpu-zmq-bridge.py`), auto-compiling Frigate's bundled `/cpu_model.tflite` on-device in 0.71 s (3.68 ms burst / ~272 FPS).
-- Streams **1 or 2 user-chosen internal phone cameras simultaneously** (e.g. `--cameras ultrawide,telephoto` or `--cameras rear,front`, or `--no-camera` for external RTSP only) via `camera-ctl stream-multi` → 2× Exynos MFC H.264 (`/dev/video7`) → Frigate's built-in `go2rtc` RTSP server, drawing **0.78 W** (1 camera) or **1.30 W** (2 simultaneous cameras) total SoC ODPM power while running live detection, recording, and Web UI.
-- See [examples/frigate/README.md](examples/frigate/README.md) for sensor specs, benchmarks, and deployment (`sudo bash examples/frigate/setup.sh --cameras ultrawide,telephoto`).
-
-### Example Project: Kismet RF Observer & WIDS ([examples/kismet/](examples/kismet/))
-
-Turn a Sony Xperia 1 IV (`pdx223`), Google Pixel 4 (`flame`), Pixel 6 Pro (`raven`), or Pixel 10 Pro Fold (`rango`) into a low-power wireless device/MAC observer and defensive WIDS running official upstream [Kismet](https://www.kismetwireless.net/) (Debian 13 `trixie` `arm64` APT):
-
-- **Self-contained `--portable` mode (100% internal hardware):** Broadcasts a local WPA2 hotspot on virtual `ap0` (`10.42.0.1/24` via `hostapd` + isolated `dnsmasq` alongside managed `wlan0`) for the Kismet Web UI, feeds internal `iw dev wlan0 scan` AP results into Kismet's Wi-Fi Scanning Mode API (`scanreport` token), enables onboard Bluetooth 5.2 (`hci0`), and pre-provisions random admin + hotspot credentials.
-- **Zero-transmit passive mode (default):** Auto-detects external USB-C OTG Wi-Fi adapters (`wlx*`, using pre-installed `mt76*`/`ath9k_htc`/`rt2800usb`/`rtw88_*` drivers while protecting management `wlan0`), optional USB-C RTL-SDR dongles (`rtl433`/`rtladsb`), and onboard GNSS (`gnss-ctl` → `kismet-gnss.service`), binding `127.0.0.1:2501` for safe SSH-tunnel enrollment.
-- Configures metadata & WIDS-only logging (`log_types=kismet`, `kis_log_packets=false`, `dot11_keep_eapol=false`) and includes a lightweight hardware companion (`kismet-companion.service` + `kismet-tui`) for the Sony Xperia 1 IV RGB notification LED (`flashlight rgb`), physical buttons (`hw-buttons`), SSH/serial TUI, and auto-detected `/dev/fb0`/KMS displays.
-- See [examples/kismet/README.md](examples/kismet/README.md) for deployment (`sudo bash examples/kismet/setup.sh --portable`).
-
-### Example Project: KDE Plasma Desktop on Arch ([examples/kde-desktop/](examples/kde-desktop/))
-
-Your device, your space: this is one example of what to do with an Arch install on a device with a screen. `sudo bash examples/kde-desktop/setup.sh` installs KDE Plasma from the Arch packages, with tablet defaults for the Redmi Pad SE (`xun`), and `--uninstall` goes back to headless. Verified on an 8 GB `xun` tablet (Huaxing panel) from a `fastboot boot` rootfs, including both autologin and `--no-autologin` touch login. See [examples/kde-desktop/README.md](examples/kde-desktop/README.md).
+- **All-in-One Frigate NVR ([examples/frigate/](examples/frigate/)):** Stock, unprivileged `ghcr.io/blakeblackshear/frigate:stable` using the Tensor Edge TPU via Frigate's `type: zmq` IPC detector (`tpu-zmq-bridge.py`) + 1–2 simultaneous internal cameras (`camera-ctl stream-multi` → Exynos MFC / WAVE6 H.264 → `go2rtc` at **0.78 W** for 1 camera / **1.30 W** for 2 cameras on `raven`), or external RTSP + Venus `h264_v4l2m2m` decode on `flame` / CPU & ONNX on `pdx223`. Deploy: `sudo bash examples/frigate/setup.sh --cameras ultrawide,telephoto` (see [examples/frigate/README.md](examples/frigate/README.md)).
+- **t3os ([examples/t3os/](examples/t3os/)):** Unofficial community arm64 port of [`pingdotgg/t3os`](https://github.com/pingdotgg/t3os) (MIT) for Debian 13 and Arch Linux ARM on `headless-phone` — per-session isolated virtual X11 displays (`t3os-space` + TigerVNC + Openbox + `desktop_mcp.py`), `nftables` firewall, `net-watchdog`, Tailscale, and native arm64 T3 Code, AGY, Claude Code, Codex, and Chrome/Chromium while keeping `headless-phone`'s kernel, hardware CLIs, `charge-limit`, and `ttyGS0` recovery intact (tested live across cold reboots on `raven` Arch and `flame` Debian). Deploy: `sudo bash examples/t3os/setup.sh` (see [examples/t3os/README.md](examples/t3os/README.md)).
+- **Kismet RF Observer & WIDS ([examples/kismet/](examples/kismet/)):** Official upstream [Kismet](https://www.kismetwireless.net/) on `pdx223`, `flame`, `raven`, and `rango` — self-contained `--portable` hotspot (`ap0`) + internal Wi-Fi/BLE scanning, or passive default mode with USB-C OTG external Wi-Fi adapters (`wlx*`), optional RTL-SDR (`rtl433`/`rtladsb`), onboard GNSS (`kismet-gnss.service`), metadata/WIDS-only logging, and `kismet-companion.service` + `kismet-tui` (RGB LED, physical buttons, serial/SSH TUI). Deploy: `sudo bash examples/kismet/setup.sh --portable` (see [examples/kismet/README.md](examples/kismet/README.md)).
+- **KDE Plasma Desktop on Arch ([examples/kde-desktop/](examples/kde-desktop/)):** Opt-in KDE Plasma from Arch packages for devices with a working screen (verified on an 8 GB `xun` tablet from RAM boot, including touch login and `--uninstall` back to headless). Deploy: `sudo bash examples/kde-desktop/setup.sh` (see [examples/kde-desktop/README.md](examples/kde-desktop/README.md)).
 
 ## Safety & Recovery
 
@@ -371,19 +443,19 @@ Your device, your space: this is one example of what to do with an Arch install 
 - **Battery swelling protection & foldable hinge safety:** `charge-limit` configures `google,charger` sysfs limits on boot to cap battery charge between **55% and 70%** for safe 24/7 operation. On foldables (`rango`), `/etc/headless-phone/logind/90-headless-phone.conf` (symlinked into `/run/systemd/logind.conf.d/90-headless-phone.conf` at early boot via `/etc/tmpfiles.d/90-headless-logind.conf` to preserve OTA allowlist compatibility) sets `HandleLidSwitch=ignore` so closing the hinge (`hall_sensor` `SW_LID`) never suspends the server.
 - **Recovery:** Hold **Volume Down** while rebooting (or use the USB `ttyGS0` serial console) to enter fastboot, switch slots (`fastboot --set-active=<a|b>`), or re-flash a boot image set.
 
-## Documentation & Layout
+## Documentation, Layout & Agent / Contributor Guides
 
-- **[docs.headless-phone.funnyhat.club](https://docs.headless-phone.funnyhat.club/)** ([`docs-site/`](docs-site/README.md)) — Full project documentation site (Astro Starlight on Cloudflare Pages): quickstart, OTA updates, brownout guard, all 22 verified hardware subsystems, Frigate NVR, and porting guides
-- [docs/architecture.md](docs/architecture.md) — System design, multi-device strategy, boot chain, and hardware notes
-- [docs/device-parity-checklist.md](docs/device-parity-checklist.md) & [AGENTS.md](AGENTS.md) — Required 7-stage feature-parity checklist and contributor/agent invariants for porting new devices
-- [CONTRIBUTING.md](CONTRIBUTING.md) — PR workflow for adding `experimental` devices, promoting devices or Arch Linux ARM support to `verified`, and running local validation
-- [docs/plan.md](docs/plan.md) — Bring-up milestones, verification log, and hardware roadmap
-- `devices/<codename>/` — Per-device kernel/boot profiles (`device.env`, `modules.boot`, `kernel.fragment`) and device guides ([`devices/rango/README.md`](devices/rango/README.md), [`devices/flame/README.md`](devices/flame/README.md), [`devices/pdx223/README.md`](devices/pdx223/README.md), [`devices/xun/README.md`](devices/xun/README.md)), with optional files for one device (`overlay/`) or for Arch on it (`arch/`)
-- `kernel/`, `initramfs/`, `rootfs/` — Reproducible kernel, Header v4 boot image, and rootfs builders (Debian, and Arch Linux ARM in `rootfs/arch/`)
+- **[AGENTS.md](AGENTS.md) & [docs/device-parity-checklist.md](docs/device-parity-checklist.md)** — Authoritative engineering contract, non-negotiable safety/verification invariants, canonical CLI registry, and required 7-stage feature-parity checklist for contributors and coding agents porting new devices or examples
+- **[CONTRIBUTING.md](CONTRIBUTING.md)** — PR workflow for adding `experimental` devices, promoting devices or Arch Linux ARM support to `verified`, and running local validation (`python3 tools/verify_device_profiles.py`, unit tests, `web/`, `docs-site/`)
+- **[docs.headless-phone.funnyhat.club](https://docs.headless-phone.funnyhat.club/)** ([`docs-site/`](docs-site/README.md)) — Full project documentation site (Astro Starlight on Cloudflare Pages): quickstart, OTA updates, brownout guard, verified hardware subsystems, recipes, and porting guides
+- **[docs/architecture.md](docs/architecture.md)** — System design, multi-device strategy, boot chain, and hardware notes
+- **[docs/plan.md](docs/plan.md)** — Bring-up milestones, verification log, and hardware roadmap
+- `devices/<codename>/` — Per-device kernel/boot profiles (`device.env`, `modules.boot`, `kernel.fragment`, `hardware-verification.json`) and device guides ([`devices/rango/README.md`](devices/rango/README.md), [`devices/flame/README.md`](devices/flame/README.md), [`devices/pdx223/README.md`](devices/pdx223/README.md), [`devices/oriole/README.md`](devices/oriole/README.md), [`devices/xun/README.md`](devices/xun/README.md)), with optional device overlays (`overlay/`) or Arch overlays (`arch/`)
+- `kernel/`, `initramfs/`, `rootfs/` — Reproducible kernel, Android boot image, and rootfs builders (Debian, and Arch Linux ARM in `rootfs/arch/`)
 - `packages/`, `apt/`, `pacman/`, `repo-worker/` — Native Debian (`arm64` `.deb`) and Arch Linux ARM (`aarch64`/`any` `.pkg.tar.zst`) package builders (`packages/{system,device,kernel,migrate,btop}/`, including Pixel/Qualcomm-aware `btop` patched from pinned upstream `aristocratos/btop` in `packages/btop/VERSIONS.env` plus upstream update checker `packages/btop/update_upstream.py`), GPG-signed static APT (`apt/build_repo.py`) and Pacman (`pacman/build_repo.py`) repository builders, zero-dependency 3-phase Cloudflare R2 publisher (`apt/publish_r2.py`), and Cloudflare Worker + Analytics Engine proxy (`repo-worker/`, `apt/repo_usage.py`) serving `https://repo.headless-phone.funnyhat.club/{apt,pacman}`
-- `tools/` — Cross-platform host tools (`flash.py`, `mkconfig.py`, `update-firmware.py`) and pure-C Binder-free shims/workers for Tensor Edge TPU (`tools/tpu/`), Pixel camera ISP (`tools/camera/`), Mali-G78 OpenCL (`tools/gpu/`), AoC USF sensors (`tools/sensors/`), and BCM47765 GNSS (`tools/gnss/`)
+- `tools/` — Cross-platform host tools (`flash.py`, `mkconfig.py`, `update-firmware.py`, `verify_device_profiles.py`) and pure-C Binder-free shims/workers for Tensor Edge TPU (`tools/tpu/`), Pixel camera ISP (`tools/camera/`), Mali-G78 OpenCL (`tools/gpu/`), AoC USF sensors (`tools/sensors/`), and BCM47765 GNSS (`tools/gnss/`)
 - `web/` — WebUSB browser flasher, first-boot setup installer, reproducible WASM `libext2fs`/`zstd` modules, and Cloudflare Pages Functions release proxy ([web/README.md](web/README.md))
-- `examples/` — End-to-end recipes, including [t3os Agent Host (unofficial arm64 port, Debian & Arch)](examples/t3os/), [Frigate NVR on Tensor Edge TPU + internal camera](examples/frigate/), [Kismet RF observer & WIDS](examples/kismet/), and [KDE Plasma desktop on Arch](examples/kde-desktop/)
+- `examples/` — End-to-end recipes, including [t3os (arm64 Debian & Arch)](examples/t3os/), [Frigate NVR on Tensor Edge TPU + internal camera](examples/frigate/), [Kismet RF observer & WIDS](examples/kismet/), and [KDE Plasma desktop on Arch](examples/kde-desktop/)
 - `tests/` — Unit test suite (`python -m unittest discover -s tests -v`)
 
 ## Licensing
