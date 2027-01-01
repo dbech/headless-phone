@@ -10,8 +10,8 @@ faster, take the firmware name from the device tree only.
 ---
  drivers/input/touchscreen/Kconfig      |   7 +
  drivers/input/touchscreen/Makefile     |   1 +
- drivers/input/touchscreen/ft8203-spi.c | 552 +++++++++++++++++++++++++
- 3 files changed, 560 insertions(+)
+ drivers/input/touchscreen/ft8203-spi.c | 564 +++++++++++++++++++++++++
+ 3 files changed, 572 insertions(+)
  create mode 100644 drivers/input/touchscreen/ft8203-spi.c
 
 diff --git a/drivers/input/touchscreen/Kconfig b/drivers/input/touchscreen/Kconfig
@@ -41,10 +41,10 @@ index 13b2db5f6..e98238c88 100644
 +obj-$(CONFIG_TOUCHSCREEN_FT8203_SPI)	+= ft8203-spi.o
 diff --git a/drivers/input/touchscreen/ft8203-spi.c b/drivers/input/touchscreen/ft8203-spi.c
 new file mode 100644
-index 000000000..322ce6e45
+index 000000000..4610c1100
 --- /dev/null
 +++ b/drivers/input/touchscreen/ft8203-spi.c
-@@ -0,0 +1,552 @@
+@@ -0,0 +1,564 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * FocalTech FT8203 touchscreen on SPI.
@@ -60,14 +60,26 @@ index 000000000..322ce6e45
 + */
 +
 +#include <drm/drm_panel.h>
++#include <linux/container_of.h>
 +#include <linux/delay.h>
++#include <linux/device.h>
++#include <linux/err.h>
++#include <linux/errno.h>
 +#include <linux/firmware.h>
 +#include <linux/gpio/consumer.h>
 +#include <linux/input.h>
 +#include <linux/input/mt.h>
 +#include <linux/interrupt.h>
++#include <linux/jiffies.h>
++#include <linux/minmax.h>
++#include <linux/mod_devicetable.h>
 +#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/property.h>
 +#include <linux/spi/spi.h>
++#include <linux/string.h>
++#include <linux/types.h>
++#include <linux/workqueue.h>
 +
 +#define FT8203_MAX_TOUCH		10
 +#define FT8203_FRAME_BYTES		90
