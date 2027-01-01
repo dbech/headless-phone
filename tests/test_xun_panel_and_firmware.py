@@ -57,8 +57,8 @@ class PatchSeriesTest(unittest.TestCase):
         names = [p.name for p in patches()]
         self.assertEqual([n[:4] for n in names], [f"{i:04d}" for i in range(1, len(names) + 1)])
         self.assertEqual(names[-1], "0016-arm64-dts-qcom-sm6225-xun-xiaomi-abl-compat.patch")
-        for path in patches()[7:]:
-            self.assertIn(f"Subject: [PATCH {int(path.name[:4])}/16] ", path.read_text(encoding="utf-8"))
+        for path in patches():
+            self.assertIn(f"Subject: [PATCH {int(path.name[:4])}/{len(names)}] ", path.read_text(encoding="utf-8"))
         # everything before the last patch is meant for upstream
         for path in patches()[:-1]:
             self.assertNotIn("qcom,board-id", path.read_text(encoding="utf-8"), path.name)
@@ -105,6 +105,12 @@ class PatchSeriesTest(unittest.TestCase):
             "firmware: firmware {",
         ):
             self.assertEqual(base.count(text), 1, text)
+        sdhc1 = re.search(r"&sdhc_1\s*\{([^}]*)\};", base)
+        sdhc2 = re.search(r"&sdhc_2\s*\{([^}]*)\};", base)
+        self.assertIsNotNone(sdhc1)
+        self.assertIsNotNone(sdhc2)
+        self.assertIn("supports-cqe;", sdhc1.group(1))
+        self.assertNotIn("supports-cqe;", sdhc2.group(1))
         self.assertTrue(boe.startswith("// SPDX-License-Identifier: GPL-2.0-only\n"))
         body = re.sub(r"/\*.*?\*/|//[^\n]*", "", boe, flags=re.S)
         self.assertEqual(

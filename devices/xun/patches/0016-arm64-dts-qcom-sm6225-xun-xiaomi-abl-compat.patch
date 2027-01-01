@@ -15,10 +15,10 @@ Downstream only, not for upstream Linux.
  1 file changed, 61 insertions(+)
 
 diff --git a/arch/arm64/boot/dts/qcom/sm6225-xiaomi-xun.dts b/arch/arm64/boot/dts/qcom/sm6225-xiaomi-xun.dts
-index 565dea61f..33e28a461 100644
+index 3875921dc..30c2525e6 100644
 --- a/arch/arm64/boot/dts/qcom/sm6225-xiaomi-xun.dts
 +++ b/arch/arm64/boot/dts/qcom/sm6225-xiaomi-xun.dts
-@@ -31,6 +31,67 @@
+@@ -31,6 +31,67 @@ / {
  	model = "Xiaomi Redmi Pad SE";
  	compatible = "xiaomi,xun", "qcom,sm6225";
  	chassis-type = "tablet";
