@@ -1,4 +1,17 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
-  <rect width="64" height="64" rx="14" fill="#ea580c"/>
-  <text x="32" y="32" dy="0.35em" text-anchor="middle" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="26" font-weight="600" fill="#ffffff">HP</text>
+  <title>headless-phone</title>
+  <defs>
+    <clipPath id="hp-right">
+      <path d="M47 15 56 24V42L49 44 41 36 35 26ZM40 38 49 48 56 43Q55 52 40 60H29L27 48Z"/>
+    </clipPath>
+  </defs>
+  <rect width="64" height="64" rx="15" fill="#182514"/>
+  <path fill="#D1F857" d="M8 19Q8 5 23 5H42L28 23 34 33 20 45 22 55Q8 47 8 37Z"/>
+  <path fill="#182514" d="M30 21 17 17 10 8 16 20 30 26Z"/>
+  <g clip-path="url(#hp-right)">
+    <path fill="#8AB840" d="M26 34H56V60H26Z"/>
+    <path fill="#F5FFE2" d="M47 14 33 26 41 36 49 45 56 42V14Z"/>
+  </g>
+  <path stroke="#182514" stroke-width="6" stroke-linecap="round" d="M19 26v6m28-1v6"/>
+  <path fill="#F5FFE2" d="M48 4 59 8 54 16Z"/>
 </svg>
