@@ -109,12 +109,12 @@ Both systems boot the same kernel and provide the same hardware commands, `admin
 | **Kernel** | GrapheneOS 6.1 | GrapheneOS 6.1 | GrapheneOS 6.18 LTS | Mainline `7.3.8` | Mainline `7.3.8` |
 | **Docker + A/B OTA (`boot-ctl`)** | ✅ Cross-slot + Same-slot | ✅ Same-slot | ✅ Active-slot `devinfo` | ✅ Same-slot `gpt-ab` | ✅ Same-slot `gpt-ab` |
 | **OLED Auto-Off + Watchdog** | ✅ DRM KMS (0.22 W idle) | ✅ DRM KMS | ✅ Dual OLED KMS + Hinge | ✅ Early `GPIO_67` + `qcom_wdt` | ✅ Panel off + `softdog` |
-| **Wi-Fi / BT / USB-C** | Wi-Fi 6 / BT 5.2 / GigE PD | Wi-Fi 6E / BT 5.2 / GigE PD | Wi-Fi 7 / BT / USB-C | Wi-Fi 5 / BT 5.0 / OTG PD | Wi-Fi 6E / BT 5.2 / OTG + microSD |
+| **Wi-Fi / BT / USB-C** | Wi-Fi 6 / BT 5.2 / GigE PD | Wi-Fi 6E / BT 5.2 / USB-C | Wi-Fi 7 / BT / USB-C | Wi-Fi 5 / BT 5.0 / OTG PD | Wi-Fi 6E / BT 5.2 / OTG + microSD |
 | **NPU / Edge TPU & LLM** | ✅ Abrolhos (~300 FPS) | ✅ Abrolhos (298 FPS) | ✅ Buenos (411 FPS) + `lm-ctl` LLM | — | — *(ADSP/CDSP/SLPI FastRPC)* |
 | **GPU Compute** | ✅ Mali-G78 (549.7 GFLOPS) | ✅ Mali-G78 (555 GFLOPS) | ✅ PowerVR DXT (831.4 GFLOPS) | ✅ Adreno 640 DRM | ✅ Adreno 730 DRM |
 | **HW Video Codec (`mfc-*`)** | ✅ 4K H.264/HEVC/VP9/AV1 | ✅ 4K H.264/HEVC/VP9/AV1 | ✅ WAVE6 H.264/HEVC/VP9/AV1 | ✅ Venus 5.4 Dec + VP8 Enc | — |
 | **Internal ISP Cameras** | ✅ 4 lenses (2× concurrent) | ✅ 3 lenses (2× concurrent) | ✅ All 5 lenses (2× concurrent) | — | — |
-| **Audio / NFC / GNSS / Torch** | ✅ All + UWB + ToF + Qi RTX | ✅ All + ToF + Qi RTX | ✅ All + UWB + ToF + Qi2 RX + GXP | ✅ Stereo + NFC + GNSS + Torch | ✅ Stereo + NFC + GNSS + RGB LED |
+| **Audio / NFC / GNSS / Torch** | ✅ All + UWB + ToF + Qi RX/RTX | ✅ Audio / NFC / GNSS / Torch / ToF; Qi telemetry only (pad untested) | ✅ Audio / NFC / Torch / ToF / UWB / GXP / Qi2 RX; GNSS via opt-in modem | ✅ Stereo + NFC + GNSS + Torch | ✅ Stereo + NFC + Torch/RGB; GNSS via opt-in MPSS |
 
 ### 🔧 Onboard Hardware CLIs & Verified Live Results
 
@@ -138,10 +138,10 @@ Run **`sudo hw-status`** (or `--json`) for a single-command health dashboard acr
 | 📶 **Bluetooth 5.x / BLE** | Broadcom UART / native `hci0` | `bt-ctl` | 3 Mbps FastDownload (`BCM.hcd` in 1.69 s), native Linux `hci0` (`bt-init.service`) + BLE scan (`raven`, `oriole`, `rango`, `flame`, `pdx223`) |
 | 🏷️ **NFC Reader** | ST21NFC / ST54J / Linux `nfc0` | `nfc-ctl` | Zero-blob NCI 2.0 controller init & NFC-A/B/F/V RF discovery (`raven`, `oriole`, `rango`, `flame`, `pdx223`) |
 | 📡 **UWB (8 GHz)** | Qorvo DW3000 (`wpan0`) / SLSI U100 (`/dev/uci`) | `uwb-ctl` | 6LoWPAN IPv6 mesh (2.13 ms RTT on ch 9 @ 7.99 GHz), FiRa region status, 136 calibration keys (`raven`); UCI `probe` on `rango` |
-| 🛰️ **Dual-Freq GNSS** | BCM47765 / SLSI `gnssd` / QMI LOC | `gnss-ctl` | L1+L5 GPS/GLONASS/Galileo/BeiDou/QZSS/NavIC NMEA streaming + hardware `bbd_pps` 1PPS; QMI LOC on `flame`/`pdx223` |
+| 🛰️ **Dual-Freq GNSS** | BCM47765 / SLSI `gnssd` / QMI LOC | `gnss-ctl` | L1+L5 GPS/GLONASS/Galileo/BeiDou/QZSS/NavIC NMEA + hardware `bbd_pps` 1PPS (`raven`/`oriole`); QMI LOC on `flame` & `pdx223` (opt-in MPSS); SLSI `gnssd` on `rango` (requires opt-in cellular modem) |
 | 📏 **Laser ToF** | ST VL53L3 / VL53L8CX | `tof-range` | 30 Hz multi-object millimeter laser ranging (`raven`/`oriole`) & 8×8 / 4×4 multi-zone ranging (`rango`) |
 | 🔦 **Torch & Status LEDs** | TI LM3644TT / PM8150L / `rgb:status` | `flashlight` | Independent dual-tone LED1/LED2 brightness control, blink, fail-safe auto-off on close (+ RGB LED on `pdx223`) |
-| 🔋 **Qi Wireless Power** | Renesas P9412 (`p9221`) / `google_wlc` | `wireless-power` | Qi RX telemetry + Reverse Battery Share TX (`rtx on/off` with SOC guard on `raven`/`oriole`; Qi2 RX on `rango`; RX on `pdx223`) |
+| 🔋 **Qi Wireless Power** | Renesas P9412 (`p9221`) / `google_wlc` | `wireless-power` | Qi RX telemetry + Reverse Battery Share TX (`rtx on/off` with SOC guard on `raven`; telemetry verified / pad untested on `oriole`; Qi2 RX on `rango`; RX telemetry on `pdx223`) |
 | 🖥️ **Virtualization** | ARM64 EL2 KVM (`/dev/kvm`) | `90-headless-hw-access.rules` | `KVM_API_VERSION=12` (`kvm` group `0660`), DRM-secure MFC nodes locked `0600 root` |
 | 🎛️ **Buttons & Telemetry** | `gpio_keys`, ODPM / fuel gauges | `hw-buttons`, `power-metrics`, `btop` | Power/Vol/Shutter press triggers; 16-rail (`raven`) & 32-rail (`rango`) ODPM mW + Prometheus exporter; Pixel/Qualcomm-aware `btop` |
 
