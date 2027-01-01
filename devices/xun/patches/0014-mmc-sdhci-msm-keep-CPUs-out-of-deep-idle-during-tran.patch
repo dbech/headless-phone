@@ -1,0 +1,94 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: sto0ka <86135501+sto0ka@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 22:30:00 +0800
+Subject: [PATCH 14/16] mmc: sdhci-msm: keep CPUs out of deep idle during
+ transfers
+
+On SM6225 a CPU needs longer to leave power collapse than the eMMC needs
+for a 4K read, so every small read waited for a CPU to wake up.
+
+Limit the CPU wake-up latency to 44 us while the host is runtime active,
+the value in the vendor device tree. The limit is dropped at runtime
+suspend, so an idle host does not keep the CPUs awake.
+---
+ drivers/mmc/host/sdhci-msm.c | 16 ++++++++++++++++
+ 1 file changed, 16 insertions(+)
+
+diff --git a/drivers/mmc/host/sdhci-msm.c b/drivers/mmc/host/sdhci-msm.c
+index 0882ce74e..5b346cb1d 100644
+--- a/drivers/mmc/host/sdhci-msm.c
++++ b/drivers/mmc/host/sdhci-msm.c
+@@ -10,6 +10,7 @@
+ #include <linux/mmc/mmc.h>
+ #include <linux/pm_runtime.h>
+ #include <linux/pm_opp.h>
++#include <linux/pm_qos.h>
+ #include <linux/slab.h>
+ #include <linux/iopoll.h>
+ #include <linux/regulator/consumer.h>
+@@ -277,6 +278,9 @@ struct sdhci_msm_variant_info {
+ 	const struct sdhci_msm_offset *offset;
+ };
+ 
++/* Allowed CPU wake-up latency while the host is active (vendor DT: 44 us) */
++#define SDHCI_MSM_CPU_LATENCY_US	44
++
+ struct sdhci_msm_host {
+ 	struct platform_device *pdev;
+ 	void __iomem *core_mem;	/* MSM SDCC mapped address */
+@@ -312,6 +316,7 @@ struct sdhci_msm_host {
+ 	u32 ddr_config;
+ 	bool vqmmc_enabled;
+ 	bool non_cqe_ice_init_done;
++	struct pm_qos_request cpu_qos;	/* no deep CPU idle while transferring */
+ };
+ 
+ static const struct sdhci_msm_offset *sdhci_priv_msm_offset(struct sdhci_host *host)
+@@ -2877,6 +2882,7 @@ static int sdhci_msm_probe(struct platform_device *pdev)
+ 	/* Set the timeout value to max possible */
+ 	host->max_timeout_count = 0xF;
+ 
++	cpu_latency_qos_add_request(&msm_host->cpu_qos, SDHCI_MSM_CPU_LATENCY_US);
+ 	pm_runtime_get_noresume(&pdev->dev);
+ 	pm_runtime_set_active(&pdev->dev);
+ 	pm_runtime_enable(&pdev->dev);
+@@ -2902,6 +2908,7 @@ static int sdhci_msm_probe(struct platform_device *pdev)
+ 	pm_runtime_disable(&pdev->dev);
+ 	pm_runtime_set_suspended(&pdev->dev);
+ 	pm_runtime_put_noidle(&pdev->dev);
++	cpu_latency_qos_remove_request(&msm_host->cpu_qos);
+ clk_disable:
+ 	clk_bulk_disable_unprepare(ARRAY_SIZE(msm_host->bulk_clks),
+ 				   msm_host->bulk_clks);
+@@ -2924,6 +2931,7 @@ static void sdhci_msm_remove(struct platform_device *pdev)
+ 	pm_runtime_get_sync(&pdev->dev);
+ 	pm_runtime_disable(&pdev->dev);
+ 	pm_runtime_put_noidle(&pdev->dev);
++	cpu_latency_qos_remove_request(&msm_host->cpu_qos);
+ 
+ 	clk_bulk_disable_unprepare(ARRAY_SIZE(msm_host->bulk_clks),
+ 				   msm_host->bulk_clks);
+@@ -2942,6 +2950,8 @@ static int sdhci_msm_runtime_suspend(struct device *dev)
+ 	host->runtime_suspended = true;
+ 	spin_unlock_irqrestore(&host->lock, flags);
+ 
++	cpu_latency_qos_update_request(&msm_host->cpu_qos, PM_QOS_DEFAULT_VALUE);
++
+ 	/* Drop the performance vote */
+ 	dev_pm_opp_set_rate(dev, 0);
+ 	clk_bulk_disable_unprepare(ARRAY_SIZE(msm_host->bulk_clks),
+@@ -2982,6 +2992,12 @@ static int sdhci_msm_runtime_resume(struct device *dev)
+ 	host->runtime_suspended = false;
+ 	spin_unlock_irqrestore(&host->lock, flags);
+ 
++	/*
++	 * Waking a CPU from power collapse takes longer than a whole 4K read,
++	 * so keep the CPUs in shallow idle until the autosuspend delay ends.
++	 */
++	cpu_latency_qos_update_request(&msm_host->cpu_qos, SDHCI_MSM_CPU_LATENCY_US);
++
+ 	return ret;
+ }
+ 
+-- 
+2.56.1

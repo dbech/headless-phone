@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: sto0ka <86135501+sto0ka@users.noreply.github.com>
 Date: Wed, 23 Dec 2026 19:30:00 +0800
-Subject: [PATCH 12/14] remoteproc: qcom: q6v5: do not log repeated handovers
+Subject: [PATCH 12/16] remoteproc: qcom: q6v5: do not log repeated handovers
 
 While a motion sensor is read, the ADSP of the SM6225 goes to sleep and
 wakes up about five times a second, and signals the handover each time.

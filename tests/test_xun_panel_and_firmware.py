@@ -56,9 +56,9 @@ class PatchSeriesTest(unittest.TestCase):
     def test_numbers_are_consecutive_and_the_abl_patch_is_last(self) -> None:
         names = [p.name for p in patches()]
         self.assertEqual([n[:4] for n in names], [f"{i:04d}" for i in range(1, len(names) + 1)])
-        self.assertEqual(names[-1], "0014-arm64-dts-qcom-sm6225-xun-xiaomi-abl-compat.patch")
-        for path in patches()[7:]:
-            self.assertIn(f"Subject: [PATCH {int(path.name[:4])}/14] ", path.read_text(encoding="utf-8"))
+        self.assertEqual(names[-1], "0016-arm64-dts-qcom-sm6225-xun-xiaomi-abl-compat.patch")
+        for path in patches():
+            self.assertIn(f"Subject: [PATCH {int(path.name[:4])}/{len(names)}] ", path.read_text(encoding="utf-8"))
         # everything before the last patch is meant for upstream
         for path in patches()[:-1]:
             self.assertNotIn("qcom,board-id", path.read_text(encoding="utf-8"), path.name)
@@ -100,10 +100,17 @@ class PatchSeriesTest(unittest.TestCase):
             'compatible = "xiaomi,xun-panel";',
             'firmware-name = "focaltech_ts_fw_huaxing_ft8203.bin";',
             "cd-gpios = <&tlmm 88 GPIO_ACTIVE_HIGH>;",
+            "supports-cqe;",
             "qcom,board-id",  # from the ABL patch, which comes last
             "firmware: firmware {",
         ):
             self.assertEqual(base.count(text), 1, text)
+        sdhc1 = re.search(r"&sdhc_1\s*\{([^}]*)\};", base)
+        sdhc2 = re.search(r"&sdhc_2\s*\{([^}]*)\};", base)
+        self.assertIsNotNone(sdhc1)
+        self.assertIsNotNone(sdhc2)
+        self.assertIn("supports-cqe;", sdhc1.group(1))
+        self.assertNotIn("supports-cqe;", sdhc2.group(1))
         self.assertTrue(boe.startswith("// SPDX-License-Identifier: GPL-2.0-only\n"))
         body = re.sub(r"/\*.*?\*/|//[^\n]*", "", boe, flags=re.S)
         self.assertEqual(

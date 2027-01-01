@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: sto0ka <86135501+sto0ka@users.noreply.github.com>
 Date: Wed, 23 Dec 2026 16:57:52 +0800
-Subject: [PATCH 13/14] arm64: dts: qcom: sm6225-xun: add display panel and
+Subject: [PATCH 13/16] arm64: dts: qcom: sm6225-xun: add display panel and
  touchscreen
 
 The tablet comes with one of two display modules, Huaxing or BOE, each with
@@ -49,10 +49,10 @@ index 000000000..12bc3f0a1
 +	firmware-name = "focaltech_ts_fw_boe_ft8203.bin";
 +};
 diff --git a/arch/arm64/boot/dts/qcom/sm6225-xiaomi-xun.dts b/arch/arm64/boot/dts/qcom/sm6225-xiaomi-xun.dts
-index 04f14b340..565dea61f 100644
+index c62fb6058..3875921dc 100644
 --- a/arch/arm64/boot/dts/qcom/sm6225-xiaomi-xun.dts
 +++ b/arch/arm64/boot/dts/qcom/sm6225-xiaomi-xun.dts
-@@ -929,3 +929,107 @@
+@@ -930,3 +930,107 @@ wcd_reset_n: wcd-reset-n-active-state {
  &lpass_tlmm {
  	clocks = <&q6prmcc LPASS_HW_DCODEC_VOTE LPASS_CLK_ATTRIBUTE_COUPLE_NO>;
  };

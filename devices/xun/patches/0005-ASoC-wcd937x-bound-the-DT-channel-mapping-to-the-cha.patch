@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Chen Liu <2508871010@qq.com>
 Date: Mon, 16 Nov 2026 14:16:10 +0800
-Subject: [PATCH 5/8] ASoC: wcd937x: bound the DT channel mapping to the channel
+Subject: [PATCH 5/16] ASoC: wcd937x: bound the DT channel mapping to the channel
  tables
 
 wcd9370_probe() copies qcom,{tx,rx}-channel-mapping into the per-channel
