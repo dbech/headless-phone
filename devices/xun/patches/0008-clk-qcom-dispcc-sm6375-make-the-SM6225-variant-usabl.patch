@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: sto0ka <86135501+sto0ka@users.noreply.github.com>
 Date: Wed, 23 Dec 2026 16:57:22 +0800
-Subject: [PATCH 8/14] clk: qcom: dispcc-sm6375: make the SM6225 variant usable
+Subject: [PATCH 8/16] clk: qcom: dispcc-sm6375: make the SM6225 variant usable
 
 The SM6225 display clock controller is handled by the SM6375 driver, but the
 driver was never built for it and its compatible was compiled out when the

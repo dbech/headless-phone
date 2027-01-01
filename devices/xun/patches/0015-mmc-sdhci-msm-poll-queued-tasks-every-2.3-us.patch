@@ -1,0 +1,54 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: sto0ka <86135501+sto0ka@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 09:30:00 +0800
+Subject: [PATCH 15/16] mmc: sdhci-msm: poll queued tasks every 2.3 us
+
+The command queue engine asks the card at an interval whether a queued task
+is ready. The driver never set that interval, and the reset value is 4096
+clocks of 19.2 MHz (213 us), longer than a whole 4K read. On SM6225 a single
+4K read took 308 us with it and 223 us with 2.3 us.
+
+mtk-sd also uses about 2.3 us.
+---
+ drivers/mmc/host/sdhci-msm.c | 13 +++++++++++++
+ 1 file changed, 13 insertions(+)
+
+diff --git a/drivers/mmc/host/sdhci-msm.c b/drivers/mmc/host/sdhci-msm.c
+--- a/drivers/mmc/host/sdhci-msm.c
++++ b/drivers/mmc/host/sdhci-msm.c
+@@ -5,6 +5,7 @@
+  * Copyright (c) 2013-2014, The Linux Foundation. All rights reserved.
+  */
+ 
++#include <linux/bitfield.h>
+ #include <linux/module.h>
+ #include <linux/delay.h>
+ #include <linux/mmc/mmc.h>
+@@ -281,6 +282,13 @@
+ /* Allowed CPU wake-up latency while the host is active (vendor DT: 44 us) */
+ #define SDHCI_MSM_CPU_LATENCY_US	44
+ 
++/*
++ * How often the command queue engine asks the card whether a queued task is
++ * ready, in 19.2 MHz clocks: 2.3 us. The reset value is 4096 clocks (213 us),
++ * longer than a whole 4K read.
++ */
++#define SDHCI_MSM_CQE_IDLE_TIMER	45
++
+ struct sdhci_msm_host {
+ 	struct platform_device *pdev;
+ 	void __iomem *core_mem;	/* MSM SDCC mapped address */
+@@ -2181,6 +2189,11 @@
+ 	struct sdhci_msm_host *msm_host = sdhci_pltfm_priv(pltfm_host);
+ 
+ 	sdhci_cqe_enable(mmc);
++
++	cqhci_writel(mmc->cqe_private,
++		     FIELD_PREP(CQHCI_SSC1_CBC_MASK, 1) |
++		     FIELD_PREP(CQHCI_SSC1_CIT_MASK, SDHCI_MSM_CQE_IDLE_TIMER),
++		     CQHCI_SSC1);
+ 	sdhci_msm_ice_enable(msm_host);
+ }
+ 
+-- 
+2.56.1

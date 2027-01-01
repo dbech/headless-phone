@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: sto0ka <86135501+sto0ka@users.noreply.github.com>
 Date: Wed, 23 Dec 2026 16:57:22 +0800
-Subject: [PATCH 9/14] drm/msm/dsi: support more than one DSC slice per packet
+Subject: [PATCH 9/16] drm/msm/dsi: support more than one DSC slice per packet
 
 The panels of the Redmi Pad SE expect both 600 pixel slices of a line in one
 packet. Let the panel driver ask for that; the default stays one.

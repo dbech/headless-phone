@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: sto0ka <86135501+sto0ka@users.noreply.github.com>
 Date: Wed, 23 Dec 2026 16:57:22 +0800
-Subject: [PATCH 10/14] drm/panel: add the Xiaomi Redmi Pad SE 11" panels
+Subject: [PATCH 10/16] drm/panel: add the Xiaomi Redmi Pad SE 11" panels
 
 1200x1920 DSC video mode at 90 Hz, two modules (Huaxing and BOE) around the
 FT8203. Only the Huaxing one has been tested. The register values are those

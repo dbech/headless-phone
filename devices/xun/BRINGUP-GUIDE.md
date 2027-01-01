@@ -31,7 +31,9 @@ Follow the phases in order. Keep `xun` experimental until all applicable checks 
   11. `0011-Input-add-FocalTech-FT8203-SPI-touchscreen-driver.patch` — Touchscreen driver.
   12. `0012-remoteproc-qcom-q6v5-do-not-log-repeated-handovers.patch` — Keeps harmless ADSP messages out of the log.
   13. `0013-arm64-dts-qcom-sm6225-xun-add-display-panel-and-touchscreen.patch` *(upstreamable)* — Panel and touchscreen nodes in `sm6225-xiaomi-xun.dts` (Huaxing), plus `sm6225-xiaomi-xun-boe.dts`.
-  14. `0014-arm64-dts-qcom-sm6225-xun-xiaomi-abl-compat.patch` *(downstream Xiaomi ABL only, always last)* — Adds a `/memory` placeholder that the boot shim fills with ABL's RAM map (4/6/8 GB), and the IDs and nodes ABL looks for in a `vendor_boot` DTB.
+  14. `0014-mmc-sdhci-msm-keep-CPUs-out-of-deep-idle-during-tran.patch` — Keeps the CPUs out of deep idle while the eMMC or microSD controller is active.
+  15. `0015-mmc-sdhci-msm-poll-queued-tasks-every-2.3-us.patch` — Asks the eMMC every 2.3 µs instead of every 213 µs whether a queued read is ready.
+  16. `0016-arm64-dts-qcom-sm6225-xun-xiaomi-abl-compat.patch` *(downstream Xiaomi ABL only, always last)* — Adds a `/memory` placeholder that the boot shim fills with ABL's RAM map (4/6/8 GB), and the IDs and nodes ABL looks for in a `vendor_boot` DTB.
 - **Boot shim:** [`devices/xun/shim/`](shim/start.S) — the "kernel" in `boot.img`; starts our kernel with our own DTB and ramdisk. See [README](README.md#boot-shim-and-ram-size).
 - **Panel variants:** `initramfs/build.sh xun` packs the Huaxing DTB; `PANEL=boe initramfs/build.sh xun` packs the BOE one (untested). See [README](README.md#panel-variants).
 - **Device overlay ([`devices/xun/overlay/`](overlay/)):** `xun-firmware` provides the touchscreen firmware from `odm` and, on Arch, the sensor files from `dsp` and `persist`, all read-only. It also holds the UCM2 profiles and udev rules, and disables suspend. See [README](README.md#device-overlay).

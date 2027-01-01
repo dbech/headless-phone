@@ -28,7 +28,7 @@ new file mode 100644
 index 0000000..cd4fc2e
 --- /dev/null
 +++ b/arch/arm64/boot/dts/qcom/sm6225-xiaomi-xun.dts
-@@ -0,0 +1,440 @@
+@@ -0,0 +1,441 @@
 +// SPDX-License-Identifier: (GPL-2.0-only OR BSD-3-Clause)
 +/*
 + * Device tree for Xiaomi Redmi Pad SE 11" (xun), Qualcomm SM6225 ("Khaje"),
@@ -338,6 +338,7 @@ index 0000000..cd4fc2e
 +	mmc-hs200-1_8v;
 +	mmc-hs400-1_8v;
 +	mmc-hs400-enhanced-strobe;
++	supports-cqe;
 +	status = "okay";
 +};
 +
