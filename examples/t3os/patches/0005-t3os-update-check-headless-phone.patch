@@ -7,9 +7,10 @@ When /etc/t3os/headless-phone-port.json is present:
   arm64-verified t3os release in `t3os info`, `t3os update`, `t3os update --notice`,
   and `t3os doctor` (failing closed if port metadata is corrupt or curl fails).
 - Emit safe headless-phone update instructions (origin-checked, clean-tree
-  subshell fetch + `--dry-run` preview separated from apply, withholding commands
-  when the remote pin cannot be verified) instead of upstream Ubuntu UPDATING.md
-  steps, and redirect `t3os guide update`.
+  subshell fetch + pin verification + `--dry-run` preview separated from
+  pin-verified apply, withholding commands when remote or installed versions
+  cannot be verified) instead of upstream Ubuntu UPDATING.md steps, and
+  redirect `t3os guide update`.
 
 diff --git a/bin/t3os-doctor b/bin/t3os-doctor
 index 2bf0447..7dc2017 100755
@@ -77,7 +78,7 @@ index 2bf0447..7dc2017 100755
          return WARN, f"{detail}, withdrawn or never released. The newest release is {name(release)}"
      if mine.get("commit") == release.get("commit") and not mine.get("modified"):
 diff --git a/stick/root/usr/local/bin/t3os b/stick/root/usr/local/bin/t3os
-index 67d018f..da677e7 100755
+index 67d018f..c00ab93 100755
 --- a/stick/root/usr/local/bin/t3os
 +++ b/stick/root/usr/local/bin/t3os
 @@ -31,6 +31,7 @@ import os
@@ -250,7 +251,7 @@ index 67d018f..da677e7 100755
          newest = newest_release()
          if not newest:
              raise Stop("GitHub did not answer, so there is no release to update to. Nothing was recorded.")
-@@ -668,7 +754,118 @@ def done_line(now: dict, start: dict) -> dict:
+@@ -668,7 +754,148 @@ def done_line(now: dict, start: dict) -> dict:
              "modified": bool(said.get("kept")), "from": {"version": now.get("version"), "commit": now.get("commit")}, **said}
  
  
@@ -279,7 +280,16 @@ index 67d018f..da677e7 100755
 +    return flags, legacy_missing
 +
 +
-+def port_fetch_and_preview(repo_url: str, setup_args: str) -> str:
++def port_pin_checks(newest: Release) -> str:
++    ver_line = shlex.quote(f'T3OS_UPSTREAM_VERSION="{newest.version}"')
++    sha_line = shlex.quote(f'T3OS_UPSTREAM_COMMIT="{newest.commit}"')
++    return (
++        f'    grep -Fxq {ver_line} "$cache/examples/t3os/VERSIONS.env" || {{ echo "Checkout pin version mismatch; re-run t3os update" >&2; exit 1; }}\n'
++        f'    grep -Fxq {sha_line} "$cache/examples/t3os/VERSIONS.env" || {{ echo "Checkout pin commit mismatch; re-run t3os update" >&2; exit 1; }}'
++    )
++
++
++def port_fetch_and_preview(repo_url: str, setup_args: str, newest: Release) -> str:
 +    q_url = shlex.quote(repo_url)
 +    q_git = shlex.quote(repo_url + ".git")
 +    return (
@@ -297,7 +307,19 @@ index 67d018f..da677e7 100755
 +        '      [ ! -e "$cache" ] && [ ! -L "$cache" ] || { echo "Non-git path exists at $cache; remove it first" >&2; exit 1; }\n'
 +        f'      git clone {q_url} "$cache"\n'
 +        "    fi\n"
++        f"{port_pin_checks(newest)}\n"
 +        f'    sudo bash "$cache/examples/t3os/setup.sh"{setup_args} --dry-run\n'
++        "  )"
++    )
++
++
++def port_apply_cmd(setup_args: str, newest: Release) -> str:
++    return (
++        "  (\n"
++        "    set -e\n"
++        "    cache=~/.cache/t3os/headless-phone\n"
++        f"{port_pin_checks(newest)}\n"
++        f'    sudo bash "$cache/examples/t3os/setup.sh"{setup_args}\n'
 +        "  )"
 +    )
 +
@@ -307,7 +329,6 @@ index 67d018f..da677e7 100755
 +    repo_url = f"https://github.com/{repo_slug}"
 +    flags, legacy_missing = port_setup_flags(cfg)
 +    setup_args = (" " + " ".join(shlex.quote(flag) for flag in flags)) if flags else ""
-+    setup_cmd = f"sudo bash ~/.cache/t3os/headless-phone/examples/t3os/setup.sh{setup_args}"
 +    legacy_note = (
 +        f"\nNote: {PORT_META} is from an older install and omits agents/firewall/tailscale preferences.\n"
 +        "Add --skip-agents, --skip-firewall, or --skip-tailscale if this device originally skipped them."
@@ -320,16 +341,28 @@ index 67d018f..da677e7 100755
 +Refusing to emit update commands until the remote pin can be verified against this device's installed version.
 +Check network access or inspect {repo_url}/blob/master/examples/t3os/VERSIONS.env, then re-run `t3os update`.""")
 +        return
-+    if number(newest.version) < number(now.get("version")):
++    installed_ver = str(now.get("version") or "").strip()
++    if not number(installed_ver):
++        tag_ver = str(cfg.get("upstream_tag") or "").strip().lstrip("v")
++        if re.fullmatch(r"\d{1,4}\.\d{1,4}\.\d{1,4}", tag_ver, re.ASCII):
++            installed_ver = tag_ver
++    if not number(installed_ver):
++        print(f"""
++This device runs the headless-phone arm64 port ({repo_url}), checked via {port_versions_url(cfg)}.
++Installed t3os version is unknown ({HISTORY} is missing or unreadable and {PORT_META} has no valid upstream_tag).
++Refusing to emit update commands until the installed version is verified against {repo_slug}'s pin ({newest.version}).""")
++        return
++    if number(newest.version) < number(installed_ver):
 +        prune_guides(newest, keep_older=True)
 +        print(f"""
 +This device runs the headless-phone arm64 port ({repo_url}), checked via {port_versions_url(cfg)}.
-+Installed version {now.get('version')} is newer than {repo_slug}'s current pin ({newest.version}) — this release
++Installed version {installed_ver} is newer than {repo_slug}'s current pin ({newest.version}) — this release
 +was withdrawn or installed from a development branch.
 +Do NOT run setup.sh against origin/master without explicit downgrade approval from your user.
 +Review {repo_url}/commits/master/examples/t3os before deciding.""")
 +        return
-+    if newest and newest.commit == now.get("commit") and not start:
++    installed_commit = str(now.get("commit") or cfg.get("upstream_commit") or "").strip()
++    if newest.commit == installed_commit and not start:
 +        prune_guides(newest, keep_older=True)
 +        print(f"""
 +This device uses the headless-phone arm64 port ({repo_url}).
@@ -337,16 +370,14 @@ index 67d018f..da677e7 100755
 +{repo_url}/commits/master/examples/t3os first.{legacy_note}
 +
 +Fetch the latest headless-phone repo and preview the plan:
-+{port_fetch_and_preview(repo_url, setup_args)}
++{port_fetch_and_preview(repo_url, setup_args, newest)}
 +
 +Only after the preview succeeds and your user approves, apply the recipe refresh:
-+  {setup_cmd}""")
++{port_apply_cmd(setup_args, newest)}""")
 +        return
-+    old_ver = str(now.get("version") or "").strip()
 +    diff_line = ""
-+    if newest and re.fullmatch(r"\d{1,4}\.\d{1,4}\.\d{1,4}", old_ver, re.ASCII) and old_ver != newest.version:
-+        diff_line = f"\n  - Upstream t3os diff:  https://github.com/pingdotgg/t3os/compare/v{old_ver}...v{newest.version}"
-+    approve_target = f" to {newest.version}" if newest else ""
++    if re.fullmatch(r"\d{1,4}\.\d{1,4}\.\d{1,4}", installed_ver, re.ASCII) and installed_ver != newest.version:
++        diff_line = f"\n  - Upstream t3os diff:  https://github.com/pingdotgg/t3os/compare/v{installed_ver}...v{newest.version}"
 +    print(f"""
 +This device runs the headless-phone arm64 port ({repo_url}), checked via {port_versions_url(cfg)}.
 +Do NOT copy raw files from pingdotgg/t3os or follow Ubuntu-only UPDATING.md steps — doing so overwrites
@@ -356,12 +387,12 @@ index 67d018f..da677e7 100755
 +  - Port recipe history: {repo_url}/commits/master/examples/t3os{diff_line}{legacy_note}
 +
 +Fetch the latest headless-phone repo and preview the plan:
-+{port_fetch_and_preview(repo_url, setup_args)}
++{port_fetch_and_preview(repo_url, setup_args, newest)}
 +
-+Do not apply the update before the preview succeeds and your user says yes{approve_target}.
++Do not apply the update before the preview succeeds and your user says yes to {newest.version}.
 +After your user approves, run (idempotent — verifies the pinned t3os tarball SHA-256, applies all MIT
 +arm64 patches, updates packages/configs/services, and records the update in {HISTORY}):
-+  {setup_cmd}""")
++{port_apply_cmd(setup_args, newest)}""")
 +
 +
  def show_update(entries: List[dict]) -> None:
@@ -369,7 +400,7 @@ index 67d018f..da677e7 100755
      now, newest = (entries[-1] if entries else {}), newest_release()
      start = open_start(entries)
      print(f"{test_note()}This PC runs {label(now)}. {compare(now, newest).replace('See what changed: t3os update', '').strip()}")
-@@ -677,6 +874,8 @@ def show_update(entries: List[dict]) -> None:
+@@ -677,6 +904,8 @@ def show_update(entries: List[dict]) -> None:
          print(f"UNFINISHED UPDATE to {label(entry.get('target') or {})}, started {entry.get('time')} by {entry.get('by')}.")
      if tried:  # without the reason of a stop: it can have private text, and people post this output
          print(f"Files from it can be on this PC. The end of {HISTORY} says what was done.")
