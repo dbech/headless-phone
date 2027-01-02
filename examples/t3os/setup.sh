@@ -661,6 +661,7 @@ uninstall_t3os() {
     /etc/security/limits.d/90-t3os.conf \
     /etc/systemd/user.conf.d/90-t3os.conf \
     /etc/tmpfiles.d/t3os-spaces.conf \
+    /etc/tmpfiles.d/t3os-terminals.conf \
     /etc/sysctl.d/95-t3os-headless.conf \
     /etc/systemd/system/t3os-firewall.service \
     /etc/systemd/system/net-watchdog.service \
@@ -673,6 +674,21 @@ uninstall_t3os() {
     /etc/systemd/user/t3os-update-agents.timer \
     /etc/systemd/user/t3os-space-.slice.d \
     /usr/share/glib-2.0/schemas/90_t3os.gschema.override
+
+  if [[ "${DRY_RUN}" == "1" ]]; then
+    printf '[dry-run] remove recipe-created terminfo aliases recorded in %s\n' "${MANIFEST_FILE}"
+  elif [[ -f "${MANIFEST_FILE}" ]]; then
+    while IFS= read -r line; do
+      if [[ "${line}" == TERMINFO_ALIAS:* ]]; then
+        local rest="${line#TERMINFO_ALIAS:}"
+        local alias_path="${rest%%:*}"
+        local target_path="${rest#*:}"
+        if [[ -L "${alias_path}" && "$(readlink "${alias_path}" || true)" == "${target_path}" ]]; then
+          rm -f "${alias_path}"
+        fi
+      fi
+    done < "${MANIFEST_FILE}"
+  fi
 
   # 5. Unmask ONLY sleep targets that this recipe masked
   if [[ "${DRY_RUN}" == "1" ]]; then
@@ -953,6 +969,30 @@ deploy_t3os_files() {
     install -m 0644 "${root}/etc/security/limits.d/90-t3os.conf" /etc/security/limits.d/90-t3os.conf
     install -m 0644 "${root}/etc/systemd/user.conf.d/90-t3os.conf" /etc/systemd/user.conf.d/90-t3os.conf
     install -m 0644 "${root}/etc/tmpfiles.d/t3os-spaces.conf" /etc/tmpfiles.d/t3os-spaces.conf
+    if [[ -f "${root}/etc/tmpfiles.d/t3os-terminals.conf" ]]; then
+      local tmp_term="${WORK_DIR}/t3os-terminals.conf"
+      : > "${tmp_term}"
+      local tline
+      while IFS= read -r tline || [[ -n "${tline}" ]]; do
+        if [[ "${tline}" =~ ^L[[:space:]]+([^[:space:]]+)[[:space:]]+-[[:space:]]+-[[:space:]]+-[[:space:]]+-[[:space:]]+([^[:space:]]+)$ ]]; then
+          if [[ "${DISTRO}" == "arch" && "${BASH_REMATCH[1]}" == "/usr/share/terminfo/x/xterm-kitty" ]]; then
+            continue
+          fi
+          if [[ -f "${BASH_REMATCH[2]}" ]]; then
+            printf '%s\n' "${tline}" >> "${tmp_term}"
+          else
+            warn "skipping terminfo alias ${BASH_REMATCH[1]}: target ${BASH_REMATCH[2]} not found"
+          fi
+        else
+          printf '%s\n' "${tline}" >> "${tmp_term}"
+        fi
+      done < "${root}/etc/tmpfiles.d/t3os-terminals.conf"
+      if grep -q '^L[[:space:]]' "${tmp_term}"; then
+        install -m 0644 "${tmp_term}" /etc/tmpfiles.d/t3os-terminals.conf
+      else
+        rm -f /etc/tmpfiles.d/t3os-terminals.conf
+      fi
+    fi
     if [[ "${DISTRO}" == "debian" && -f "${root}/etc/apt/apt.conf.d/55t3os-lock" ]]; then
       install_tracked_file 0644 "${root}/etc/apt/apt.conf.d/55t3os-lock" /etc/apt/apt.conf.d/55t3os-lock
     fi
@@ -1229,9 +1269,33 @@ configure_system_services() {
   fi
 
   run systemctl daemon-reload
-  if [[ "${DRY_RUN}" == "0" ]]; then
+  if [[ "${DRY_RUN}" == "1" ]]; then
+    printf '[dry-run] apply /etc/tmpfiles.d/t3os-spaces.conf and /etc/tmpfiles.d/t3os-terminals.conf\n'
+  else
     sysctl --system >/dev/null 2>&1 || true
     systemd-tmpfiles --create /etc/tmpfiles.d/t3os-spaces.conf >/dev/null 2>&1 || true
+    if [[ -f /etc/tmpfiles.d/t3os-terminals.conf ]]; then
+      local -a pending_aliases=()
+      local tline
+      while IFS= read -r tline || [[ -n "${tline}" ]]; do
+        if [[ "${tline}" =~ ^L[[:space:]]+([^[:space:]]+)[[:space:]]+-[[:space:]]+-[[:space:]]+-[[:space:]]+-[[:space:]]+([^[:space:]]+)$ ]]; then
+          if [[ ! -e "${BASH_REMATCH[1]}" && ! -L "${BASH_REMATCH[1]}" ]]; then
+            pending_aliases+=("${BASH_REMATCH[1]}:${BASH_REMATCH[2]}")
+          fi
+        fi
+      done < /etc/tmpfiles.d/t3os-terminals.conf
+      if ! systemd-tmpfiles --create /etc/tmpfiles.d/t3os-terminals.conf; then
+        warn "failed to apply /etc/tmpfiles.d/t3os-terminals.conf"
+      fi
+      local entry alias_path target_path
+      for entry in "${pending_aliases[@]}"; do
+        alias_path="${entry%%:*}"
+        target_path="${entry#*:}"
+        if [[ -L "${alias_path}" && "$(readlink "${alias_path}" || true)" == "${target_path}" ]]; then
+          manifest_record "TERMINFO_ALIAS:${alias_path}:${target_path}"
+        fi
+      done
+    fi
   fi
 
   if [[ "${SKIP_FIREWALL}" == "0" ]]; then

@@ -299,6 +299,7 @@ REQUIRED_UPSTREAM_FILES: tuple[str, ...] = (
     "stick/root/etc/security/limits.d/90-t3os.conf",
     "stick/root/etc/systemd/user.conf.d/90-t3os.conf",
     "stick/root/etc/tmpfiles.d/t3os-spaces.conf",
+    "stick/root/etc/tmpfiles.d/t3os-terminals.conf",
     "stick/root/etc/tmux.conf",
     "stick/root/usr/local/share/dbus-1/services/org.freedesktop.portal.Desktop.service",
     "stick/root/etc/systemd/user/t3os-display.service",
