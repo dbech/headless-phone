@@ -1,0 +1,411 @@
+SPDX-License-Identifier: MIT
+From: headless-phone contributors
+Subject: [PATCH 5/5] t3os CLI & doctor: check headless-phone repo and emit port update instructions
+
+When /etc/t3os/headless-phone-port.json is present:
+- Check dbech/headless-phone's examples/t3os/VERSIONS.env for the newest
+  arm64-verified t3os release in `t3os info`, `t3os update`, `t3os update --notice`,
+  and `t3os doctor` (failing closed if port metadata is corrupt or curl fails).
+- Emit safe headless-phone update instructions (origin-checked, clean-tree
+  subshell fetch + pin verification + `--dry-run` preview separated from
+  pin-verified apply, withholding commands when remote or installed versions
+  cannot be verified) instead of upstream Ubuntu UPDATING.md steps, and
+  redirect `t3os guide update`.
+
+diff --git a/bin/t3os-doctor b/bin/t3os-doctor
+index 2bf0447..7dc2017 100755
+--- a/bin/t3os-doctor
++++ b/bin/t3os-doctor
+@@ -972,11 +972,50 @@ def manifest_version(box: Box) -> Result:
+     """What this box runs, against the newest release."""
+     if not MANIFEST.is_file():
+         return SKIP, "no t3os manifest"
++    port_meta = Path(os.environ.get("T3OS_PORT_META", "/etc/t3os/headless-phone-port.json"))
++    if port_meta.exists() or port_meta.is_symlink():
++        try:
++            doc = json.loads(port_meta.read_text(encoding="utf-8"))
++        except (OSError, ValueError):
++            return WARN, f"{port_meta} is unreadable or invalid; refusing upstream version check"
++        if not isinstance(doc, dict) or doc.get("port") != "headless-phone-t3os-unofficial":
++            return WARN, f"{port_meta} is not valid headless-phone port metadata; refusing upstream version check"
++        raw = str(doc.get("port_repo") or "").strip()
++        owner, sep, name = raw.partition("/")
++        valid = bool(
++            sep
++            and "/" not in name
++            and re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?", owner, re.ASCII)
++            and re.fullmatch(r"[A-Za-z0-9._-]+", name, re.ASCII)
++            and name not in (".", "..")
++            and not name.startswith("-")
++        )
++        port_repo = raw if valid else "dbech/headless-phone"
++        url = os.environ.get("T3OS_PORT_VERSIONS_URL", "").strip() or (
++            f"https://raw.githubusercontent.com/{port_repo}/master/examples/t3os/VERSIONS.env"
++        )
++        https = [] if url.startswith("http://") else ["--proto", "=https", "--proto-redir", "=https"]
++        rc, raw_env, _ = run(["curl", "-q", "-fsSL", "-m", "8", "--max-filesize", "1048576", *https, "--", url])
++        newest = ""
++        if rc == 0:
++            vals = {}
++            for line in raw_env.splitlines():
++                m = re.fullmatch(r'([A-Z0-9_]+)="([^"\r\n]*)"', line.strip(), re.ASCII)
++                if m:
++                    vals[m.group(1)] = m.group(2)
++            ver = vals.get("T3OS_UPSTREAM_VERSION", "")
++            commit = vals.get("T3OS_UPSTREAM_COMMIT", "")
++            stage = vals.get("T3OS_UPSTREAM_STAGE", "alpha")
++            if (re.fullmatch(r"\d{1,4}\.\d{1,4}\.\d{1,4}", ver, re.ASCII)
++                    and re.fullmatch(r"[0-9a-f]{40}", commit, re.ASCII)
++                    and re.fullmatch(r"[a-z]{0,16}", stage, re.ASCII)):
++                newest = f"version={ver}\nstage={stage}\ncommit={commit}\n"
++        return version_status(read(HISTORY), newest, releases_url=f"https://github.com/{port_repo} (run: t3os update)")
+     _, newest, _ = run(["curl", "-fsSL", "-m", "8", RELEASES + "/latest/download/VERSION"])
+     return version_status(read(HISTORY), newest)
+ 
+ 
+-def version_status(history: str, newest: str) -> Result:
++def version_status(history: str, newest: str, releases_url: str = RELEASES) -> Result:
+     """history is history.jsonl, newest is the VERSION file of the newest release."""
+     lines = []
+     for text in history.splitlines():
+@@ -1000,7 +1039,7 @@ def version_status(history: str, newest: str) -> Result:
+     if not release.get("version"):
+         return SKIP, f"{detail}, cannot read the newest release"
+     if number(mine.get("version")) < number(release["version"]):
+-        return WARN, f"{detail}, and {release['version']} is out: {RELEASES}"
++        return WARN, f"{detail}, and {release['version']} is out: {releases_url}"
+     if number(mine.get("version")) > number(release["version"]):
+         return WARN, f"{detail}, withdrawn or never released. The newest release is {name(release)}"
+     if mine.get("commit") == release.get("commit") and not mine.get("modified"):
+diff --git a/stick/root/usr/local/bin/t3os b/stick/root/usr/local/bin/t3os
+index 67d018f..c00ab93 100755
+--- a/stick/root/usr/local/bin/t3os
++++ b/stick/root/usr/local/bin/t3os
+@@ -31,6 +31,7 @@ import os
+ import pwd
+ import re
+ import secrets
++import shlex
+ import signal
+ import socket
+ import subprocess
+@@ -48,6 +49,11 @@ INGEST = "https://ingest.t3.codes/v2/events"
+ RELEASES = os.environ.get("T3OS_RELEASES_URL", GITHUB).rstrip("/")
+ INTAKE = os.environ.get("T3OS_FEEDBACK_URL", INGEST)
+ REPO = re.sub(r"/releases$", "", RELEASES)
++PORT_META = Path(os.environ.get("T3OS_PORT_META", "/etc/t3os/headless-phone-port.json"))
++PORT_SETTINGS = Path(os.environ.get("T3OS_SETTINGS", "/etc/t3os/settings"))
++PORT_DEFAULT_REPO = "dbech/headless-phone"
++PORT_VERSIONS_URL = os.environ.get("T3OS_PORT_VERSIONS_URL", "").strip()
++_PORT_CORRUPT = object()
+ 
+ HISTORY = Path("/var/lib/t3os/history.jsonl")  # the installer writes the first line
+ RELEASE_TEXT = Path("/usr/local/lib/t3os/release")
+@@ -74,7 +80,7 @@ def curl(url: str, seconds: int, *args: str, data: Optional[bytes] = None) -> Tu
+     https = [] if url.startswith("http://") else ["--proto", "=https", "--proto-redir", "=https"]
+     done = subprocess.run(
+         ["curl", "-q", "-sSL", "-m", str(seconds), "--max-filesize", "20M", "-A", "t3os", "-w", "\n%{http_code}",
+-         *https, *args, url], input=data, stdin=subprocess.DEVNULL if data is None else None,
++         *https, *args, "--", url], input=data, stdin=subprocess.DEVNULL if data is None else None,
+         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+     body, _, status = done.stdout.rpartition(b"\n")
+     return (int(status) if done.returncode == 0 and status.isdigit() else 0), body
+@@ -105,8 +111,79 @@ def number(version: Optional[str]) -> Tuple[int, ...]:
+     return tuple(int(n) for n in version.split(".")) if version and re.fullmatch(r"\d+(\.\d+)*", version) else ()
+ 
+ 
++def valid_port_repo(raw: str) -> bool:
++    owner, sep, name = raw.partition("/")
++    return bool(
++        sep
++        and "/" not in name
++        and re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?", owner, re.ASCII)
++        and re.fullmatch(r"[A-Za-z0-9._-]+", name, re.ASCII)
++        and name not in (".", "..")
++        and not name.startswith("-")
++    )
++
++
++def port_config(strict: bool = False):
++    """Return headless-phone port metadata when installed by examples/t3os/setup.sh."""
++    if not PORT_META.exists() and not PORT_META.is_symlink():
++        return None
++    try:
++        doc = json.loads(PORT_META.read_text(encoding="utf-8"))
++    except (OSError, ValueError) as error:
++        if strict:
++            raise Stop(
++                f"{PORT_META} could not be read ({error}); refusing to fall back to upstream Ubuntu update instructions."
++            )
++        return _PORT_CORRUPT
++    if not isinstance(doc, dict) or doc.get("port") != "headless-phone-t3os-unofficial":
++        if strict:
++            raise Stop(
++                f"{PORT_META} is not valid headless-phone port metadata; refusing to fall back to upstream Ubuntu update instructions."
++            )
++        return _PORT_CORRUPT
++    return doc
++
++
++def port_repo(cfg: dict) -> str:
++    raw = str(cfg.get("port_repo") or "").strip()
++    return raw if valid_port_repo(raw) else PORT_DEFAULT_REPO
++
++
++def port_versions_url(cfg: dict) -> str:
++    if PORT_VERSIONS_URL:
++        return PORT_VERSIONS_URL
++    return f"https://raw.githubusercontent.com/{port_repo(cfg)}/master/examples/t3os/VERSIONS.env"
++
++
++def parse_port_versions(text: str) -> Optional[Release]:
++    """Parse examples/t3os/VERSIONS.env from headless-phone strictly."""
++    vals = {}
++    for raw in text.splitlines():
++        match = re.fullmatch(r'([A-Z0-9_]+)="([^"\r\n]*)"', raw.strip(), re.ASCII)
++        if match:
++            vals[match.group(1)] = match.group(2)
++    version = vals.get("T3OS_UPSTREAM_VERSION", "")
++    commit = vals.get("T3OS_UPSTREAM_COMMIT", "")
++    stage = vals.get("T3OS_UPSTREAM_STAGE", "alpha")
++    if (re.fullmatch(r"\d{1,4}\.\d{1,4}\.\d{1,4}", version, re.ASCII)
++            and re.fullmatch(r"[0-9a-f]{40}", commit, re.ASCII)
++            and re.fullmatch(r"[a-z]{0,16}", stage, re.ASCII)):
++        return Release(version, stage, commit)
++    return None
++
++
++def same_release(left: Optional[Release], right: Optional[Release]) -> bool:
++    return bool(left and right and left.version == right.version and left.commit == right.commit)
++
++
+ def newest_release() -> Optional[Release]:
+     """None when GitHub does not answer in 3 seconds. A withdrawn release is not the newest."""
++    cfg = port_config(strict=False)
++    if cfg is _PORT_CORRUPT:
++        return None
++    if cfg is not None:
++        status, body = curl(port_versions_url(cfg), 3)
++        return parse_port_versions(body.decode(errors="replace")) if status == 200 else None
+     status, body = curl(f"{RELEASES}/latest/download/VERSION", 3)
+     return parse_version(body.decode(errors="replace")) if status == 200 else None
+ 
+@@ -156,8 +233,8 @@ def newest_copy(newest: Optional[Release]) -> Tuple[Copy, str]:
+     note = "GitHub did not answer, so this may be old. "
+     if newest:
+         path = newest.archive()
+-        current = installed if installed.release == newest else tarball(path)
+-        if current.release != newest:
++        current = installed if same_release(installed.release, newest) else tarball(path)
++        if not same_release(current.release, newest):
+             part = path.with_suffix(f".{os.getpid()}")
+             status, body = curl(f"{RELEASES}/download/v{newest.version}/t3os.tar.gz", 20)
+             note = f"The file of release {newest.version} did not download. "
+@@ -165,7 +242,7 @@ def newest_copy(newest: Optional[Release]) -> Tuple[Copy, str]:
+                 try:
+                     CACHE.mkdir(parents=True, exist_ok=True)
+                     part.write_bytes(body)
+-                    if tarball(part).release == newest:
++                    if same_release(tarball(part).release, newest):
+                         part.replace(path)
+                         current = tarball(path)
+                     else:
+@@ -175,8 +252,8 @@ def newest_copy(newest: Optional[Release]) -> Tuple[Copy, str]:
+                     with contextlib.suppress(OSError):
+                         part.unlink()
+                     note = f"The file of release {newest.version} could not be saved: {error.strerror}. "
+-        prune_guides(newest, keep_older=current.release != newest)
+-        if current.release == newest:
++        prune_guides(newest, keep_older=not same_release(current.release, newest))
++        if same_release(current.release, newest):
+             return current, ""
+     # Check again: a withdrawn release stays in a cache that cannot be written.
+     saved = [copy for copy in map(tarball, CACHE.glob("t3os-*.tar.gz")) if copy.release
+@@ -255,6 +332,8 @@ def hardware() -> str:
+ 
+ def test_note() -> str:
+     changed = [url for url, normal in ((RELEASES, GITHUB), (INTAKE, INGEST)) if url != normal]
++    if PORT_VERSIONS_URL:
++        changed.append(PORT_VERSIONS_URL)
+     return f"TEST: this uses {' and '.join(changed)}, not the real t3os project.\n" if changed else ""
+ 
+ 
+@@ -337,6 +416,12 @@ def topics(copy: Copy) -> List[Tuple[str, str, str]]:
+ 
+ 
+ def guide(args: argparse.Namespace) -> None:
++    if args.topic == "update":
++        cfg = port_config(strict=True)
++        if cfg is not None:
++            print(f"{test_note()}This device runs the headless-phone arm64 port (https://github.com/{port_repo(cfg)}).\n"
++                  "Do not follow upstream Ubuntu UPDATING.md steps. Run `t3os update` for headless-phone update instructions.")
++            return
+     copy, note = newest_copy(newest_release())
+     known = topics(copy)
+     if not known:
+@@ -621,6 +706,7 @@ def update(args: argparse.Namespace) -> None:
+             raise Stop("Name the release that your user does not want: t3os update declined <version>")
+         line.update(kind="update-declined", target={"version": args.text})
+     elif args.action == "start":
++        port_config(strict=True)
+         newest = newest_release()
+         if not newest:
+             raise Stop("GitHub did not answer, so there is no release to update to. Nothing was recorded.")
+@@ -668,7 +754,148 @@ def done_line(now: dict, start: dict) -> dict:
+             "modified": bool(said.get("kept")), "from": {"version": now.get("version"), "commit": now.get("commit")}, **said}
+ 
+ 
++def port_setup_flags(cfg: dict) -> Tuple[List[str], bool]:
++    flags: List[str] = []
++    user = str(cfg.get("user") or "").strip()
++    if re.fullmatch(r"[a-z_][a-z0-9_-]{0,31}", user, re.ASCII):
++        flags += ["--user", user]
++    mem = str(cfg.get("space_memory_max") or "").strip()
++    if re.fullmatch(r"[0-9]+[MG]", mem, re.ASCII):
++        flags += ["--space-memory", mem]
++    if cfg.get("desktop_enabled") is False:
++        flags.append("--skip-desktop")
++    if cfg.get("agents_enabled") is False:
++        flags.append("--skip-agents")
++    if cfg.get("firewall_enabled") is False:
++        flags.append("--skip-firewall")
++    if cfg.get("tailscale_enabled") is False:
++        flags.append("--skip-tailscale")
++    channel = str(cfg.get("t3_channel") or "").strip()
++    if not channel:
++        channel = first_line(str(PORT_SETTINGS), r"^T3CODE_CHANNEL=([^\s#]+)").strip()
++    if channel and channel != "stable" and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", channel, re.ASCII):
++        flags += ["--t3-channel", channel]
++    legacy_missing = any(k not in cfg for k in ("agents_enabled", "firewall_enabled", "tailscale_enabled"))
++    return flags, legacy_missing
++
++
++def port_pin_checks(newest: Release) -> str:
++    ver_line = shlex.quote(f'T3OS_UPSTREAM_VERSION="{newest.version}"')
++    sha_line = shlex.quote(f'T3OS_UPSTREAM_COMMIT="{newest.commit}"')
++    return (
++        f'    grep -Fxq {ver_line} "$cache/examples/t3os/VERSIONS.env" || {{ echo "Checkout pin version mismatch; re-run t3os update" >&2; exit 1; }}\n'
++        f'    grep -Fxq {sha_line} "$cache/examples/t3os/VERSIONS.env" || {{ echo "Checkout pin commit mismatch; re-run t3os update" >&2; exit 1; }}'
++    )
++
++
++def port_fetch_and_preview(repo_url: str, setup_args: str, newest: Release) -> str:
++    q_url = shlex.quote(repo_url)
++    q_git = shlex.quote(repo_url + ".git")
++    return (
++        "  (\n"
++        "    set -e\n"
++        "    cache=~/.cache/t3os/headless-phone\n"
++        '    if [ -d "$cache/.git" ]; then\n'
++        '      origin="$(git -C "$cache" remote get-url origin)"\n'
++        f'      [ "$origin" = {q_url} ] || [ "$origin" = {q_git} ] || {{ echo "Unexpected origin in $cache; remove it first" >&2; exit 1; }}\n'
++        '      status="$(git -C "$cache" status --porcelain --untracked-files=all)"\n'
++        '      [ -z "$status" ] || { echo "Dirty tree in $cache; clean or remove it first" >&2; exit 1; }\n'
++        '      git -C "$cache" fetch --prune origin\n'
++        '      git -C "$cache" checkout --detach origin/master\n'
++        "    else\n"
++        '      [ ! -e "$cache" ] && [ ! -L "$cache" ] || { echo "Non-git path exists at $cache; remove it first" >&2; exit 1; }\n'
++        f'      git clone {q_url} "$cache"\n'
++        "    fi\n"
++        f"{port_pin_checks(newest)}\n"
++        f'    sudo bash "$cache/examples/t3os/setup.sh"{setup_args} --dry-run\n'
++        "  )"
++    )
++
++
++def port_apply_cmd(setup_args: str, newest: Release) -> str:
++    return (
++        "  (\n"
++        "    set -e\n"
++        "    cache=~/.cache/t3os/headless-phone\n"
++        f"{port_pin_checks(newest)}\n"
++        f'    sudo bash "$cache/examples/t3os/setup.sh"{setup_args}\n'
++        "  )"
++    )
++
++
++def show_port_update(cfg: dict, now: dict, newest: Optional[Release], start: Optional[dict]) -> None:
++    repo_slug = port_repo(cfg)
++    repo_url = f"https://github.com/{repo_slug}"
++    flags, legacy_missing = port_setup_flags(cfg)
++    setup_args = (" " + " ".join(shlex.quote(flag) for flag in flags)) if flags else ""
++    legacy_note = (
++        f"\nNote: {PORT_META} is from an older install and omits agents/firewall/tailscale preferences.\n"
++        "Add --skip-agents, --skip-firewall, or --skip-tailscale if this device originally skipped them."
++        if legacy_missing else ""
++    )
++    if newest is None:
++        print(f"""
++This device runs the headless-phone arm64 port ({repo_url}).
++Could not read a valid t3os pin from {port_versions_url(cfg)}.
++Refusing to emit update commands until the remote pin can be verified against this device's installed version.
++Check network access or inspect {repo_url}/blob/master/examples/t3os/VERSIONS.env, then re-run `t3os update`.""")
++        return
++    installed_ver = str(now.get("version") or "").strip()
++    if not number(installed_ver):
++        tag_ver = str(cfg.get("upstream_tag") or "").strip().lstrip("v")
++        if re.fullmatch(r"\d{1,4}\.\d{1,4}\.\d{1,4}", tag_ver, re.ASCII):
++            installed_ver = tag_ver
++    if not number(installed_ver):
++        print(f"""
++This device runs the headless-phone arm64 port ({repo_url}), checked via {port_versions_url(cfg)}.
++Installed t3os version is unknown ({HISTORY} is missing or unreadable and {PORT_META} has no valid upstream_tag).
++Refusing to emit update commands until the installed version is verified against {repo_slug}'s pin ({newest.version}).""")
++        return
++    if number(newest.version) < number(installed_ver):
++        prune_guides(newest, keep_older=True)
++        print(f"""
++This device runs the headless-phone arm64 port ({repo_url}), checked via {port_versions_url(cfg)}.
++Installed version {installed_ver} is newer than {repo_slug}'s current pin ({newest.version}) — this release
++was withdrawn or installed from a development branch.
++Do NOT run setup.sh against origin/master without explicit downgrade approval from your user.
++Review {repo_url}/commits/master/examples/t3os before deciding.""")
++        return
++    installed_commit = str(now.get("commit") or cfg.get("upstream_commit") or "").strip()
++    if newest.commit == installed_commit and not start:
++        prune_guides(newest, keep_older=True)
++        print(f"""
++This device uses the headless-phone arm64 port ({repo_url}).
++Already on the latest headless-phone-verified t3os release. To pull recipe-only fixes from {repo_slug}, review
++{repo_url}/commits/master/examples/t3os first.{legacy_note}
++
++Fetch the latest headless-phone repo and preview the plan:
++{port_fetch_and_preview(repo_url, setup_args, newest)}
++
++Only after the preview succeeds and your user approves, apply the recipe refresh:
++{port_apply_cmd(setup_args, newest)}""")
++        return
++    diff_line = ""
++    if re.fullmatch(r"\d{1,4}\.\d{1,4}\.\d{1,4}", installed_ver, re.ASCII) and installed_ver != newest.version:
++        diff_line = f"\n  - Upstream t3os diff:  https://github.com/pingdotgg/t3os/compare/v{installed_ver}...v{newest.version}"
++    print(f"""
++This device runs the headless-phone arm64 port ({repo_url}), checked via {port_versions_url(cfg)}.
++Do NOT copy raw files from pingdotgg/t3os or follow Ubuntu-only UPDATING.md steps — doing so overwrites
++arm64/multi-distro patches and phone configs.
++
++Review changes first:
++  - Port recipe history: {repo_url}/commits/master/examples/t3os{diff_line}{legacy_note}
++
++Fetch the latest headless-phone repo and preview the plan:
++{port_fetch_and_preview(repo_url, setup_args, newest)}
++
++Do not apply the update before the preview succeeds and your user says yes to {newest.version}.
++After your user approves, run (idempotent — verifies the pinned t3os tarball SHA-256, applies all MIT
++arm64 patches, updates packages/configs/services, and records the update in {HISTORY}):
++{port_apply_cmd(setup_args, newest)}""")
++
++
+ def show_update(entries: List[dict]) -> None:
++    cfg = port_config(strict=True)
+     now, newest = (entries[-1] if entries else {}), newest_release()
+     start = open_start(entries)
+     print(f"{test_note()}This PC runs {label(now)}. {compare(now, newest).replace('See what changed: t3os update', '').strip()}")
+@@ -677,6 +904,8 @@ def show_update(entries: List[dict]) -> None:
+         print(f"UNFINISHED UPDATE to {label(entry.get('target') or {})}, started {entry.get('time')} by {entry.get('by')}.")
+     if tried:  # without the reason of a stop: it can have private text, and people post this output
+         print(f"Files from it can be on this PC. The end of {HISTORY} says what was done.")
++    if cfg is not None:
++        return show_port_update(cfg, now, newest, start)
+     if newest and ((newest.commit == now.get("commit") and not start)
+                    or number(newest.version) < number(now.get("version"))):
+         # A release can have been withdrawn even when there is nothing to install.

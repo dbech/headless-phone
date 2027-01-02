@@ -280,6 +280,7 @@ def _safe_extract_tarball(tarball: pathlib.Path, dest: pathlib.Path) -> pathlib.
 
 # Source files and directories required by examples/t3os/setup.sh inside the patched upstream tree.
 REQUIRED_UPSTREAM_FILES: tuple[str, ...] = (
+    "bin/t3os-doctor",
     "stick/install-linux-user.sh",
     "stick/root/usr/local/bin/t3os",
     "stick/root/usr/local/bin/t3os-space",
