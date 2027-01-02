@@ -125,6 +125,8 @@ class TestT3osSetup(unittest.TestCase):
         self.assertIn("t3os-doctor", out)
         self.assertIn("MemoryMax=4G", out)
         self.assertIn("T3OS_INSTALL_PING=0", out)
+        self.assertIn('"port_repo": "dbech/headless-phone"', out)
+        self.assertIn("run `t3os update` and follow its `dbech/headless-phone`", out)
         self.assertNotIn("kernel.panic_on_oops", out)
         self.assertIn("enable --now t3os-firewall.service", out)
         self.assertIn("enable --now net-watchdog.timer", out)
