@@ -12,7 +12,7 @@ Subject: [PATCH 3/4] net-watchdog: support NetworkManager and skip AP/offline ph
   uplinks that lose their DHCP default route.
 
 diff --git a/stick/root/usr/local/sbin/net-watchdog b/stick/root/usr/local/sbin/net-watchdog
-index 7485dc6..1d9097f 100755
+index bdf95da..94d1777 100755
 --- a/stick/root/usr/local/sbin/net-watchdog
 +++ b/stick/root/usr/local/sbin/net-watchdog
 @@ -1,9 +1,72 @@
@@ -95,7 +95,7 @@ index 7485dc6..1d9097f 100755
    # NeedsLogin is a box built without a Tailscale key. NeedsMachineAuth waits for an
    # admin of the tailnet, and Stopped is `tailscale down`. A restart helps none of them.
 +  command -v tailscale >/dev/null 2>&1 || exit 0
-   tailscale status --json 2>/dev/null | grep -Eq '"BackendState": "(Running|NeedsLogin|NeedsMachineAuth|Stopped)"' ||
+   timeout 10 tailscale status --json 2>/dev/null | grep -Eq '"BackendState": "(Running|NeedsLogin|NeedsMachineAuth|Stopped)"' ||
      restart_tailscale
    exit 0
  fi

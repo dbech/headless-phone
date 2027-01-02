@@ -634,6 +634,7 @@ uninstall_t3os() {
     /usr/local/bin/t3os-doctor \
     /usr/local/sbin/net-watchdog \
     /usr/local/share/applications/t3os-chrome.desktop \
+    /etc/apt/apt.conf.d/55t3os-lock \
     /etc/security/limits.d/90-t3os.conf \
     /etc/systemd/user.conf.d/90-t3os.conf \
     /etc/tmpfiles.d/t3os-spaces.conf \
@@ -929,6 +930,10 @@ deploy_t3os_files() {
     install -m 0644 "${root}/etc/security/limits.d/90-t3os.conf" /etc/security/limits.d/90-t3os.conf
     install -m 0644 "${root}/etc/systemd/user.conf.d/90-t3os.conf" /etc/systemd/user.conf.d/90-t3os.conf
     install -m 0644 "${root}/etc/tmpfiles.d/t3os-spaces.conf" /etc/tmpfiles.d/t3os-spaces.conf
+    if [[ "${DISTRO}" == "debian" && -f "${root}/etc/apt/apt.conf.d/55t3os-lock" ]]; then
+      install -d -m 0755 /etc/apt/apt.conf.d
+      install -m 0644 "${root}/etc/apt/apt.conf.d/55t3os-lock" /etc/apt/apt.conf.d/55t3os-lock
+    fi
     if [[ -f "${root}/etc/tmux.conf" && ! -e /etc/tmux.conf ]]; then
       install_tracked_file 0644 "${root}/etc/tmux.conf" /etc/tmux.conf
     fi
@@ -1312,7 +1317,7 @@ configure_user_environment() {
       printf '%s\n' "${pw}" | runuser -u "${TARGET_USER}" -- bash -c 'umask 077 && vncpasswd -f > "$HOME/.config/t3os/vncpasswd"'
     fi
 
-    as_target_user 'systemctl --user daemon-reload && systemctl --user enable --now t3os-display.service t3os-wm.service t3os-panel.service t3os-spaced.service' \
+    as_target_user 'systemctl --user daemon-reload && { if systemctl --user -q is-active dbus; then systemctl --user reload dbus || true; fi; } && systemctl --user enable --now t3os-display.service t3os-wm.service t3os-panel.service t3os-spaced.service' \
       || die "failed to enable/start t3os desktop user services for ${TARGET_USER}"
   fi
 
