@@ -38,6 +38,7 @@ libsecret-1-dev
 patch
 ca-certificates
 gnupg
+ncurses-term
 libpam-systemd
 dbus-user-session
 

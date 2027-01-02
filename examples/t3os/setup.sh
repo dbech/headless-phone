@@ -661,6 +661,7 @@ uninstall_t3os() {
     /etc/security/limits.d/90-t3os.conf \
     /etc/systemd/user.conf.d/90-t3os.conf \
     /etc/tmpfiles.d/t3os-spaces.conf \
+    /etc/tmpfiles.d/t3os-terminals.conf \
     /etc/sysctl.d/95-t3os-headless.conf \
     /etc/systemd/system/t3os-firewall.service \
     /etc/systemd/system/net-watchdog.service \
@@ -673,6 +674,15 @@ uninstall_t3os() {
     /etc/systemd/user/t3os-update-agents.timer \
     /etc/systemd/user/t3os-space-.slice.d \
     /usr/share/glib-2.0/schemas/90_t3os.gschema.override
+
+  if [[ "${DRY_RUN}" == "0" ]]; then
+    if [[ -L /usr/share/terminfo/x/xterm-ghostty && "$(readlink /usr/share/terminfo/x/xterm-ghostty || true)" == "/usr/share/terminfo/g/ghostty" ]]; then
+      rm -f /usr/share/terminfo/x/xterm-ghostty
+    fi
+    if [[ -L /usr/share/terminfo/x/xterm-kitty && "$(readlink /usr/share/terminfo/x/xterm-kitty || true)" == "/usr/share/terminfo/k/kitty" ]]; then
+      rm -f /usr/share/terminfo/x/xterm-kitty
+    fi
+  fi
 
   # 5. Unmask ONLY sleep targets that this recipe masked
   if [[ "${DRY_RUN}" == "1" ]]; then
@@ -953,6 +963,9 @@ deploy_t3os_files() {
     install -m 0644 "${root}/etc/security/limits.d/90-t3os.conf" /etc/security/limits.d/90-t3os.conf
     install -m 0644 "${root}/etc/systemd/user.conf.d/90-t3os.conf" /etc/systemd/user.conf.d/90-t3os.conf
     install -m 0644 "${root}/etc/tmpfiles.d/t3os-spaces.conf" /etc/tmpfiles.d/t3os-spaces.conf
+    if [[ -f "${root}/etc/tmpfiles.d/t3os-terminals.conf" && -f /usr/share/terminfo/g/ghostty && -f /usr/share/terminfo/k/kitty ]]; then
+      install -m 0644 "${root}/etc/tmpfiles.d/t3os-terminals.conf" /etc/tmpfiles.d/t3os-terminals.conf
+    fi
     if [[ "${DISTRO}" == "debian" && -f "${root}/etc/apt/apt.conf.d/55t3os-lock" ]]; then
       install_tracked_file 0644 "${root}/etc/apt/apt.conf.d/55t3os-lock" /etc/apt/apt.conf.d/55t3os-lock
     fi
@@ -1232,6 +1245,9 @@ configure_system_services() {
   if [[ "${DRY_RUN}" == "0" ]]; then
     sysctl --system >/dev/null 2>&1 || true
     systemd-tmpfiles --create /etc/tmpfiles.d/t3os-spaces.conf >/dev/null 2>&1 || true
+    if [[ -f /etc/tmpfiles.d/t3os-terminals.conf ]]; then
+      systemd-tmpfiles --create /etc/tmpfiles.d/t3os-terminals.conf >/dev/null 2>&1 || true
+    fi
   fi
 
   if [[ "${SKIP_FIREWALL}" == "0" ]]; then
