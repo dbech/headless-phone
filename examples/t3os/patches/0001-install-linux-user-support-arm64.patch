@@ -7,7 +7,7 @@ Linux hosts by mapping per-project release asset architecture names and
 handling tools without upstream static arm64 binaries (tokei) gracefully.
 
 diff --git a/stick/install-linux-user.sh b/stick/install-linux-user.sh
-index 8e7ecc5..b9c7663 100755
+index 5f73733..64054a9 100755
 --- a/stick/install-linux-user.sh
 +++ b/stick/install-linux-user.sh
 @@ -2,7 +2,7 @@
@@ -56,7 +56,7 @@ index 8e7ecc5..b9c7663 100755
  TMP="$(mktemp -d)"
  trap 'rm -rf "$TMP"' EXIT
  
-@@ -48,60 +71,72 @@ install_file() {
+@@ -60,22 +83,26 @@ run_installer() {
  
  if ! have jq; then
    log "Installing jq (needed to resolve GitHub releases)"
@@ -66,12 +66,11 @@ index 8e7ecc5..b9c7663 100755
  
  if ! have delta; then
    log "Installing git-delta"
--  v="$(latest_tag dandavison/delta)"
--  install_tarball delta \
--    "https://github.com/dandavison/delta/releases/download/${v}/delta-${v}-x86_64-unknown-linux-musl.tar.gz" \
--    "delta-${v}-x86_64-unknown-linux-musl/delta"
+-  v="$(latest_tag dandavison/delta)" &&
 +  if v="$(latest_tag dandavison/delta)" && [[ -n "$v" ]]; then
-+    install_tarball delta \
+     install_tarball delta \
+-      "https://github.com/dandavison/delta/releases/download/${v}/delta-${v}-x86_64-unknown-linux-musl.tar.gz" \
+-      "delta-${v}-x86_64-unknown-linux-musl/delta"
 +      "https://github.com/dandavison/delta/releases/download/${v}/delta-${v}-${ARCH_MUSL}-unknown-linux-gnu.tar.gz" \
 +      "delta-${v}-${ARCH_MUSL}-unknown-linux-gnu/delta" || \
 +      install_tarball delta \
@@ -82,33 +81,30 @@ index 8e7ecc5..b9c7663 100755
  
  if ! have lazygit; then
    log "Installing lazygit"
--  v="$(latest_tag jesseduffield/lazygit)"
-+  v="$(latest_tag jesseduffield/lazygit)" &&
-   install_tarball lazygit \
--    "https://github.com/jesseduffield/lazygit/releases/download/${v}/lazygit_${v#v}_Linux_x86_64.tar.gz" \
-+    "https://github.com/jesseduffield/lazygit/releases/download/${v}/lazygit_${v#v}_Linux_${ARCH_LAZYGIT}.tar.gz" \
-     "lazygit"
+   v="$(latest_tag jesseduffield/lazygit)" &&
+     install_tarball lazygit \
+-      "https://github.com/jesseduffield/lazygit/releases/download/${v}/lazygit_${v#v}_Linux_x86_64.tar.gz" \
++      "https://github.com/jesseduffield/lazygit/releases/download/${v}/lazygit_${v#v}_Linux_${ARCH_LAZYGIT}.tar.gz" \
+       "lazygit"
  fi
  
- if ! have fd; then
+@@ -83,37 +110,45 @@ if ! have fd; then
    log "Installing fd"
--  v="$(latest_tag sharkdp/fd)"
-+  v="$(latest_tag sharkdp/fd)" &&
-   install_tarball fd \
--    "https://github.com/sharkdp/fd/releases/download/${v}/fd-${v}-x86_64-unknown-linux-musl.tar.gz" \
--    "fd-${v}-x86_64-unknown-linux-musl/fd"
-+    "https://github.com/sharkdp/fd/releases/download/${v}/fd-${v}-${ARCH_MUSL}-unknown-linux-musl.tar.gz" \
-+    "fd-${v}-${ARCH_MUSL}-unknown-linux-musl/fd"
+   v="$(latest_tag sharkdp/fd)" &&
+     install_tarball fd \
+-      "https://github.com/sharkdp/fd/releases/download/${v}/fd-${v}-x86_64-unknown-linux-musl.tar.gz" \
+-      "fd-${v}-x86_64-unknown-linux-musl/fd"
++      "https://github.com/sharkdp/fd/releases/download/${v}/fd-${v}-${ARCH_MUSL}-unknown-linux-musl.tar.gz" \
++      "fd-${v}-${ARCH_MUSL}-unknown-linux-musl/fd"
  fi
  
  if ! have rg; then
    log "Installing ripgrep"
--  v="$(latest_tag BurntSushi/ripgrep)"
--  install_tarball rg \
--    "https://github.com/BurntSushi/ripgrep/releases/download/${v}/ripgrep-${v}-x86_64-unknown-linux-musl.tar.gz" \
--    "ripgrep-${v}-x86_64-unknown-linux-musl/rg"
+-  v="$(latest_tag BurntSushi/ripgrep)" &&
 +  if v="$(latest_tag BurntSushi/ripgrep)" && [[ -n "$v" ]]; then
-+    install_tarball rg \
+     install_tarball rg \
+-      "https://github.com/BurntSushi/ripgrep/releases/download/${v}/ripgrep-${v}-x86_64-unknown-linux-musl.tar.gz" \
+-      "ripgrep-${v}-x86_64-unknown-linux-musl/rg"
 +      "https://github.com/BurntSushi/ripgrep/releases/download/${v}/ripgrep-${v}-${ARCH_MUSL}-unknown-linux-musl.tar.gz" \
 +      "ripgrep-${v}-${ARCH_MUSL}-unknown-linux-musl/rg" || \
 +      install_tarball rg \
@@ -119,12 +115,11 @@ index 8e7ecc5..b9c7663 100755
  
  if ! have just; then
    log "Installing just"
--  v="$(latest_tag casey/just)"
-+  v="$(latest_tag casey/just)" &&
-   install_tarball just \
--    "https://github.com/casey/just/releases/download/${v}/just-${v}-x86_64-unknown-linux-musl.tar.gz" \
-+    "https://github.com/casey/just/releases/download/${v}/just-${v}-${ARCH_MUSL}-unknown-linux-musl.tar.gz" \
-     "just"
+   v="$(latest_tag casey/just)" &&
+     install_tarball just \
+-      "https://github.com/casey/just/releases/download/${v}/just-${v}-x86_64-unknown-linux-musl.tar.gz" \
++      "https://github.com/casey/just/releases/download/${v}/just-${v}-${ARCH_MUSL}-unknown-linux-musl.tar.gz" \
+       "just"
  fi
  
  # Pinned: newer tokei releases (v13+) ship no prebuilt Linux binaries.
@@ -150,7 +145,7 @@ index 8e7ecc5..b9c7663 100755
  fi
  
  if ! have cloc; then
-@@ -115,24 +150,28 @@ if ! have ffmpeg; then
+@@ -127,24 +162,28 @@ if ! have ffmpeg; then
    dir="$TMP/ffmpeg"
    mkdir -p "$dir"
    curl -fsSL -o "$dir/pkg.tar.xz" \
@@ -163,12 +158,11 @@ index 8e7ecc5..b9c7663 100755
  
  if ! have hyperfine; then
    log "Installing hyperfine"
--  v="$(latest_tag sharkdp/hyperfine)"
--  install_tarball hyperfine \
--    "https://github.com/sharkdp/hyperfine/releases/download/${v}/hyperfine-${v}-x86_64-unknown-linux-musl.tar.gz" \
--    "hyperfine-${v}-x86_64-unknown-linux-musl/hyperfine"
+-  v="$(latest_tag sharkdp/hyperfine)" &&
 +  if v="$(latest_tag sharkdp/hyperfine)" && [[ -n "$v" ]]; then
-+    install_tarball hyperfine \
+     install_tarball hyperfine \
+-      "https://github.com/sharkdp/hyperfine/releases/download/${v}/hyperfine-${v}-x86_64-unknown-linux-musl.tar.gz" \
+-      "hyperfine-${v}-x86_64-unknown-linux-musl/hyperfine"
 +      "https://github.com/sharkdp/hyperfine/releases/download/${v}/hyperfine-${v}-${ARCH_MUSL}-unknown-linux-gnu.tar.gz" \
 +      "hyperfine-${v}-${ARCH_MUSL}-unknown-linux-gnu/hyperfine" || \
 +      install_tarball hyperfine \
@@ -186,7 +180,7 @@ index 8e7ecc5..b9c7663 100755
      rm -rf "$HOME/.local/go" && mv "$TMP/go" "$HOME/.local/go" &&
      ln -sf "$HOME/.local/go/bin/go" "$HOME/.local/go/bin/gofmt" "$BIN/"
  fi
-@@ -206,7 +245,7 @@ fi
+@@ -218,7 +257,7 @@ fi
  
  log "Verifying"
  failures=0

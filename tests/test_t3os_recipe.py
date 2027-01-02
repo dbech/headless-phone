@@ -232,14 +232,14 @@ class TestT3osUpdateUpstream(unittest.TestCase):
         orig = VERSIONS_ENV.read_text(encoding="utf-8")
         updated = mod.update_versions_env_text(
             orig,
-            version="0.0.9",
-            tag="v0.0.9",
+            version="9.9.9",
+            tag="v9.9.9",
             commit="a" * 40,
-            tarball_url="https://github.com/pingdotgg/t3os/archive/refs/tags/v0.0.9.tar.gz",
+            tarball_url="https://github.com/pingdotgg/t3os/archive/refs/tags/v9.9.9.tar.gz",
             tarball_sha256="b" * 64,
         )
-        self.assertIn('T3OS_UPSTREAM_VERSION="0.0.9"', updated)
-        self.assertIn('T3OS_UPSTREAM_TAG="v0.0.9"', updated)
+        self.assertIn('T3OS_UPSTREAM_VERSION="9.9.9"', updated)
+        self.assertIn('T3OS_UPSTREAM_TAG="v9.9.9"', updated)
         self.assertIn(f'T3OS_UPSTREAM_COMMIT="{"a" * 40}"', updated)
         self.assertIn(f'T3OS_UPSTREAM_TARBALL_SHA256="{"b" * 64}"', updated)
 

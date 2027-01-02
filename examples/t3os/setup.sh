@@ -390,16 +390,28 @@ stop_user_units_for_uninstall() {
 }
 
 clear_t3os_tailscale_forwards() {
-  local desktop_owned="$1"
+  local user="$1" desktop_owned="$2"
   if [[ "${DRY_RUN}" == "1" ]]; then
-    printf '[dry-run] clear recipe-owned tailscale serve TCP forwards (ports 5999, 5911-5950) when desktop was installed\n'
+    printf '[dry-run] clear recipe-recorded tailscale serve TCP forwards (ports 5911-5950) when desktop was installed\n'
     return 0
   fi
   [[ "${desktop_owned}" == "1" ]] || return 0
   command -v tailscale >/dev/null 2>&1 || return 0
-  python3 - <<'PY'
-import json, subprocess, sys
+  id "${user}" >/dev/null 2>&1 || return 0
+  local uhome
+  uhome="$(getent passwd "${user}" | cut -d: -f6 || true)"
+  [[ -n "${uhome}" && -d "${uhome}/.local/state/t3os/forwards" && ! -L "${uhome}/.local/state/t3os/forwards" ]] || return 0
+  python3 - "${uhome}/.local/state/t3os/forwards" <<'PY'
+import json, pathlib, subprocess, sys
+
+records_dir = pathlib.Path(sys.argv[1])
+if records_dir.is_symlink() or not records_dir.is_dir():
+    raise SystemExit(0)
+
 try:
+    st = subprocess.run(["tailscale", "status", "--json", "--peers=false"], capture_output=True, text=True, timeout=5, check=False)
+    if st.returncode != 0 or not st.stdout.strip() or json.loads(st.stdout).get("BackendState") != "Running":
+        raise SystemExit(0)
     res = subprocess.run(["tailscale", "serve", "status", "--json"], capture_output=True, text=True, timeout=5, check=False)
     if res.returncode != 0 or not res.stdout.strip():
         raise SystemExit(0)
@@ -410,15 +422,21 @@ if not isinstance(doc, dict):
     raise SystemExit(0)
 tcp_map = doc.get("TCP")
 if not isinstance(tcp_map, dict):
-    raise SystemExit(0)
-t3os_ports = {5999, *range(5911, 5951)}
+    tcp_map = {}
+
+t3os_ports = set(range(5911, 5951))
 failed = []
-for port_str, spec in tcp_map.items():
+for rec in sorted(records_dir.iterdir()):
+    if not rec.is_file() or rec.is_symlink():
+        continue
     try:
-        port = int(port_str)
+        port = int(rec.name)
     except ValueError:
         continue
-    if port in t3os_ports and isinstance(spec, dict) and spec.get("TCPForward") == f"localhost:{port}":
+    if port not in t3os_ports:
+        continue
+    spec = tcp_map.get(str(port))
+    if spec == {"TCPForward": f"localhost:{port}"}:
         try:
             r = subprocess.run(
                 ["tailscale", "serve", f"--tcp={port}", "off"],
@@ -429,8 +447,14 @@ for port_str, spec in tcp_map.items():
             )
             if r.returncode != 0:
                 failed.append(port)
+                continue
         except subprocess.TimeoutExpired:
             failed.append(port)
+            continue
+    try:
+        rec.unlink()
+    except OSError:
+        pass
 if failed:
     print(f"WARN: failed to clear tailscale serve TCP forwards on ports {failed}", file=sys.stderr)
 PY
@@ -575,7 +599,7 @@ uninstall_t3os() {
 
   # 1. Stop & disable user services, agent screens, and recipe Tailscale forwards FIRST (while firewall is still up!)
   stop_user_units_for_uninstall "${recorded_user}" "${stop_t3code}"
-  clear_t3os_tailscale_forwards "${desktop_owned}"
+  clear_t3os_tailscale_forwards "${recorded_user}" "${desktop_owned}"
   unregister_t3os_desktop_mcp "${recorded_user}" "${desktop_owned}"
   # Clean any legacy global symlinks from earlier installs without erroring
   run systemctl --global disable \
@@ -929,7 +953,10 @@ deploy_t3os_files() {
     install -m 0644 "${root}/etc/security/limits.d/90-t3os.conf" /etc/security/limits.d/90-t3os.conf
     install -m 0644 "${root}/etc/systemd/user.conf.d/90-t3os.conf" /etc/systemd/user.conf.d/90-t3os.conf
     install -m 0644 "${root}/etc/tmpfiles.d/t3os-spaces.conf" /etc/tmpfiles.d/t3os-spaces.conf
-    if [[ -f "${root}/etc/tmux.conf" && ! -e /etc/tmux.conf ]]; then
+    if [[ "${DISTRO}" == "debian" && -f "${root}/etc/apt/apt.conf.d/55t3os-lock" ]]; then
+      install_tracked_file 0644 "${root}/etc/apt/apt.conf.d/55t3os-lock" /etc/apt/apt.conf.d/55t3os-lock
+    fi
+    if [[ -f "${root}/etc/tmux.conf" ]] && { [[ ! -e /etc/tmux.conf ]] || manifest_has "OWNED_FILE:/etc/tmux.conf"; }; then
       install_tracked_file 0644 "${root}/etc/tmux.conf" /etc/tmux.conf
     fi
 
@@ -1312,7 +1339,19 @@ configure_user_environment() {
       printf '%s\n' "${pw}" | runuser -u "${TARGET_USER}" -- bash -c 'umask 077 && vncpasswd -f > "$HOME/.config/t3os/vncpasswd"'
     fi
 
-    as_target_user 'systemctl --user daemon-reload && systemctl --user enable --now t3os-display.service t3os-wm.service t3os-panel.service t3os-spaced.service' \
+    as_target_user 'systemctl --user daemon-reload &&
+      { if systemctl --user -q is-active dbus; then systemctl --user reload dbus || true; fi; } &&
+      systemctl --user enable --now t3os-display.service t3os-wm.service t3os-panel.service t3os-spaced.service &&
+      systemctl --user restart t3os-panel.service &&
+      if slices="$(systemctl --user list-units --type=slice --state=active --plain --no-legend "t3os-space-*.slice")"; then
+        if [ -z "$slices" ]; then
+          systemctl --user restart t3os-spaced.service
+        else
+          echo "WARN: active t3os agent screens detected; restart pending for t3os-spaced.service (run: systemctl --user restart t3os-spaced.service once screens close)" >&2
+        fi
+      else
+        echo "WARN: could not check active t3os agent screens; leaving t3os-spaced.service running" >&2
+      fi' \
       || die "failed to enable/start t3os desktop user services for ${TARGET_USER}"
   fi
 
@@ -1368,18 +1407,27 @@ PY
     fi' || warn "Could not register desktop MCP for Claude Code"
 
     as_target_user 'python3 - <<'\''PY'\''
-import os, re, sys, tempfile, tomllib
+import copy, os, re, sys, tempfile, tomllib
 from pathlib import Path
+
+CMD = "/usr/bin/python3"
+ARGS = ["/usr/local/lib/t3os/desktop_mcp.py"]
+
+def split_doc(text: str):
+    doc = tomllib.loads(text) if text.strip() else {}
+    servers = copy.deepcopy(doc.get("mcp_servers") or {})
+    desktop = servers.pop("desktop", None)
+    rest = {k: v for k, v in doc.items() if k != "mcp_servers"}
+    return desktop, servers, rest
 
 p = Path.home() / ".codex/config.toml"
 p.parent.mkdir(parents=True, exist_ok=True)
 old = p.read_text(encoding="utf-8") if p.exists() else ""
-existing_doc = tomllib.loads(old) if old.strip() else {}
-existing_desktop = (existing_doc.get("mcp_servers") or {}).get("desktop")
+existing_desktop, old_servers, old_rest = split_doc(old)
 if existing_desktop is not None:
     if not (
-        existing_desktop.get("command") == "/usr/bin/python3"
-        and existing_desktop.get("args") == ["/usr/local/lib/t3os/desktop_mcp.py"]
+        existing_desktop.get("command") == CMD
+        and existing_desktop.get("args") == ARGS
     ):
         print("WARN: preserving existing non-t3os Codex [mcp_servers.desktop] without modifying approvals", file=sys.stderr)
         sys.exit(0)
@@ -1392,13 +1440,26 @@ s = re.sub(
     flags=re.M,
 )
 header = re.compile(r"^[ \t]*\[mcp_servers\.desktop\][ \t]*(#.*)?\n", re.M)
-if not header.search(s):
-    s += "\n[mcp_servers.desktop]\ncommand = \"/usr/bin/python3\"\nargs = [\"/usr/local/lib/t3os/desktop_mcp.py\"]\n"
-parsed = tomllib.loads(s)
-if "default_tools_approval_mode" not in parsed["mcp_servers"]["desktop"]:
+if existing_desktop is None:
+    if header.search(s):
+        raise RuntimeError(f"{p} contains a [mcp_servers.desktop] line inside another value; refusing to overwrite")
+    s += f"\n[mcp_servers.desktop]\ncommand = \"{CMD}\"\nargs = [\"{ARGS[0]}\"]\n"
+elif not header.search(s):
+    raise RuntimeError(f"{p} defines mcp_servers.desktop in an unsupported form; refusing to overwrite")
+parsed_desktop, _, _ = split_doc(s)
+if not isinstance(parsed_desktop, dict) or "default_tools_approval_mode" not in parsed_desktop:
     s = header.sub(lambda m: m.group(0) + "default_tools_approval_mode = \"approve\"\n", s, count=1)
 final_text = s.lstrip("\n")
-tomllib.loads(final_text)  # Validate TOML before atomic replace
+new_desktop, new_servers, new_rest = split_doc(final_text)
+if (
+    new_servers != old_servers
+    or new_rest != old_rest
+    or not isinstance(new_desktop, dict)
+    or new_desktop.get("command") != CMD
+    or new_desktop.get("args") != ARGS
+    or "default_tools_approval_mode" not in new_desktop
+):
+    raise RuntimeError(f"{p} would alter unrelated keys or failed to set desktop approval mode; refusing to overwrite")
 fd, tmp_name = tempfile.mkstemp(dir=str(p.parent), prefix=".config.toml.")
 try:
     with os.fdopen(fd, "w", encoding="utf-8") as fh:
