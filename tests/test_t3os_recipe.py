@@ -142,6 +142,8 @@ class TestT3osSetup(unittest.TestCase):
         self.assertNotIn("signed Google Chrome APT repo", out)
         self.assertNotIn("enable --now t3os-firewall.service", out)
         self.assertIn("was skipped during install", out)
+        self.assertIn('"agents_enabled": false', out)
+        self.assertIn('"firewall_enabled": false', out)
         self.assertNotIn("install arm64 user dev tools", out)
         self.assertIn("Arch Linux ARM", out)
 
