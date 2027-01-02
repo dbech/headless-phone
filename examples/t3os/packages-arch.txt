@@ -40,6 +40,7 @@ libsecret
 rust
 patch
 ca-certificates
+kitty-terminfo
 
 # Agent screen & virtual X11 desktop (skipped with --skip-desktop):
 # [desktop]
